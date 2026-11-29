@@ -2292,10 +2292,10 @@ function planCard(plan) {
         const isFoodCard = it.category === "food"; // R44c：餐卡（系统餐位+命名餐厅）——右侧不出 ✏️/📌/🗑（🍚 MORE 保留）
         // 🍚 MORE（2026-11-26 用户令「改成〈饭菜的图标〉MORE，点击就直接 CALL 美团APP」）：
         // 餐位/餐厅卡名右侧 MORE 直唤美团 App（mtLaunchMeituan，见 mtBook 处）；
-        // 未装 App/桌面回落美团美食频道，注册出行人资料后端脱敏挂单，每 2 分钟跟踪至完成。
+        // 直唤美团 App 本地生活首页；未装 App/桌面回落美团本地生活网页版；出行人资料挂单+每 2 分钟跟踪。
         // 会话外也可点（同 CALL TAXI 口径——预订不依赖会话）。
         const mtBtn = it.category === "food"
-          ? ' <button class="btn mini ghost" data-action="mtbook" data-item-id="' + esc(it.item_id) + '" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '" title="' + I18N.tf("card.mt.title", "唤起美团 App 订座/点单；未装 App 自动开美团网页；出行人资料自动挂单，每 2 分钟跟踪预订状态直到完成") + '">🍚 MORE</button>'
+          ? ' <button class="btn mini ghost" data-action="mtbook" data-item-id="' + esc(it.item_id) + '" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '" title="' + I18N.tf("card.mt.title", "打开美团 App 本地生活页面；未装 App 打开美团网页版；出行人资料自动挂单，每 2 分钟跟踪预订状态直到完成") + '">🍚 MORE</button>'
           : "";
         // R44d（2026-11-25 用户令「酒店三个预定按钮应该放到预定页面」）：Trip/Booking/Agoda
         // 外链挪到「🎫 预订」页 🏨 酒店分区（bkHotelOutbound，按住宿城市直开，见 book tab 代码）；
@@ -2485,6 +2485,7 @@ function planCard(plan) {
             // 「桥卡起点 == 本卡收尾」——后面跟的是桥卡，它就是这段转场本身，
             // 页脚一律让位（卡内嵌件分支已在上面 return false 保住）。
             if (cid.indexOf("leg-bridge-") === 0) return true;
+            if (c.from_city && c.to_city) return true; // R57：紧跟的是城际交通卡（from_city+to_city 类级判据，不嗅探命名）——它本身就是这段转场，页脚让位
             return false;
           }
           return false;
@@ -2963,11 +2964,12 @@ async function bookDirect(name, city, url, isShow) {
   } catch (e) { failToast(e); }
 }
 
-// 🍚 MORE→美团 App（2026-11-26 用户令「点击就直接 CALL 美团APP」）：移动端
-// 按平台走注册 scheme 直唤美团 App 的 web 容器承载美食频道页——
-// Android=intent://（包名 com.sankuai.meituan，Chrome 自带 browser_fallback_url
-// 兜底）；iOS=imeituan://。桌面端不试 scheme（未注册协议只会弹系统对话框，
-// 纯扰民）→ 返回 false，由调用方走原网页渠道。
+// 🍚 MORE→美团 App（2026-11-26 用户令「点击就直接 CALL 美团APP」；2026-11-29
+// 用户令「应该转到美团本地生活页面」）：移动端直唤美团 App 本地生活首页——
+// Android=intent:// 包装裸 scheme（包名 com.sankuai.meituan，Chrome 自带
+// browser_fallback_url 兜底，不再携带 web 容器 URL）；iOS=imeituan://。
+// 桌面端不试 scheme（未注册协议只会弹系统对话框，纯扰民）→ 返回 false，
+// 由调用方开美团本地生活网页版。
 function mtLaunchMeituan(webUrl) {
   const ua = navigator.userAgent || "";
   const isAndroid = /Android/i.test(ua);
@@ -2985,12 +2987,10 @@ function mtLaunchMeituan(webUrl) {
   } catch (e) { return false; }
 }
 // 美团订流（2026-11-07 用户拍板；2026-11-26 加 App 直唤，跟踪/挂单不变）：
-// ①点击零延迟唤起 App（meishi 搜店页与后端 restaurant_booking_link 同模板，
-// App 容器路径不带联盟参数）；②intent 回包后：App 已接管（页面转后台）只挂
-// 2 分钟跟踪器、不再弹网页；没接走（未装 App/桌面）→ 开美团本地生活消费者页
-//（同 App 内路径的 meishi 搜店页，不带联盟参数——2026-11-29 用户令「链接应该是
-// CALL 美团 APP 用户使用的本地生活页面，不是官方合作页面」，按钮不再消费
-// 后端 authorization_url）。
+// ①点击零延迟直唤美团 App 本地生活首页（裸 imeituan://，不走 web 容器网页——
+// 2026-11-29 用户令「应该转到美团本地生活页面」）；②App 已接管（页面转后台）
+// 只挂 2 分钟跟踪器、不再弹网页；没接走（未装 App/桌面）→ 开美团本地生活
+// 网页版 www.meituan.com（无联盟参数，2026-11-29 起按钮不消费后端 authorization_url）。
 // 出行人资料（个人主页「出行人资料」登记的实名档案）由后端以脱敏形态挂单；
 // 美团侧表单由本人账号登录自动带入（平台无第三方预填，诚实口径）。
 // 跳转即起 2 分钟跟踪器：每 120s 轮询 /backfill/handoffs/{id}，状态离开
