@@ -381,6 +381,45 @@ class BaiduClient:
             raise AmapError("invalid coordinates, expected 'lon,lat'")
         return _latlng(point["lon"], point["lat"])
 
+    async def driving_route(
+        self,
+        origin: str,
+        destination: str,
+        *,
+        origin_id: str | None = None,
+        destination_id: str | None = None,
+    ) -> dict:
+        """/direction/v2/driving —— 打车腿实测距离/时长（R58 2026-11-29）。
+
+        入参 'lon,lat'(GCJ-02，高德序，_swap 转 BD-09)；origin_id/
+        destination_id 百度无对应，收下不用（与 walking_route 同构签名）。
+        返回 {distance_m, duration_s, steps, polyline}，腿富化只取前两个。"""
+        data = await self._request_json(
+            "/direction/v2/driving",
+            {
+                "ak": self._ak,
+                "output": "json",
+                "origin": self._swap(origin),
+                "destination": self._swap(destination),
+            },
+            timeout_seconds=self._route_timeout_seconds,
+        )
+        result = data.get("result") if isinstance(data.get("result"), dict) else {}
+        routes = result.get("routes")
+        if (
+            not isinstance(routes, list)
+            or not routes
+            or not isinstance(routes[0], dict)
+        ):
+            # 同起终点合法：百度可能回空 routes
+            return {"distance_m": 0, "duration_s": None, "steps": [], "polyline": []}
+        return {
+            "distance_m": _parse_int(routes[0].get("distance")),
+            "duration_s": _parse_int(routes[0].get("duration")),
+            "steps": [],
+            "polyline": [],
+        }
+
     async def distance(
         self, origins: list[str], destination: str, *, type_: int = 1
     ) -> list[dict]:

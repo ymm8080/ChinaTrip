@@ -74,6 +74,7 @@ from app.services.itinerary import (
     validate_plan,
 )
 from app.services.itinerary.coverage import premium_coverage_gaps
+from app.services.itinerary.fares import estimate_taxi_fare
 from app.services.itinerary.geo import area_labels, cluster_days
 from app.services.itinerary.hotfix_1117 import (
     LANDMARK_SIGHT_CATS,
@@ -11965,6 +11966,49 @@ def _leg_point(item: VisitItem) -> GeoPoint | None:
     return item.location or item.anchor_location
 
 
+def _apply_drive_fields(
+    item: VisitItem, city: str, value: tuple[float, int], vendor: str
+) -> None:
+    """R58（2026-11-29 用户实报「酒店→迪士尼 20公里 37分钟 · ¥57 都不准」）：
+
+    打车腿实测回写——距离/时长取驾车路线真值，分钟沿用估算口径的
+    「车程 + 叫车」（TAXI_HAIL_MINUTES 同源，行尾「（含叫车）」仍成立），
+    费用按实测里程重估城市价目表。直线 20.18km 的城心→迪士尼实际驾车
+    约 29.5km，旧估算把直线数当事实展示，还出现过「距离已被路线端点
+    刷新、分钟/费用仍钉在直线估算」的自相矛盾行（存量会话实锤：
+    29.56km / 37 分 / ¥57 同行并存）。
+    """
+    km, minutes = value
+    item.distance_to_next_km = round(km, 2)
+    item.next_leg_minutes = int(minutes)
+    item.next_leg_cost_cny = estimate_taxi_fare(city, km)
+    item.leg_source = vendor
+
+
+def _apply_drive_return(
+    item: VisitItem, city: str, value: tuple[float, int], vendor: str
+) -> None:
+    """R58：纯打车回城明细实测回写——明细数字与投影字段一体自愈。
+
+    只动数值键（taxi_km/taxi_minutes/service_minutes/taxi_cost）与
+    arrive_time（出发时刻 + 实测分钟重算）；R49 的 None 空槽与 board/
+    depart/next_stop 等回城链信号键原样。"""
+    _apply_drive_fields(item, city, value, vendor)
+    detail = getattr(item, "next_leg_detail", None)
+    if not isinstance(detail, dict):
+        return
+    km, minutes = value
+    detail["taxi_km"] = round(km, 2)
+    detail["taxi_minutes"] = int(minutes)
+    detail["service_minutes"] = int(minutes)
+    detail["taxi_cost"] = estimate_taxi_fare(city, km)
+    from app.services.itinerary.legs import _clock, _parse_clock_text
+
+    depart = _parse_clock_text(detail.get("depart_time") or detail.get("board_time"))
+    if depart is not None:
+        detail["arrive_time"] = _clock(depart.hour * 60 + depart.minute + int(minutes))
+
+
 def _city_side_ok(
     xfer_windows: list[tuple[TransferItem, int, int]],
     visit: VisitItem,
@@ -20425,6 +20469,9 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         self._search_quota_dead: set[str] = set()
         # Measured-leg cache: POI pairs are stable across re-solves.
         self._leg_cache: dict[tuple[str, str], tuple[float, int]] = {}
+        # R58：打车腿驾车实测缓存（km, 含叫车分钟）——与步行缓存分家：
+        # 值语义不同（分钟含叫车、回放/矩阵按腿型取用），混键互相污染。
+        self._leg_drive_cache: dict[tuple[str, str], tuple[float, int]] = {}
         # 缺坐标专名解析失败的负例缓存（(city, name)）：本进程内不再重试，防刷新空烧配额
         self._loc_misses: set[tuple[str, str]] = set()
         # 心愿→真实 POI 绑定（2026-10-30 用户拍板：具名体验愿望要匹配到替代组正主
@@ -33511,20 +33558,34 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
     async def _enrich_legs(
         self, plan: ItineraryPlan, *, amap_slots: asyncio.Semaphore | None = None
     ) -> None:
-        """Upgrade straight-line legs to measured amap walking legs.
+        """Upgrade straight-line legs to measured route legs.
 
-        /v3/direction/walking — the same engine the nav module proxies —
-        with origin_id/destination_id POI snapping (amap-recommended).
-        /v3/distance type=1 was measured to return DRIVING-scale numbers
-        (e.g. 市级博物馆→远距街区 5.4km/16min ≈ 20km/h) — it does NOT honor
-        the walking type, so it is NOT used for legs. Cached per
-        coordinate pair; silent degrade keeps the estimate (leg_source).
+        步行腿（≤1.5km）：/v3/direction/walking — the same engine the nav
+        module proxies — with origin_id/destination_id POI snapping
+        (amap-recommended). /v3/distance type=1 was measured to return
+        DRIVING-scale numbers (e.g. 市级博物馆→远距街区 5.4km/16min ≈
+        20km/h) — it does NOT honor the walking type, so it is NOT used
+        for legs. Cached per coordinate pair; silent degrade keeps the
+        estimate (leg_source).
+
+        R58（2026-11-29 用户实报「DAY1 酒店→迪士尼 20公里 车程约37分钟 ·
+        约¥57 都不准，是高德的数据嘛」）：不是——打车腿此前要么留直线
+        估算，要么被步行端点测出一个不伦不类的距离而分钟/费用仍钉在直线
+        估算上。打车腿（annotate next_leg_mode=taxi）改走 driving_route
+        实测：分钟=实测车程+TAXI_HAIL_MINUTES（「（含叫车）」口径不变），
+        费用按实测里程重估城市价目表；纯打车回城明细（direction=return &
+        mode=taxi 且无班次）同批实测自愈——回城行与去程行同源同准。实测
+        里程同步 _leg_cache（打车矩阵取距离自己折时间，2026-10-31 口径）。
+        接驳腿（access）口径不动；stub 无 driving_route 时打车腿回落步行
+        端点（既有行为，老桩兼容）。
         """
         if self._amap is None:
             return
         route_fn = getattr(self._amap, "walking_route", None)
-        if not callable(route_fn):
+        drive_fn = getattr(self._amap, "driving_route", None)
+        if not callable(route_fn) and not callable(drive_fn):
             return
+        vendor = getattr(self._amap, "vendor", "amap")
 
         def coord_str(point: GeoPoint) -> str:
             # amap input rule: lon,lat with <= 6 decimals
@@ -33534,52 +33595,110 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             item.distance_to_next_km = round(value[0], 2)
             item.next_walk_minutes = value[1]
             # 按真实图商标注（2026-10-28 一键切图商）；stub 无 vendor 属性回 amap。
-            item.leg_source = getattr(self._amap, "vendor", "amap")
+            item.leg_source = vendor
 
-        todo: list[tuple[VisitItem, VisitItem, tuple[str, str]]] = []
+        walk_jobs: list[tuple[VisitItem, VisitItem, tuple[str, str]]] = []
+        drive_jobs: list[tuple[VisitItem, str, tuple[str, str]]] = []
         for a, b, _km in leg_pairs(plan)[:LEG_ENRICH_MAX_PAIRS]:
             # 占位餐卡无 location（锚在 anchor_location）：口径同 legs
-            key = (coord_str(_leg_point(a)), coord_str(_leg_point(b)))
+            a_pt = _leg_point(a)
+            b_pt = _leg_point(b)
+            if a_pt is None or b_pt is None:
+                continue
+            key = (coord_str(a_pt), coord_str(b_pt))
+            if getattr(a, "next_leg_mode", None) == "taxi" and callable(drive_fn):
+                # R58：打车腿走驾车路线实测（双向键同回放口径）。
+                cached = self._leg_drive_cache.get(key) or self._leg_drive_cache.get(
+                    (key[1], key[0])
+                )
+                if cached is not None:
+                    _apply_drive_fields(a, a.city or b.city or "", cached, vendor)
+                    continue
+                drive_jobs.append((a, a.city or b.city or "", key))
+                continue  # 打车腿不再烧步行端点
             cached = self._leg_cache.get(key)
             if cached is not None:
                 apply_measured(a, cached)
                 continue
-            todo.append((a, b, key))
-        if not todo:
+            walk_jobs.append((a, b, key))
+
+        # R58：纯打车回城明细（direction=return & mode=taxi & 无班次）同批
+        # 实测——「末站散场 → 城市锚点」这条回城行此前永远停在直线估算。
+        return_jobs: list[tuple[VisitItem, str, tuple[str, str]]] = []
+        from app.services.itinerary.legs import _day_city_anchor
+
+        for day in plan.days:
+            anchor_pt, _anchor_name = _day_city_anchor(day)
+            if anchor_pt is None:
+                continue
+            for item in day.items:
+                if not isinstance(item, VisitItem):
+                    continue
+                detail = item.next_leg_detail
+                if not (
+                    isinstance(detail, dict)
+                    and detail.get("direction") == "return"
+                    and detail.get("mode") == "taxi"
+                    and not detail.get("service_name")
+                    and detail.get("taxi_minutes")
+                ):
+                    continue
+                item_pt = _leg_point(item)
+                if item_pt is None:
+                    continue
+                key = (coord_str(item_pt), coord_str(anchor_pt))
+                cached = self._leg_drive_cache.get(key) or self._leg_drive_cache.get(
+                    (key[1], key[0])
+                )
+                if cached is not None:
+                    _apply_drive_return(
+                        item, item.city or day.base_city or "", cached, vendor
+                    )
+                    continue
+                return_jobs.append((item, item.city or day.base_city or "", key))
+
+        if not walk_jobs and not drive_jobs and not return_jobs:
             return
         started = perf_counter()
 
-        async def route_slot(origin: str, destination: str, *, oid, did):
+        async def route_slot(fn, origin: str, destination: str, *, oid, did):
             if amap_slots is not None:
                 async with amap_slots:
-                    return await route_fn(
+                    return await fn(
                         origin, destination, origin_id=oid, destination_id=did
                     )
-            return await route_fn(
-                origin, destination, origin_id=oid, destination_id=did
-            )
+            return await fn(origin, destination, origin_id=oid, destination_id=did)
 
         # small chunks stay under per-key QPS limits on amap
-        done: list[tuple[tuple[VisitItem, VisitItem, tuple[str, str]], object]] = []
-        for i in range(0, len(todo), 6):
-            chunk = todo[i : i + 6]
+        jobs = []
+        for a, b, key in walk_jobs:
+            jobs.append(("walk", a, key, a.poi_id, b.poi_id, ""))
+        for a, city, key in drive_jobs:
+            jobs.append(("drive_pair", a, key, None, None, city))
+        for a, city, key in return_jobs:
+            jobs.append(("drive_return", a, key, None, None, city))
+        done = []
+        for i in range(0, len(jobs), 6):
+            chunk = jobs[i : i + 6]
             outcomes = await asyncio.gather(
                 *[
                     route_slot(
-                        coord_str(_leg_point(a)),
-                        coord_str(_leg_point(b)),
-                        oid=a.poi_id,
-                        did=b.poi_id,
+                        route_fn if kind == "walk" else drive_fn,
+                        key[0],
+                        key[1],
+                        oid=oid,
+                        did=did,
                     )
-                    for a, b, _k in chunk
+                    for kind, _item, key, oid, did, _city in chunk
                 ],
                 return_exceptions=True,
             )
             done.extend(zip(chunk, outcomes))
             await asyncio.sleep(0.35)
-        for (item, _b, key), outcome in done:
+        for job, outcome in done:
+            kind, item, key, _oid, _did, city = job
             if isinstance(outcome, BaseException):
-                logger.warning("plan: leg walking route failed: %s", outcome)
+                logger.warning("plan: leg route failed (%s): %s", kind, outcome)
                 continue
             if not isinstance(outcome, dict):
                 continue
@@ -33589,9 +33708,25 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 continue
             if not isinstance(seconds, (int, float)) or seconds <= 0:
                 continue
-            value = (meters / 1000.0, max(1, round(seconds / 60.0)))
-            self._leg_cache[key] = value
-            apply_measured(item, value)
+            if kind == "walk":
+                value = (meters / 1000.0, max(1, round(seconds / 60.0)))
+                self._leg_cache[key] = value
+                apply_measured(item, value)
+                continue
+            # R58：分钟=实测车程+叫车缓冲（估算口径同源）；<100km 封顶同
+            # taxi_leg_min（毒坐标兜底）；实测里程同步步行缓存——打车矩阵
+            # 取距离自己折时间（2026-10-31 口径）。
+            minutes = max(1, round(seconds / 60.0)) + TAXI_HAIL_MINUTES
+            km_real = meters / 1000.0
+            if km_real < 100.0:
+                minutes = min(minutes, TRAVEL_LEG_CAP_MIN)
+            value = (km_real, minutes)
+            self._leg_drive_cache[key] = value
+            self._leg_cache[key] = (km_real, minutes)
+            if kind == "drive_pair":
+                _apply_drive_fields(item, city, value, vendor)
+            else:
+                _apply_drive_return(item, city, value, vendor)
         logger.info(
             "plan: legs %d route calls in %.2fs", len(done), perf_counter() - started
         )
@@ -33855,7 +33990,15 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
 
     def _replay_measured_legs(self, plan: ItineraryPlan) -> None:
         """G4/两段式共用：重排/重解后，把 _leg_cache 里的高德实测腿回放到
-        展示字段（零网络——缓存命中即覆写估算值）。"""
+        展示字段（零网络——缓存命中即覆写估算值）。
+
+        R58：打车腿实测值（_leg_drive_cache）同批回放——前向对按打车口径
+        回写分钟/费用，纯打车回城明细（direction=return）连明细数字一起
+        回放；annotate 重排会把这些字段重置回直线估算，缓存回放保证实测
+        不丢。"""
+        vendor = (
+            getattr(self._amap, "vendor", "amap") if self._amap is not None else "amap"
+        )
         for a, _b, _km in leg_pairs(plan):
             a_pt = _leg_point(a)
             b_pt = _leg_point(_b)
@@ -33871,7 +34014,47 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             if hit is not None:
                 a.distance_to_next_km = round(hit[0], 2)
                 a.next_walk_minutes = hit[1]
-                a.leg_source = getattr(self._amap, "vendor", "amap")
+                a.leg_source = vendor
+            # R58：打车腿分钟/费用按实测里程重估（后写，覆盖步行口径回写）。
+            if getattr(a, "next_leg_mode", None) == "taxi":
+                dhit = self._leg_drive_cache.get(fwd) or self._leg_drive_cache.get(
+                    (fwd[1], fwd[0])
+                )
+                if dhit is not None:
+                    _apply_drive_fields(a, a.city or _b.city or "", dhit, vendor)
+        # R58：纯打车回城明细回放（零网络）——目标口径同 _enrich_legs。
+        from app.services.itinerary.legs import _day_city_anchor
+
+        for day in plan.days:
+            anchor_pt, _anchor_name = _day_city_anchor(day)
+            if anchor_pt is None:
+                continue
+            for item in day.items:
+                if not isinstance(item, VisitItem):
+                    continue
+                detail = item.next_leg_detail
+                if not (
+                    isinstance(detail, dict)
+                    and detail.get("direction") == "return"
+                    and detail.get("mode") == "taxi"
+                    and not detail.get("service_name")
+                    and detail.get("taxi_minutes")
+                ):
+                    continue
+                item_pt = _leg_point(item)
+                if item_pt is None:
+                    continue
+                fwd = (
+                    f"{item_pt.lon:.6f},{item_pt.lat:.6f}",
+                    f"{anchor_pt.lon:.6f},{anchor_pt.lat:.6f}",
+                )
+                dhit = self._leg_drive_cache.get(fwd) or self._leg_drive_cache.get(
+                    (fwd[1], fwd[0])
+                )
+                if dhit is not None:
+                    _apply_drive_return(
+                        item, item.city or day.base_city or "", dhit, vendor
+                    )
 
     def _solve(
         self,
