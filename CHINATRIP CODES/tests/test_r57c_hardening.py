@@ -8,6 +8,7 @@
    （mode=access、非回城）的打车段字段清零；回城明细与无打车卡日零扰动。
 3. C-7 H5 静态响应 Cache-Control: no-cache（`_RevalidatedStaticFiles`）。
 """
+
 from datetime import time
 
 from fastapi.testclient import TestClient
@@ -158,9 +159,10 @@ def test_scrub_zeroes_shuttle_taxi_fields_on_board_days():
         assert d["taxi_km"] == 0.0 and d["taxi_minutes"] == 0 and d["taxi_cost"] == 0
         assert d["options"][0]["taxi_km"] == 0.0
     # 打车卡自身无 access 明细，不受影响
-    assert not isinstance(
-        getattr(plan.days[0].items[2], "next_leg_detail", None), dict
-    ) or plan.days[0].items[2].next_leg_detail.get("mode") != "access"
+    assert (
+        not isinstance(getattr(plan.days[0].items[2], "next_leg_detail", None), dict)
+        or plan.days[0].items[2].next_leg_detail.get("mode") != "access"
+    )
 
 
 def test_scrub_skips_return_direction_and_clean_days():

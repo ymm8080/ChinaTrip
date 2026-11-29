@@ -3440,9 +3440,11 @@ async def switch_transfer_mode(
         # 实测腿刷新是增强步骤：库降级保留直线估算，不挡已生效的改乘。
         logger.warning("plan/transfers_mode refresh poi_store_unavailable")
     # R57c：到达城酒店卡重座 + 目的地钉住冲突当轮披露（手动改乘同样适用）。
-    notes = list(notes) + _reseat_arrival_hotel_after_intercity(
-        session, agent
-    ) + _intercity_manual_change_notes(session)
+    notes = (
+        list(notes)
+        + _reseat_arrival_hotel_after_intercity(session, agent)
+        + _intercity_manual_change_notes(session)
+    )
     store.save(session)
     base = (
         summary.change_summary[0]
@@ -3495,9 +3497,11 @@ async def set_transfer_number(
         # 实测腿刷新是增强步骤：库降级保留直线估算，不挡已生效的班次回填。
         logger.warning("plan/transfers_number refresh poi_store_unavailable")
     # R57c：到达城酒店卡重座 + 目的地钉住冲突当轮披露（班次号回填同理）。
-    notes = list(notes) + _reseat_arrival_hotel_after_intercity(
-        session, agent
-    ) + _intercity_manual_change_notes(session)
+    notes = (
+        list(notes)
+        + _reseat_arrival_hotel_after_intercity(session, agent)
+        + _intercity_manual_change_notes(session)
+    )
     store.save(session)
     base = (
         summary.change_summary[0]
