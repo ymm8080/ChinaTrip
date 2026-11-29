@@ -116,24 +116,14 @@ def seam_plain_shape(
     cities=None,
     origin_days=None,
 ) -> bool:
-    """F-35 形状闸（R8 2026-11-18 收窄）：出计划全量切引擎。
-
-    映射类字段不再拦——城际方式（intercity_mode train/flight 由缝
-    透传成 TripRequest.arrival_mode/departure_mode）、确认卡 override
-    （days/班次号=用户已选边，api 缝折算后透传）、行前卡标志（intake
-    纯 opting-in）。仍留 legacy 的是引擎尚无语义的开局形状：
-    - 文字路线 brief / 开局带图：读点确认轮（F-03 缝不吞点）；
-    - 非默认端点行前日期：到达≠首日/离开≠末日=中途转移日。
-    days/cities 齐备才可解（缺=追问轮）。
-    2026-11-22 起始城停留拆闸：origin_days 语义已进引擎（C-17 shift
-    窗 + 到达端点右移 k+1），此形状不再回落 legacy。"""
-    if (brief or "").strip():
-        return False
-    if images:
-        return False
-    # R9-2（2026-11-19）：中途转移日已由 arrival_day/departure_day 建模
-    # （C-05 地板/顶盖挪日，天窗外全天窗=legacy 撤腿重排同语义）——端点
-    # 闸拆除，唯余 brief/带图（读点确认轮 NLU）与缺天数/城市（追问轮）
+    """F-35 形状闸（R60 2026-11-29 用户令「WE SHOULD NOT GO WITH
+    LEGACY..EVERYTHING SHOULD GO TO CP-SAT」——出计划全量走引擎）：
+    读点/带图确认轮在上游 api 层完成（F-03 缝不吞点），生成阶段不再
+    分流 legacy；days/cities 齐备才可解（缺=追问轮）。映射类字段
+    （intercity_mode/班次 override/intake）由 api 缝折算透传；中途
+    转移日 R9-2 已由 C-08 建模（C-05 地板/顶盖挪日）；origin_days
+    C-17 shift（2026-11-22 拆闸）。引擎解不出时走既有 M8 回落链
+    （_engine_declines → legacy + 披露），那是防崩底座不是分流。"""
     if not days or not cities:
         return False
     return True

@@ -275,12 +275,13 @@ def test_seam_plain_shape_gates_unsupported_start_shapes():
         seam_plain_shape(**{**base, "start_date": None, "arrival_date": "2026-11-25"})
         is True
     )
-    # 引擎尚无语义的形状仍留 legacy：brief/带图（读点确认轮 NLU）；
-    # R9-2：中途转移日已由 arrival_day/departure_day 建模（C-05 地板/
-    # 顶盖挪日），端点闸拆除——非端点行前日期照常放行
-    assert seam_plain_shape(**{**base, "brief": "想去杭州三天"}) is False
+    # R60（2026-11-29 用户令「EVERYTHING SHOULD GO TO CP-SAT」）：
+    # 读点/带图确认轮在上游 api 层完成，生成阶段 brief/带图不再分流
+    # legacy；R9-2：中途转移日已由 arrival_day/departure_day 建模
+    # （C-05 地板/顶盖挪日），端点闸拆除——非端点行前日期照常放行
+    assert seam_plain_shape(**{**base, "brief": "想去杭州三天"}) is True
     assert seam_plain_shape(**{**base, "brief": "  "}) is True
-    assert seam_plain_shape(**{**base, "images": ["x"]}) is False
+    assert seam_plain_shape(**{**base, "images": ["x"]}) is True
     assert seam_plain_shape(**{**base, "arrival_date": "2026-11-21"}) is True
     assert seam_plain_shape(**{**base, "departure_date": "2026-11-21"}) is True
     # 缺天数/缺城市（追问轮形态）→ legacy

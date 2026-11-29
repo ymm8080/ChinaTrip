@@ -1527,8 +1527,9 @@ def test_seam_plain_shape_origin_days_unblocked():
     from app.services.trip_solver.entry import seam_plain_shape
 
     assert seam_plain_shape(days=5, cities=["北京", "西安"], origin_days=2)
-    # brief/带图仍拦（读点确认轮 NLU 边界不变）
-    assert not seam_plain_shape(
+    # R60（2026-11-29 用户令「EVERYTHING SHOULD GO TO CP-SAT」）：
+    # brief 不再拦——读点确认轮在上游，生成阶段全量引擎
+    assert seam_plain_shape(
         brief="去西安玩", days=5, cities=["北京", "西安"], origin_days=2
     )
 
