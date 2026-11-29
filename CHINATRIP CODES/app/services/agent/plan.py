@@ -647,6 +647,44 @@ def _show_night_only(cand: dict) -> bool:
         return True
     return not any(m in hours for m in ("多场", "全天", "日场"))
 
+# 夜游/游船体验语素（2026-11-29 上海黄浦江游览案）：名含水上/夜游语素的
+# 观光行=夜游体验本体——库类别漂移（theme_park/attraction，poi_seed 映射
+# 没接住、荐点 merge 不改类别）不改运营形态；「黄浦江游/浦江游览」沿用
+# _RIVER_CRUISE_TOKENS 词素（十六铺/东方明珠码头两行名里都没有「船」字）。
+_NIGHT_CRUISE_NAME_MARKS = (
+    "游船",
+    "游轮",
+    "游艇",
+    "夜游",
+    "浦江游览",
+    "黄浦江游",
+)
+_NIGHT_CRUISE_HOURS_MARKS = ("夜游", "夜航", "夜场", "夜班船")
+_NIGHT_CRUISE_EVENING_TIME_MARKS = ("18:", "19:", "20:", "21:", "22:", "23:")
+
+
+def _cand_is_night_cruise(cand: dict) -> bool:
+    """夜游/游船体验判定（2026-11-29）：名含水上/夜游语素且带夜档信号。
+    信号分档：名含「夜游」/营业文本含夜游·夜航·夜场段=直认；bvt=evening/
+    night 须再证——hours 空=回填层真值直认，hours 在场须有 ≥18 点时刻
+    佐证（西湖外事游船 bvt=evening 而营业 08:00-17:00 反例不收，仍走
+    常规 sight 梯）。与演出通道互斥（_cand_is_show 优先）。solver 侧
+    同口径判定见 itinerary/solver.is_night_cruise_item。"""
+    if _cand_is_show(cand):
+        return False
+    name = str(cand.get("name") or "")
+    if not any(m in name for m in _NIGHT_CRUISE_NAME_MARKS):
+        return False
+    hours = str(cand.get("opening_hours") or "")
+    if "夜游" in name or any(m in hours for m in _NIGHT_CRUISE_HOURS_MARKS):
+        return True
+    bvt = str(cand.get("best_visit_time") or "").strip().lower()
+    if bvt not in ("evening", "night"):
+        return False
+    if not hours:
+        return True
+    return any(t in hours for t in _NIGHT_CRUISE_EVENING_TIME_MARKS)
+
 
 def _show_off_season(cand: dict, months: set[int]) -> str | None:
     """演出停演季闸（2026-11-08 同址夜演案）：opening_hours 纯文本含
@@ -2881,7 +2919,8 @@ _V0_SYSTEM_PROMPT = (
     "intl=国际旅行网站人气榜，对外国游客优先），"
     "「宜傍晚」类景点排到对应半天，"
     "候选含「晚间演出」类（category=entertainment、best_visit_time=show 或"
-    " tags 含 show）时每城优先安排一场作当日收尾，"
+    " tags 含 show），或名含游船/游轮/夜游的夜间水上体验时，每城优先安排"
+    "一场作当日收尾，"
     "duration_minutes 优先采用候选行的「建议X分钟」。reason 可选，"
     "说明为什么选它/适合什么时候去。"
     "候选里 category 为 food 的"
@@ -23209,6 +23248,9 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             rain_days=rain_map,
             heavy_rain_days=heavy_rain_map,
             cut_names=selection_cut_names,
+            wish_order={
+                str(n): i for i, n in enumerate(session.must_visits or [])
+            },
         )
         # 文本日程次序收口（2026-11-14）：句子里的先后就是当天次序。
         plan = self._apply_brief_sequence(plan, session)
@@ -23438,13 +23480,18 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                             if h.get("name")
                             and h.get("location")
                             and h.get("name") not in _picked_names
-                            and _cand_is_show(h)
+                            and (
+                                _cand_is_show(h) or _cand_is_night_cruise(h)
+                            )
                             # 无真场次的演出不保位（2026-11-14 用户拍板
                             # 「国家大剧院 HAS NO SHOW TIME INFORMATION, WHY
                             # WE PICK IT UP?」）：opening_hours 解析不出当
                             # 日场次的行不进自动通道；用户点名的演出仍走
                             # 必去管线（TBA 回落 19:30 口径不变）。
-                            and _has_usable_time_info(h.get("opening_hours"))
+                            and (
+                                _has_usable_time_info(h.get("opening_hours"))
+                                or _cand_is_night_cruise(h)
+                            )
                             and not _cand_at_fallback(h)  # 回退点闸（P1#1）
                         ][:PLAN_SHOW_RESCUE_LIMIT]
                     )
@@ -25725,10 +25772,18 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             for idx, cand in enumerate(group):
                 if cand.get("category") == "food":
                     foods.append(cand)
-                elif _cand_is_show(cand) and _show_night_only(cand):
+                elif (
+                    (_cand_is_show(cand) and _show_night_only(cand))
+                    or _cand_is_night_cruise(cand)
+                ):
                     # 仅夜场/傍晚场 → 晚档收尾桶；含下午场/全天滚动（2026-10-31
-                    # 场次扩列）→ 落回 sights 按常规时段排
-                    if not _has_usable_time_info(cand.get("opening_hours")):
+                    # 场次扩列）→ 落回 sights 按常规时段排。夜游/游船体验
+                    # （2026-11-29）与演出同桶：sight 梯子会把 quality=0 的
+                    # 黄浦江游览沉档尾、再被远腿/片区连贯闸挤掉（上海实录）
+                    if not (
+                        _has_usable_time_info(cand.get("opening_hours"))
+                        or _cand_is_night_cruise(cand)
+                    ):
                         # 无真场次的演出不进自动通道（2026-11-14 用户拍板
                         # 「国家大剧院 HAS NO SHOW TIME INFORMATION, WHY WE
                         # PICK IT UP?」）：收尾桶与 sights 双不收（夜场点
@@ -29591,8 +29646,10 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                         continue
                     if any(_name_dup(name, dn) for dn in origin_dropped if dn):
                         continue
-                    if (_cand_is_show(cand) and _show_night_only(cand)) or _twin_blocks(
-                        cand
+                    if (
+                        (_cand_is_show(cand) and _show_night_only(cand))
+                        or _cand_is_night_cruise(cand)
+                        or _twin_blocks(cand)
                     ):
                         continue
                     if _cand_is_show(cand) and any(
@@ -29865,7 +29922,10 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                         _name_dup(_nm_e, _dn) for _dn in origin_dropped if _dn
                     ):
                         continue
-                    if _cand_is_show(_cand_e) and _show_night_only(_cand_e):
+                    if (
+                        (_cand_is_show(_cand_e) and _show_night_only(_cand_e))
+                        or _cand_is_night_cruise(_cand_e)
+                    ):
                         continue
                     if _twin_blocks(_cand_e):
                         continue
@@ -30533,6 +30593,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         rain_days: dict[str, set[int]] | None = None,
         heavy_rain_days: dict[str, set[int]] | None = None,
         cut_names: set[str] | None = None,
+        wish_order: dict[str, int] | None = None,
     ) -> ItineraryPlan:
         cand_by_name = {c["name"]: c for c in candidates}
         ranges = _city_day_ranges(cities, days, city_days, origin_days)
@@ -31377,7 +31438,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             plan.assumptions.extend(sweep_notes)
         # 同步清算链（内含 CP 重解）放线程池——并发不冻循环。
         plan = await asyncio.to_thread(
-            self._finalize_untimed_visits, plan, must_names, tier_map
+            self._finalize_untimed_visits, plan, must_names, tier_map, wish_order
         )
         # 紧簇亲属归位（2026-11-08 聚合分裂案）：级联（让位弹座/演出闸/
         # 重解）可把 ≤2km 紧簇拆上多天（城心簇锚 D1+邻锚 D4+联票挂牌博物馆块 D2），
@@ -31410,7 +31471,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         # 一道动结构的相位，让位所指望的「后续重排」只会来自这里——
         # 再走一遍终闸清算（重解/挪日/回头重试/移除留痕），干净则零开销。
         plan = await asyncio.to_thread(
-            self._finalize_untimed_visits, plan, must_names, tier_map
+            self._finalize_untimed_visits, plan, must_names, tier_map, wish_order
         )
         # 晚锚右贴压缩（2026-11-08 拍板）：全部排程相位收口后、校验前，
         # 按天把晚场锚前的可动链贴锚收紧（下午死区前移上午）。
@@ -31522,6 +31583,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         plan: ItineraryPlan,
         protect: frozenset[str] | set[str] = frozenset(),
         tier_by_name: dict[str, int] | None = None,
+        wish_order: dict[str, int] | None = None,
     ) -> tuple[ItineraryPlan, list[str]]:
         """必去跨日救生（2026-11-11 拍板「必去/手建优先于梯队、雨天室内
         优先」的兑现闸）：钉住必去在同日让位清算后仍无时刻时，此前挪日
@@ -31906,18 +31968,21 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 # 两小时的故宫好过去「想去」区的故宫；2026-11-14「整趟都是
                 # 端点日则必去照排原天」先例的细化）。排除全档：跨日试宿已
                 # 用全档试过，重复试只会原样回滚。
-                _own_is_ep = _day_is_arrival(cur_day, vcity) or _day_is_return_home(
-                    cur_day, plan.days
-                )
+                _own_is_ep = _day_is_arrival(
+                    cur_day, vcity
+                ) or _day_is_return_home(cur_day, plan.days)
                 if _own_is_ep:
                     _full = int(must.duration_minutes or DEFAULT_VISIT_MINUTES)
                     _ladder = sorted(
-                        {min(_full, x) for x in (240, 180, 150, 120, 90, 60)} - {_full},
+                        {min(_full, x) for x in (240, 180, 150, 120, 90, 60)}
+                        - {_full},
                         reverse=True,
                     )
                     for _try in _ladder:
                         _t3 = deepcopy(plan)
-                        _d3 = next((dd for dd in _t3.days if dd.day == day.day), None)
+                        _d3 = next(
+                            (dd for dd in _t3.days if dd.day == day.day), None
+                        )
                         _v3 = next(
                             (
                                 vv
@@ -31934,6 +31999,77 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                             _v3.start_time = None
                             _v3.end_time = None
                         _v3.duration_minutes = _try
+                        # R57 二刀：先清同日未排的更弱钉住必去——扫尾清算
+                        # 只让已排时刻的条目（victims 门槛 start_time 非空），
+                        # 未排同伴按 (rank, tier, 心愿序) 梯子让位落「想去」
+                        # （2026-11-14 平秩比心愿序口径；2026-11-29 北京案：
+                        # D7 奥园/鸟巢/天坛/中和殿/南锣鼓巷全是未排钉住件，
+                        # 把故宫压缩档的试宿窗口吃光）。
+                        _rk_t = getattr(must, "site_rank", None)
+                        _tr_t = getattr(must, "tier", None)
+                        _tkey = (
+                            _rk_t if isinstance(_rk_t, int) else 99,
+                            _tr_t if isinstance(_tr_t, int) else 99,
+                            (wish_order or {}).get(str(must.name or ""), 10_000),
+                        )
+                        _ev_notes3: list[str] = []
+                        for _vv in list(_d3.items):
+                            if not (
+                                isinstance(_vv, VisitItem) and _vv is not _v3
+                            ):
+                                continue
+                            if _vv.start_time is not None:
+                                continue  # 已排件交扫尾清算（其梯子处理）
+                            if not (
+                                getattr(_vv, "pinned", False)
+                                and getattr(_vv, "must", False)
+                            ):
+                                continue
+                            if (_vv.category or "") in ("food", "hotel"):
+                                continue
+                            _rk_v2 = getattr(_vv, "site_rank", None)
+                            _tr_v2 = getattr(_vv, "tier", None)
+                            _vkey = (
+                                _rk_v2 if isinstance(_rk_v2, int) else 99,
+                                _tr_v2 if isinstance(_tr_v2, int) else 99,
+                                (wish_order or {}).get(str(_vv.name or ""), 10_000),
+                            )
+                            if _vkey <= _tkey:
+                                continue
+                            _d3.items.remove(_vv)
+                            _t3.unplaced.append(
+                                UnplacedCandidate(
+                                    name=_vv.name,
+                                    name_en=_vv.name_en,
+                                    poi_id=_vv.poi_id,
+                                    best_visit_time=getattr(
+                                        _vv, "best_visit_time", None
+                                    ),
+                                    category=_vv.category,
+                                    tier=_vv.tier,
+                                    duration_minutes=_vv.duration_minutes,
+                                    location=_vv.location,
+                                    city=_vv.city,
+                                    day_hint=_d3.day,
+                                    reason="yield_must",
+                                )
+                            )
+                            _ev_notes3.append(
+                                L(
+                                    f"「{_vv.name}」为必去「{must.name}」端点压缩档让位"
+                                    f"（第{_d3.day}天）——要加回可指定其他天",
+                                    f'"{_vv.name}" stepped aside for must-visit '
+                                    f'"{must.name}" on day {_d3.day} (endpoint '
+                                    "compressed slot) — name another day to add "
+                                    "it back",
+                                )
+                            )
+                            logger.warning(
+                                "plan: endpoint slot evicted %s for %s (day %d)",
+                                _vv.name,
+                                must.name,
+                                _d3.day,
+                            )
                         _must_visit_room_sweep(_t3, cap_relax=True)
                         # 铁律 19 只认「钉住时刻」（同跨日试宿口径）：清算后
                         # 摘钉求解，采纳后按解出时刻回钉。
@@ -31958,6 +32094,29 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                             for _vv in _dd.items
                         )
                         if not _placed3:
+                            _gg = next(
+                                (
+                                    _q
+                                    for _dd2 in _cand3.days
+                                    for _q in _dd2.items
+                                    if isinstance(_q, VisitItem)
+                                    and _q.item_id == must.item_id
+                                ),
+                                None,
+                            )
+                            logger.warning(
+                                "plan: ladder try %s dur=%s solved=%s placed=False"
+                                " cand=%s",
+                                must.name,
+                                _try,
+                                _solved3 is not None,
+                                (
+                                    "day=%s start=%s pin=%s"
+                                    % (_gg.day, _gg.start_time, _gg.pinned)
+                                    if _gg is not None
+                                    else "MISSING"
+                                ),
+                            )
                             continue
                         _kept3 = {
                             _vv.item_id
@@ -32015,6 +32174,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                                 f"to ~{_try} min (originally {_full} min)",
                             )
                         )
+                        notes.extend(_ev_notes3)
                         logger.warning(
                             "plan: endpoint must %s kept on day %d compressed "
                             "%d->%d min",
@@ -32195,6 +32355,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         plan: ItineraryPlan,
         protect: frozenset[str] | set[str] = frozenset(),
         tier_by_name: dict[str, int] | None = None,
+        wish_order: dict[str, int] | None = None,
     ) -> ItineraryPlan:
         """终闸：无时刻参访卡清算（2026-11-03 Day4 城郊森林公园案）。
         旧版嵌在「转场日清算有产出」条件下才重解+移除——普通日 LNS
@@ -32232,7 +32393,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             # 开跨日克隆试宿通道——挪日/回头重试都跳过 pinned，不開此闸
             # 必去只能灰卡终局。成功才采纳，被挤者留痕作「想去」chip。
             plan, rescue_notes = self._must_visit_crossday_rescue(
-                plan, protect, tier_by_name
+                plan, protect, tier_by_name, wish_order
             )
             plan.assumptions.extend(rescue_notes)
         if _has_untimed_visits(plan):
