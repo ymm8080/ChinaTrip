@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app import __version__
 from app.api.amap import router as amap_router
+from app.api.app_ready import router as app_ready_router
 from app.api.asr import router as asr_router
 from app.api.auth import router as auth_router
 from app.api.backfill import router as backfill_router
@@ -171,6 +172,7 @@ def create_app() -> FastAPI:
     app.include_router(payments_router)
     app.include_router(call_router)
     app.include_router(travelers_router)
+    app.include_router(app_ready_router)
     app.include_router(tasks_router)
     app.include_router(metrics_router)
 

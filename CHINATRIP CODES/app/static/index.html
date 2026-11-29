@@ -700,7 +700,7 @@
               </select>
             </label>
             <label class="fld"><span data-i18n="me.tv.phone">手机号</span> <input type="tel" id="tvPhone" autocomplete="off" style="width:130px"></label>
-            <label class="fld"><span data-i18n="me.tv.email">邮箱</span> <input type="email" id="tvEmail" style="width:160px"></label>
+            <label class="fld"><span data-i18n="me.tv.email">邮箱</span><span style="color:var(--err)">*</span> <input type="email" id="tvEmail" required autocomplete="email" style="width:160px"></label>
           </div>
           <label class="chip" style="margin-top:8px;display:inline-flex;align-items:center;gap:6px">
             <input type="checkbox" id="tvConsent"> <span data-i18n="me.tv.consent">我已阅读并同意上述资料仅用于代客预订（加密保存，可随时删除）</span>
@@ -711,6 +711,14 @@
             <button class="btn plain" id="tvExport" data-i18n="me.tv.export">⬇️ 导出明文</button>
             <button class="btn ghost" id="tvWipe" data-i18n="me.tv.wipe">🗑 清空全部</button>
           </div>
+        </div>
+
+        <div class="zone">
+          <h4 data-i18n="me.ar.title">📱 出行 App 注册流水线</h4>
+          <div class="muted" data-i18n="me.ar.notice">注册在各 App 官方页面完成，验证码/短信码/隐私同意只能本人操作；这里负责校验资料、直达注册页，并把注册结果显示在上方出行人名片上。</div>
+          <div id="arProgress" style="margin-top:8px"></div>
+          <div id="arGrid" style="margin-top:8px;display:flex;flex-direction:column;gap:6px"></div>
+          <div id="arSheet"></div>
         </div>
 
         <div class="zone">
@@ -7025,8 +7033,11 @@ async function tvLoad() {
     if (body.consent_notice) notice.textContent = body.consent_notice;
     box.innerHTML = "";
     const items = body.travelers || [];
+    AR.travelers = items;
+    AR.sel = items.some(t => t.id === AR.sel) ? AR.sel : ((items[0] && items[0].id) || null);
     if (!items.length) {
       box.appendChild(el('<div class="muted">' + I18N.tf("me.tv.empty", "还没有出行人。填好下方表单并勾选同意后保存。") + "</div>"));
+      arRender();
       return;
     }
     items.forEach(t => {
@@ -7034,7 +7045,7 @@ async function tvLoad() {
       row.appendChild(el("<div><b>" + esc(t.label || t.full_name_en) + "</b> · " + esc(t.full_name_en) +
         (t.full_name_zh ? " / " + esc(t.full_name_zh) : "") +
         ' <span class="badge">' + esc(tvDocLabel(t)) + " " + esc(t.doc_number_masked || "") + "</span>" +
-        (t.doc_expiry ? ' <span class="muted">' + I18N.tf("me.tv.exp", "有效期至 ") + esc(t.doc_expiry) + "</span>" : "") + "</div>"));
+        (t.doc_expiry ? ' <span class="muted">' + I18N.tf("me.tv.exp", "有效期至 ") + esc(t.doc_expiry) + "</span>" : "") + arBadges(t) + "</div>"));
       row.appendChild(el('<div class="muted">' + I18N.tf("me.tv.nat", "国籍") + " " + esc(t.nationality || "?") +
         (t.date_of_birth ? " · " + t.date_of_birth : "") +
         (t.gender ? " · " + t.gender.toUpperCase() : "") +
@@ -7057,6 +7068,7 @@ async function tvLoad() {
       row.appendChild(ops);
       box.appendChild(row);
     });
+    arRender();
   } catch (err) { failToast(err); }
 }
 
@@ -7080,6 +7092,17 @@ document.getElementById("tvSave").onclick = (e) => busy(e.target, async () => {
     email: document.getElementById("tvEmail").value.trim() || null,
     consent: true,
   };
+  // R62：邮箱必填——各预订平台用邮箱收验证码，没有邮箱无法注册（后端同样校验）
+  if (!body.email) {
+    toast(I18N.tf("me.tv.needEmail", "邮箱必填：各平台用邮箱接收验证码"));
+    document.getElementById("tvEmail").focus();
+    return;
+  }
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(body.email)) {
+    toast(I18N.tf("me.tv.badEmail", "邮箱格式不对，请检查"));
+    document.getElementById("tvEmail").focus();
+    return;
+  }
   if (!body.full_name_en) { toast(I18N.tf("me.tv.needName", "拼音姓名必填")); return; }
   if (!body.nationality) { toast(I18N.tf("me.tv.needNat", "国籍必填")); return; }
   if (editing && !docNo) { toast(I18N.tf("me.tv.needDocOnEdit", "编辑模式请重填证件号（脱敏形不可回填）")); return; }
@@ -7089,6 +7112,7 @@ document.getElementById("tvSave").onclick = (e) => busy(e.target, async () => {
     toast(I18N.tf("me.tv.saved", "出行人已保存（证件号已加密）"));
     tvFormReset();
     await tvLoad();
+    arAfterSave();
   } catch (err) { failToast(err); }
 });
 
@@ -7113,6 +7137,224 @@ document.getElementById("tvWipe").onclick = (e) => busy(e.target, async () => {
     await tvLoad();
   } catch (err) { failToast(err); }
 });
+
+/* ================= 出行 App 注册流水线（R62） =================
+ * 目录唯一事实源=后端 app/services/app_catalog.py（GET /api/v1/app-catalog），这里只渲染与回写。
+ * 流程：保存出行人（邮箱必填——各平台用邮箱收验证码）→ 逐个 App「去注册」：就绪校验 →
+ * 点击手势内同步开官方注册页（异步开窗会被拦截器拦）→ 后端记 opened → 邮箱进剪贴板 →
+ * 本人在官方页完成验证码/短信码/隐私同意 → 回来点「已注册」/「已登录可用」，名片出徽章。
+ * 程序不代填第三方页面、不碰验证码：各平台注册都带图形/滑块/短信/邮件码与本人同意，
+ * 绕过=违反平台条款并踩《网络安全法》第 29 条（2025 修正）；没有用户邮箱密码时验证码只能本人读取。 */
+const AR = { catalog: null, travelers: [], sel: null };
+const AR_LEVEL = { pending: 0, opened: 1, registered: 2, verified: 3 };
+
+function arApp(id) {
+  return ((AR.catalog && AR.catalog.apps) || []).find(a => a.id === id) || null;
+}
+function arApps(t) { return (t && t.apps) || {}; }
+function arStatus(t, id) { const e = arApps(t)[id]; return (e && e.status) || "pending"; }
+function arTraveler() { return AR.travelers.find(x => x.id === AR.sel) || AR.travelers[0] || null; }
+function arDone(t, id) { return AR_LEVEL[arStatus(t, id)] >= AR_LEVEL.registered; }
+
+function arStatusText(st) {
+  if (st === "opened") return I18N.tf("me.ar.st.opened", "已打开注册页");
+  if (st === "registered") return I18N.tf("me.ar.st.registered", "已注册");
+  if (st === "verified") return I18N.tf("me.ar.st.verified", "已登录可用");
+  return I18N.tf("me.ar.st.pending", "未开始");
+}
+
+// 出行人名片上的「已注册」徽章（注册成功必须显示在个人页面）
+function arBadges(t) {
+  const done = Object.keys(arApps(t)).filter(id => arDone(t, id));
+  if (!done.length) return "";
+  return ' <span class="badge ok">' + done.map(id => "✅ " + esc((arApp(id) || {}).name || id)).join(" · ") + "</span>";
+}
+
+// 与后端 missing_requirements 同口径的前置校验（省一次 422；后端仍是权威）
+function arMissing(t, app) {
+  const miss = [];
+  const phone = (t.phone_masked || "").replace(/\s+/g, "");
+  (app.needs || []).forEach(n => {
+    if (n === "cn_phone" && !/^\+?(86|852|853|886)/.test(phone)) miss.push(n);
+    if (n === "passport" && t.doc_type !== "passport" && t.doc_type !== "foreign_perm_id") miss.push(n);
+  });
+  return miss;
+}
+
+function arCopyText(text) {
+  if (!text || !navigator.clipboard || !navigator.clipboard.writeText) return false;
+  navigator.clipboard.writeText(text)
+    .then(() => toast(I18N.tf("me.ar.copied", "已复制，到注册页粘贴")))
+    .catch(() => {});
+  return true;
+}
+
+function arSheet(app, kit, miss) {
+  const box = document.getElementById("arSheet");
+  if (!box) return;
+  box.innerHTML = "";
+  const card = el('<div class="card"></div>');
+  card.appendChild(el("<h4>" + esc(app.name) + " · " + esc(I18N.tf("me.ar.sheetTitle", "注册步骤")) + "</h4>"));
+  miss.forEach(code => {
+    const i = (app.needs || []).indexOf(code);
+    card.appendChild(el('<div class="badge err">' + esc(i >= 0 ? app.need_labels[i] : code) + "</div>"));
+  });
+  const ol = el('<ol style="margin:6px 0 0;padding-left:20px"></ol>');
+  (app.steps || []).forEach(s => ol.appendChild(el('<li style="margin:2px 0">' + esc(s) + "</li>")));
+  card.appendChild(ol);
+  const copy = (kit && kit.copy) || {};
+  const row = el('<div class="row" style="gap:6px;margin-top:8px;flex-wrap:wrap"></div>');
+  if (copy.email) {
+    const b = el('<button class="btn mini plain">' + esc(I18N.tf("me.ar.copyEmail", "📋 复制邮箱")) + "</button>");
+    b.onclick = () => arCopyText(copy.email);
+    row.appendChild(b);
+  }
+  if (copy.name) {
+    const b2 = el('<button class="btn mini plain">' + esc(I18N.tf("me.ar.copyName", "📋 复制姓名")) + "</button>");
+    b2.onclick = () => arCopyText(copy.name);
+    row.appendChild(b2);
+  }
+  card.appendChild(row);
+  box.appendChild(card);
+  if (box.scrollIntoView) box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function arStart(app) {
+  const t = arTraveler();
+  if (!t) { toast(I18N.tf("me.ar.noTraveler", "请先保存出行人")); return; }
+  const miss = arMissing(t, app);
+  if (miss.length) {
+    arSheet(app, null, miss);
+    toast(I18N.tf("me.ar.notReady", "资料还不满足这个 App 的注册条件"));
+    return;
+  }
+  // 点击手势内同步开窗；先开页再回写状态（就绪校验后端兜底，失败即关窗提示）
+  const win = window.open(app.signup_url, "_blank");
+  if (win) win.opener = null;
+  (async () => {
+    try {
+      const kit = await api("/api/v1/travelers/" + t.id + "/apps/" + app.id + "/start", {});
+      if (kit.copy && kit.copy.email) arCopyText(kit.copy.email);
+      arSheet(app, kit, []);
+      toast(I18N.tf("me.ar.opened", "已打开官方注册页，邮箱已复制") + " · " + app.name);
+      await tvLoad();
+    } catch (err) {
+      if (win) win.close();
+      const miss2 = err && err.detail && err.detail.missing;
+      if (miss2) {
+        arSheet(app, null, miss2);
+        toast(I18N.tf("me.ar.notReady", "资料还不满足这个 App 的注册条件"));
+      } else failToast(err);
+    }
+  })();
+}
+
+async function arSet(appId, status) {
+  const t = arTraveler();
+  if (!t) return;
+  await api("/api/v1/travelers/" + t.id + "/apps/" + appId, { status: status }, "PUT");
+  await tvLoad();
+  toast(status === "pending"
+    ? I18N.tf("me.ar.resetDone", "已重置")
+    : I18N.tf("me.ar.saved", "已记录：") + arStatusText(status));
+}
+
+function arTile(t, app) {
+  const st = arStatus(t, app.id);
+  const lvl = AR_LEVEL[st];
+  const tile = el('<div class="tile"></div>');
+  let head = "<div><b>" + esc(app.name) + "</b>";
+  if (app.core) head += ' <span class="badge">' + esc(I18N.tf("me.ar.core", "必备")) + "</span>";
+  if (st !== "pending") {
+    head += ' <span class="badge ' + (lvl >= AR_LEVEL.registered ? "ok" : "warn") + '">' + esc(arStatusText(st)) + "</span>";
+  }
+  tile.appendChild(el(head + "</div>"));
+  tile.appendChild(el('<div class="muted">' + esc((app.uses || []).join(" · ")) + "</div>"));
+  tile.appendChild(el('<div class="muted">' + esc(app.auth) +
+    ((app.verify || []).length ? " · " + esc(app.verify.join(" · ")) : "") +
+    " · " + esc(app.english) + " · " +
+    esc(app.ios_cn_store
+      ? I18N.tf("me.ar.cnStore", "大陆 App Store 可装")
+      : I18N.tf("me.ar.overseasStore", "需海外 Apple ID / Google Play")) + "</div>"));
+  if (app.note) tile.appendChild(el('<div class="muted" style="margin-top:2px">' + esc(app.note) + "</div>"));
+  const ops = el('<div class="ops"></div>');
+  if (lvl < AR_LEVEL.verified) {
+    const bGo = el('<button class="btn mini">' + (lvl === AR_LEVEL.pending
+      ? esc(I18N.tf("me.ar.go", "去注册"))
+      : esc(I18N.tf("me.ar.goAgain", "再去一次"))) + "</button>");
+    bGo.onclick = () => arStart(app);
+    ops.appendChild(bGo);
+  }
+  if (lvl < AR_LEVEL.registered) {
+    const bReg = el('<button class="btn mini plain">' + esc(I18N.tf("me.ar.markRegistered", "✓ 已注册")) + "</button>");
+    bReg.onclick = (ev) => busy(ev.target, () => arSet(app.id, "registered"));
+    ops.appendChild(bReg);
+  }
+  if (lvl < AR_LEVEL.verified) {
+    const bVer = el('<button class="btn mini plain">' + esc(I18N.tf("me.ar.markVerified", "✓ 已登录可用")) + "</button>");
+    bVer.onclick = (ev) => busy(ev.target, () => arSet(app.id, "verified"));
+    ops.appendChild(bVer);
+  }
+  if (lvl > AR_LEVEL.pending) {
+    const bReset = el('<button class="btn mini ghost">' + esc(I18N.tf("me.ar.reset", "↺ 重置")) + "</button>");
+    bReset.onclick = (ev) => busy(ev.target, () => arSet(app.id, "pending"));
+    ops.appendChild(bReset);
+  }
+  tile.appendChild(ops);
+  return tile;
+}
+
+function arRender() {
+  const grid = document.getElementById("arGrid");
+  const prog = document.getElementById("arProgress");
+  if (!grid || !prog) return;
+  grid.innerHTML = "";
+  if (!AR.catalog) { prog.innerHTML = ""; return; }
+  if (!AR.travelers.length) {
+    prog.innerHTML = '<div class="muted">' + esc(I18N.tf("me.ar.empty", "还没有出行人：先在上方填好资料（邮箱必填）并保存。")) + "</div>";
+    return;
+  }
+  const t = arTraveler();
+  AR.sel = t.id;
+  const apps = AR.catalog.apps || [];
+  const core = apps.filter(a => a.core);
+  let head = "";
+  if (AR.travelers.length > 1) {
+    head = '<div class="row" style="gap:6px;align-items:center;flex-wrap:wrap"><span class="muted">' +
+      esc(I18N.tf("me.ar.for", "为谁注册")) + '</span><select id="arTraveler">' +
+      AR.travelers.map(x => '<option value="' + esc(x.id) + '"' + (x.id === t.id ? " selected" : "") + ">" +
+        esc(x.label || x.full_name_en) + "</option>").join("") + "</select></div>";
+  }
+  const coreDone = core.filter(a => arDone(t, a.id)).length;
+  const allDone = apps.filter(a => arDone(t, a.id)).length;
+  prog.innerHTML = head + '<div class="row" style="gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px"><b style="font-size:13px">' +
+    esc(I18N.tf("me.ar.progress", "就绪进度")) + "</b>" +
+    '<span class="badge ok">' + esc(I18N.tf("me.ar.coreDone", "必备 {n}/{m} 已就绪").replace("{n}", coreDone).replace("{m}", core.length)) + "</span>" +
+    '<span class="badge">' + esc(I18N.tf("me.ar.allDone", "全部 {n}/{m}").replace("{n}", allDone).replace("{m}", apps.length)) + "</span></div>";
+  apps.forEach(app => grid.appendChild(arTile(t, app)));
+  const sel = document.getElementById("arTraveler");
+  if (sel) sel.onchange = () => { AR.sel = sel.value; arRender(); };
+}
+
+async function arInit() {
+  if (AR.catalog) return;
+  AR.catalog = await api("/api/v1/app-catalog", undefined, "GET");
+  if (TV.loaded) await tvLoad(); // 名片徽章要用目录里的 App 名
+  else arRender();
+}
+
+// 语言切换：目录文案随 X-Lang 重取（否则英文模式下面板里的 App 说明仍是旧语言）
+window.addEventListener("i18n:change", () => {
+  AR.catalog = null;
+  if (TV.loaded) arInit().catch(failToast);
+});
+
+function arAfterSave() {
+  // 保存出行人后把视线带到流水线（自动开第三方注册页不可行，见上方说明）
+  const grid = document.getElementById("arGrid");
+  if (grid && grid.scrollIntoView) grid.scrollIntoView({ behavior: "smooth", block: "start" });
+  setTimeout(() => toast(I18N.tf("me.ar.afterSave", "下一步：在下方「出行 App 注册流水线」逐个完成注册")), 1500);
+}
 
 /* ================= 订单回填（预订 tab 底部，铁律 22 跳转埋点闭环） ================= */
 
@@ -7239,6 +7481,7 @@ document.querySelector('.nav-item[data-tab="me"]').addEventListener("click", () 
   if (!ME.loaded) prLoad();
   if (!document.getElementById("lkList").childElementCount) lkLoad();
   if (!TV.loaded) tvLoad();
+  if (!AR.catalog) arInit().catch(failToast);
 });
 document.querySelector('.nav-item[data-tab="book"]').addEventListener("click", () => { if (!BF.loaded) bfLoad(); });
 

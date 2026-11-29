@@ -472,6 +472,7 @@ def test_api_restaurant_intent_attaches_registered_traveler(monkeypatch, tmp_pat
             "doc_number": "E12345678",
             "nationality": "US",
             "phone": "+12025550123",
+            "email": "john@example.com",  # R62：邮箱必填（收验证码）
             "consent": True,
         },
         headers=DEVICE,

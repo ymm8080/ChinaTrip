@@ -12,12 +12,18 @@
 
 存储：内存 dict 热路径 + SQLite write-through（payments.PaymentStore 同款
 单连接 + Lock 模式）。审计表只记 (时间, 主体, 动作)，不含任何字段值。
+
+R62（2026-11-29）：
+* ``email`` 必填且校验格式——各预订平台用邮箱收验证码，没有邮箱就无法注册；
+* 每条出行人资料带 ``apps``（App 就绪状态机 pending→opened→registered→
+  verified），由个人主页「出行 App 注册流水线」回写，注册本身在官方页面由本人完成。
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import threading
 import uuid
@@ -28,6 +34,12 @@ from cryptography.fernet import Fernet, InvalidToken
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
+from app.services.app_catalog import (
+    APPS_BY_ID,
+    STATUSES,
+    missing_requirements,
+    registration_kit,
+)
 from app.services.lang_ctx import L
 
 logger = logging.getLogger(__name__)
@@ -69,6 +81,27 @@ class TravelerNotFound(TravelerError):
     pass
 
 
+class TravelerNotReady(TravelerError):
+    """出行人资料不满足某 App 的注册前提（如 12306 要 +86 等手机号）。"""
+
+    def __init__(self, missing: list[str]) -> None:
+        super().__init__("app_not_ready")
+        self.missing = missing
+
+
+_EMAIL_RX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _clean_email(raw: str | None) -> str:
+    """邮箱必填（收验证码用）；格式只做最小校验，不做可达性探测。"""
+    email = (raw or "").strip()
+    if not email:
+        raise InvalidTraveler("email_required")
+    if len(email) > 254 or not _EMAIL_RX.match(email):
+        raise InvalidTraveler("invalid_email")
+    return email
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -108,6 +141,7 @@ class TravelerRecord(BaseModel):
     gender: str | None = None
     phone_masked: str = ""
     email: str | None = None
+    apps: dict[str, dict] = {}  # R62：App 就绪状态 {app_id: {status, at}}
     consent: bool = False
     consent_at: str | None = None
     created_at: str = ""
@@ -170,6 +204,8 @@ class TravelerStore:
         for tid, owner_key, payload in rows:
             try:
                 record, doc_plain, phone_plain = self._decrypt_row(payload)
+                # R62 之前的存量行没有 apps：补默认值，出参形状恒定
+                record.setdefault("apps", {})
             except InvalidTraveler:
                 logger.warning("travelers: skipping undecryptable row %s", tid)
                 continue
@@ -235,7 +271,8 @@ class TravelerStore:
             "nationality": data.nationality.strip(),
             "date_of_birth": data.date_of_birth,
             "gender": data.gender,
-            "email": (data.email or "").strip() or None,
+            "email": _clean_email(data.email),
+            "apps": {},  # R62：App 就绪状态随资料走（删除/清空即级联清掉）
             "consent": True,
             "consent_at": now,
             "created_at": now,
@@ -272,7 +309,7 @@ class TravelerStore:
                 "nationality": data.nationality.strip(),
                 "date_of_birth": data.date_of_birth,
                 "gender": data.gender,
-                "email": (data.email or "").strip() or None,
+                "email": _clean_email(data.email),
                 "updated_at": _now_iso(),
             }
         )
@@ -329,6 +366,65 @@ class TravelerStore:
                 (traveler_id, owner_key, payload),
             )
             self._conn.commit()
+
+    @staticmethod
+    def _level(status: str) -> int:
+        return STATUSES.index(status) if status in STATUSES else 0
+
+    # --- App 就绪（R62）------------------------------------------------------
+
+    def start_app(self, owner_key: str, traveler_id: str, app_id: str) -> dict:
+        """流水线「去注册」：校验前提 → 状态推进到 opened → 回注册包。
+
+        只做就绪校验与状态回写，不向任何第三方站点提交请求。
+        """
+        app = APPS_BY_ID.get(app_id)
+        if app is None:
+            raise InvalidTraveler("unknown_app")
+        bucket = self._rows.get(owner_key, {})
+        row = bucket.get(traveler_id)
+        if row is None:
+            raise TravelerNotFound(traveler_id)
+        record, doc_plain, phone_plain = row
+        missing = missing_requirements(record, phone_plain, app)
+        if missing:
+            raise TravelerNotReady(missing)
+        entry = dict(record.setdefault("apps", {}).get(app_id) or {"status": "pending"})
+        if self._level(entry.get("status", "pending")) < self._level("opened"):
+            entry = {"status": "opened", "at": _now_iso()}
+        record["apps"][app_id] = entry
+        bucket[traveler_id] = (record, doc_plain, phone_plain)
+        self._persist(owner_key, traveler_id)
+        self._audit(owner_key, f"app_open:{app_id}")
+        return registration_kit(record, app, entry)
+
+    def set_app_status(
+        self, owner_key: str, traveler_id: str, app_id: str, status: str
+    ) -> dict:
+        """状态机：只许前进（pending→opened→registered→verified）或重置回 pending。"""
+        if app_id not in APPS_BY_ID:
+            raise InvalidTraveler("unknown_app")
+        if status not in STATUSES:
+            raise InvalidTraveler("invalid_status")
+        bucket = self._rows.get(owner_key, {})
+        row = bucket.get(traveler_id)
+        if row is None:
+            raise TravelerNotFound(traveler_id)
+        record, doc_plain, phone_plain = row
+        apps = record.setdefault("apps", {})
+        current = self._level((apps.get(app_id) or {}).get("status", "pending"))
+        target = self._level(status)
+        if target < current and status != "pending":
+            raise InvalidTraveler("status_regression")
+        apps[app_id] = (
+            {"status": "pending"}
+            if status == "pending"
+            else {"status": status, "at": _now_iso()}
+        )
+        bucket[traveler_id] = (record, doc_plain, phone_plain)
+        self._persist(owner_key, traveler_id)
+        self._audit(owner_key, f"app_status:{app_id}:{status}")
+        return self._masked(record)
 
     @staticmethod
     def _masked(record: dict) -> dict:
