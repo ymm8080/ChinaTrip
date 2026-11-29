@@ -79,6 +79,7 @@ from app.services.agent.plan import (
     _count_text_dates,
     _enforce_city_coherence,
     _extract_transport_numbers,
+    _fallback_sequence_times,
     _find_transfer_item,
     _leg_date_iso,
     _normalize_city,
@@ -98,6 +99,7 @@ from app.services.agent.plan import (
     heal_leg_gaps,
     heal_meal_cards,
     heal_non_meal_meal_cards,
+    validate_plan,
 )
 from app.services.agent.wish_fast import consume_fast_turn
 from app.services.ctrip_hours import get_ctrip_hours
@@ -693,11 +695,6 @@ async def start_plan_from_itinerary(
     return body
 
 
-def _time_plus(t: time, minutes: int) -> time:
-    """time + 分钟（跨午夜回绕到 00:00 起）。"""
-    return (datetime.combine(datetime.min, t) + timedelta(minutes=minutes)).time()
-
-
 async def _heal_intercity_evening_stubs(
     session: PlanSession, agent: PlanningAgent
 ) -> list[str]:
@@ -749,7 +746,9 @@ async def _heal_intercity_evening_stubs(
             continue
         # R56d 守卫（钉住铁律 > 傍晚到达偏好）：目的地当天有钉住卡落在傍晚
         # 到达之前 → 保留原上午桩（钉住卡不可重排，先游目的地再登机是矛盾盘）。
-        _day_plan = next((d for d in plan.days if d.day == day_no), None)
+        _day_plan = next(
+            (d for d in session.plan.days if d.day == day_no), None
+        )
         _pinned_before = [
             x
             for x in ((_day_plan.items if _day_plan else None) or [])
@@ -787,134 +786,193 @@ async def _heal_intercity_evening_stubs(
         session.plan.assumptions.append(
             L(
                 f"城际交通时刻已按「傍晚出发、当晚到达」口径更新（{frm}→{to}）",
-                f"Intercity transfer {frm}→{to} rescheduled to the evening-arrival policy",
+                f"Intercity transfer {frm}→{to} rescheduled "
+                f"to the evening-arrival policy",
             )
         )
 
-    # R56d 回改通道：已改傍晚的城际腿若与目的地当天钉住卡冲突（钉住卡早于
-    # 到达）→ 改回最早上午班（钉住铁律 19 > 傍晚到达偏好）；幂等（改回后
-    # start<12:00 不再命中）。无上午班/上午班仍冲突时不动、不加噪音。
-    for _day in plan.days:
-        for _leg in [x for x in (_day.items or []) if isinstance(x, TransferItem)]:
-            if _leg.mode != "flight" or not _leg.to_city:
-                continue
-            if origin and _normalize_city(_leg.to_city) == _normalize_city(origin):
-                continue  # 早回上午窗=既有拍板
-            if (
-                not _leg.start_time
-                or not _leg.end_time
-                or _leg.start_time < time(12, 0)
-            ):
-                continue
-            _pinned_before = [
-                x
-                for x in (_day.items or [])
-                if not isinstance(x, TransferItem)
-                and x.pinned
-                and x.start_time
-                and x.end_time
-                and _normalize_city(getattr(x, "city", "") or "")
-                == _normalize_city(_leg.to_city)
-                and x.start_time < _leg.end_time
-            ]
-            if not _pinned_before:
-                continue
-            _morning = await build_flight_transfer_item(
-                agent._flights,
-                from_city=_leg.from_city or "",
-                to_city=_leg.to_city,
-                date=_leg_date_iso(getattr(session, "start_date", None), _leg.day),
-                day=_leg.day,
-                seq=_leg.seq or 0,
-                item_id=_leg.item_id,
-                preferred_window=(time(8, 0), time(12, 0)),
-            )
-            if _morning is None or not _morning.start_time:
-                continue
-            if _morning.start_time >= time(12, 0):
-                continue
-            if _morning.end_time and _morning.end_time > min(
-                x.start_time for x in _pinned_before
-            ):
-                continue  # 上午班仍压住钉住卡 → 诚实保留（不硬掰）
-            _r2, _s2, _n2 = agent._apply_transfer_schedule(
-                session,
-                _leg.item_id,
-                mode=_morning.mode,
-                start_time=_morning.start_time,
-                end_time=_morning.end_time,
-                duration_minutes=_morning.duration_minutes,
-                train_no=None,
-                flight_no=_morning.flight_no,
-            )
-            notes.extend(_n2)
-            session.plan.assumptions.append(
-                L(
-                    f"城际腿与当日钉住景点冲突，已改回最早上午班（{_leg.from_city}→{_leg.to_city}）",
-                    f"Intercity leg conflicted with a same-day pinned sight; moved back "
-                    f"to the earliest morning flight ({_leg.from_city}→{_leg.to_city})",
-                )
-            )
-
-    # R56d 到达后重排：目的地「酒店入住/回酒店夜卡」早于到达 → 顺延（入住=
-    # 到达+30 分，夜卡随后 60 分）；出发城晨卡因傍晚班停在清晨 → 回 08:30
-    # 日始。只动非钉系统卡，幂等（顺延后不再命中）。
-    for _day in plan.days:
-        _legs = [
-            x
-            for x in (_day.items or [])
-            if isinstance(x, TransferItem) and x.to_city and x.start_time and x.end_time
-        ]
-        for _leg in _legs:
-            _to = _normalize_city(_leg.to_city)
-            _from = _normalize_city(_leg.from_city or "")
-            _cards = [x for x in (_day.items or []) if not isinstance(x, TransferItem)]
-            _shifted_end = None
-            for _ci in [
-                x
-                for x in _cards
-                if not x.pinned
-                and (x.item_id or "").startswith("hotel-checkin")
-                and _normalize_city(getattr(x, "city", "") or "") == _to
-                and x.start_time
-                and x.start_time < _leg.end_time
+    # R56d 回改通道（有界重扫）：已改傍晚的城际腿若与目的地当天钉住卡冲突
+    # （钉住卡早于到达）→ 改回最早上午班（钉住铁律 19 > 傍晚到达偏好）。
+    # 改乘链会整体替换 session.plan（deepcopy 候选盘），每次链后必须重扫。
+    for _round in range(4):
+        _acted = False
+        for _day in session.plan.days:
+            for _leg in [
+                x for x in (_day.items or []) if isinstance(x, TransferItem)
             ]:
-                _dur = _ci.duration_minutes or 60
-                _ci.start_time = _time_plus(_leg.end_time, 30)
-                _ci.end_time = _time_plus(_ci.start_time, _dur)
-                _shifted_end = _ci.end_time
-            if _shifted_end is not None:
-                for _ni in [
+                if _leg.mode != "flight" or not _leg.to_city:
+                    continue
+                if origin and _normalize_city(_leg.to_city) == _normalize_city(origin):
+                    continue  # 早回上午窗=既有拍板
+                if (
+                    not _leg.start_time
+                    or not _leg.end_time
+                    or _leg.start_time < time(12, 0)
+                ):
+                    continue
+                _pinned_before = [
                     x
-                    for x in _cards
-                    if not x.pinned
-                    and (x.item_id or "").startswith("hotel-night")
-                    and _normalize_city(getattr(x, "city", "") or "") == _to
+                    for x in (_day.items or [])
+                    if not isinstance(x, TransferItem)
+                    and x.pinned
                     and x.start_time
-                    and x.start_time < _shifted_end
-                ]:
-                    _ndur = _ni.duration_minutes or 60
-                    _ni.start_time = _shifted_end
-                    _ni.end_time = _time_plus(_shifted_end, _ndur)
+                    and x.end_time
+                    and _normalize_city(getattr(x, "city", "") or "")
+                    == _normalize_city(_leg.to_city)
+                    and x.start_time < _leg.end_time
+                ]
+                if not _pinned_before:
+                    continue
+                _morning = await build_flight_transfer_item(
+                    agent._flights,
+                    from_city=_leg.from_city or "",
+                    to_city=_leg.to_city,
+                    date=_leg_date_iso(
+                        getattr(session, "start_date", None), _leg.day
+                    ),
+                    day=_leg.day,
+                    seq=_leg.seq or 0,
+                    item_id=_leg.item_id,
+                    preferred_window=(time(8, 0), time(12, 0)),
+                )
+                if _morning is None or not _morning.start_time:
+                    continue
+                if _morning.start_time >= time(12, 0):
+                    continue
+                if _morning.end_time and _morning.end_time > min(
+                    x.start_time for x in _pinned_before
+                ):
+                    continue  # 上午班仍压住钉住卡 → 诚实保留（不硬掰）
+                agent._apply_transfer_schedule(
+                    session,
+                    _leg.item_id,
+                    mode=_morning.mode,
+                    start_time=_morning.start_time,
+                    end_time=_morning.end_time,
+                    duration_minutes=_morning.duration_minutes,
+                    train_no=None,
+                    flight_no=_morning.flight_no,
+                )
                 session.plan.assumptions.append(
                     L(
-                        f"目的地酒店卡已顺延到城际到达之后（{_leg.to_city}）",
-                        f"Destination hotel cards moved after the intercity arrival ({_leg.to_city})",
+                        f"城际腿与当日钉住景点冲突，已改回最早上午班（{_leg.from_city}→{_leg.to_city}）",
+                        f"Intercity leg conflicts with a pinned sight; reverted to "
+                        f"the earliest morning flight "
+                        f"({_leg.from_city}→{_leg.to_city})",
                     )
                 )
-            if _leg.start_time >= time(12, 0):
-                for _mi in [
-                    x
-                    for x in _cards
-                    if not x.pinned
-                    and (x.item_id or "").startswith("hotel-morning")
-                    and _from
-                    and _normalize_city(getattr(x, "city", "") or "") == _from
-                    and x.start_time
-                    and x.start_time < time(8, 30)
-                ]:
-                    _mi.start_time = time(8, 30)
-                    _mi.end_time = time(9, 0)
+                _acted = True
+                break
+            if _acted:
+                break
+        if not _acted:
+            break
+
+    return notes
+    return notes
+
+
+def _reseat_arrival_hotel_after_intercity(
+    session: PlanSession, agent: PlanningAgent
+) -> list[str]:
+    """R57 续（2026-11-29 用户令「城市交通腿放在下午/晚上到达」）：傍晚城际
+    腿改点后，到达城的酒店入住/夜卡若仍排在腿之前（时刻早于到达），按列表
+    序挪到腿之后并显式落位（start=到达时刻，end=+时长）——「先飞行、后入
+    住」。类级判据：VisitItem.category==hotel 且 city==transfer.to_city 且
+    出发≥12:00 的腿；钉住件/餐卡/出发城件不动；幂等（挪后 start≥到达即不
+    再命中）。注意须在 reanchor_hotel_cards 之后执行（reanchor 会把酒店卡
+    拉回腿部之前，显式时刻落位后不再回拉）。"""
+    plan = session.plan
+    if plan is None:
+        return []
+    moves: list[tuple[int, str, list[str]]] = []
+    for di, day in enumerate(plan.days):
+        items = day.items or []
+        xfer_idx = next(
+            (
+                k
+                for k, i in enumerate(items)
+                if isinstance(i, TransferItem)
+                and i.from_city
+                and i.to_city
+                and i.start_time is not None
+                and i.end_time is not None
+                and i.start_time >= time(12, 0)
+            ),
+            None,
+        )
+        if xfer_idx is None:
+            continue
+        xfer = items[xfer_idx]
+        to_norm = _normalize_city(xfer.to_city)
+        late = [
+            i.item_id
+            for i in items[:xfer_idx]
+            if isinstance(i, VisitItem)
+            and i.category == "hotel"
+            and not getattr(i, "pinned", False)
+            and _normalize_city(getattr(i, "city", "") or "") == to_norm
+            and (i.start_time is None or i.start_time < xfer.end_time)
+        ]
+        if late:
+            moves.append((di, xfer.item_id, late))
+    if not moves:
+        return []
+    candidate = plan.model_copy(deep=True)
+    notes: list[str] = []
+    # 既有链先行：fallback 列表序 + 酒店卡重锚（会把到达城酒店卡拉回腿部
+    # 之前——随后在此显式归位并落时刻）。
+    _fallback_sequence_times(candidate, keep_list_order=True)
+    reanchor_hotel_cards(candidate.days)
+    for di, xfer_id, late_ids in moves:
+        c_day = candidate.days[di]
+        c_items = c_day.items or []
+        x_idx = next(
+            (
+                k
+                for k, i in enumerate(c_items)
+                if isinstance(i, TransferItem) and i.item_id == xfer_id
+            ),
+            None,
+        )
+        if x_idx is None:
+            continue
+        xfer_c = c_items[x_idx]
+        moving = [
+            i
+            for i in c_items[:x_idx]
+            if isinstance(i, VisitItem) and i.item_id in set(late_ids)
+        ]
+        if not moving:
+            continue
+        for i in moving:
+            c_items.remove(i)
+        x_idx = next(
+            (
+                k
+                for k, i in enumerate(c_items)
+                if isinstance(i, TransferItem) and i.item_id == xfer_id
+            ),
+            x_idx,
+        )
+        for off, i in enumerate(moving, start=1):
+            c_items.insert(x_idx + off, i)
+        for i in moving:
+            dur = i.duration_minutes or 60
+            base = (xfer_c.end_time.hour * 60 + xfer_c.end_time.minute) + 30 * (off - 1)
+            i.start_time = time(base // 60 % 24, base % 60)
+            i.end_time = time((base + dur) // 60 % 24, (base + dur) % 60)
+        notes.append(
+            L(
+                f"第{c_day.day}天到达城酒店卡已挪到城际腿之后（先飞行、后入住）",
+                f"Day {c_day.day}: arrival-city hotel card moved after the "
+                f"intercity leg (fly first, check in after)",
+            )
+        )
+    validate_plan(candidate, poi_hours=[])
+    annotate_legs(candidate)
+    agent._replay_measured_legs(candidate)
+    session.plan = candidate
     return notes
 
 
@@ -953,6 +1011,12 @@ async def get_plan_session(
             logger.warning(
                 "plan/session %s intercity-evening heal: %s", session_id, note
             )
+    if not _keep_seq:
+        for note in _reseat_arrival_hotel_after_intercity(session, agent):
+            logger.warning(
+                "plan/session %s intercity-hotel-reseat: %s", session_id, note
+            )
+
 
     # 腿间隔读闸（2026-11-03 Day2 大明宫→城墙 15:00 零车程事故）：
     # 11-02 前旧兜底产物带腿重排自愈，钉/餐不动，装不下留空披露。
