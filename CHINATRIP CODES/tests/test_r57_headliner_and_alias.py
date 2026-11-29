@@ -12,6 +12,7 @@
    fill 候选时原位升格、不造双候选）；coverage 字典序第一层保证排得下必
    在场；1 日窗不提升；宽度不足零扰动。
 """
+
 from types import SimpleNamespace
 
 from test_poi_details import _store_with_rows
@@ -96,9 +97,7 @@ class _AliasSession:
 def test_candidate_by_name_binds_alias_short_form():
     """口语短名（大熊猫基地）经别名等值落到真实 POI——落地链不再依赖图商检索。"""
     shared = {"poi_calls": 0}
-    store = PoiDetailStore(
-        session_factory=lambda: _AliasSession([_poi_row()], shared)
-    )
+    store = PoiDetailStore(session_factory=lambda: _AliasSession([_poi_row()], shared))
     row = store.candidate_by_name("成都", "大熊猫基地")
     assert row is not None
     assert row["name"] == "成都大熊猫繁育研究基地"
@@ -154,9 +153,7 @@ def _pool_store(rows):
 
         def top_pois_in_city(self, city, limit=30, *, exclude_food=True):
             return [
-                dict(r)
-                for r in self._src_rows
-                if (r.get("city") or "成都") == city
+                dict(r) for r in self._src_rows if (r.get("city") or "成都") == city
             ][:limit]
 
     return _PoolStore(rows)
@@ -206,11 +203,7 @@ def test_headliner_promoted_as_wish_on_multi_day_city():
     wish = snap.request.wishes[0]
     assert wish.name == "成都大熊猫繁育研究基地"
     assert wish.kind == "wish"
-    hits = [
-        c
-        for c in snap.candidates
-        if c.name == "成都大熊猫繁育研究基地"
-    ]
+    hits = [c for c in snap.candidates if c.name == "成都大熊猫繁育研究基地"]
     assert len(hits) == 1, "同 POI 不得出现双候选"
     assert hits[0].kind == "requested"
     assert hits[0].rid == wish.rid
