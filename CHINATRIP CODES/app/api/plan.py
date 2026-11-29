@@ -1929,6 +1929,123 @@ def _strip_untimed_items(plan):
     return plan.model_copy(update={"days": days, "unplaced": unplaced})
 
 
+def _leg_origin_key(item):
+    """R58b：腿端点坐标键（6 位小数）——实测回灌的坐标对匹配键。
+
+    真坐标优先，锚定占位卡回退 anchor_location（与 legs._leg_point 同口径）。"""
+    pt = getattr(item, "location", None) or getattr(item, "anchor_location", None)
+    if pt is None:
+        return None
+    try:
+        return (round(float(pt.lon), 6), round(float(pt.lat), 6))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+#: 实测腿字段全集（R58b 快照/回灌口径——少一个字段都会让 wire 行缺角）
+_R58_LEG_FIELDS = (
+    "distance_to_next_km",
+    "next_walk_minutes",
+    "next_leg_mode",
+    "next_leg_minutes",
+    "next_leg_cost_cny",
+    "next_leg_cost_note",
+    "leg_source",
+    "next_leg_detail",
+)
+
+
+def _measured_leg_snapshot(plan):
+    """R58b：按「起点坐标, 终点坐标」对快照盘上的图商实测腿。
+
+    读路径热修（必去让位/撤卡后的全量重算）与响应层自由餐卡填充都会
+    annotate——直线估算把实测覆盖（用户实报：库里酒店→迪士尼已是
+    34.5km/65 分/¥93 实测，wire 又回 20.18km/37 分/¥57 直线估算）。
+    前向对取 leg_pairs 的端点；纯打车回城明细取（卡坐标, 城市锚点）。"""
+    snap: dict = {}
+    if plan is None:
+        return snap
+    from app.services.itinerary.legs import _day_city_anchor, leg_pairs
+
+    days = list(getattr(plan, "days", ()) or ())
+    anchors = {}
+    for day in days:
+        pt, _name = _day_city_anchor(day)
+        anchors[id(day)] = pt
+    for a, b, _km in leg_pairs(plan):
+        src = getattr(a, "leg_source", None)
+        if not src or src == "estimate":
+            continue
+        o, d_pt = _leg_origin_key(a), _leg_origin_key(b)
+        if o is None or d_pt is None:
+            continue
+        snap[(o, d_pt)] = {f: getattr(a, f, None) for f in _R58_LEG_FIELDS}
+    for day in days:
+        anchor_pt = anchors.get(id(day))
+        if anchor_pt is None:
+            continue
+        for it in getattr(day, "items", ()) or ():
+            src = getattr(it, "leg_source", None)
+            detail = getattr(it, "next_leg_detail", None)
+            if not src or src == "estimate" or not isinstance(detail, dict):
+                continue
+            if detail.get("direction") != "return":
+                continue
+            o, d_pt = _leg_origin_key(it), _leg_origin_key(anchor_pt)
+            if o is None or d_pt is None:
+                continue
+            snap[(o, d_pt)] = {f: getattr(it, f, None) for f in _R58_LEG_FIELDS}
+    return snap
+
+
+def _restore_measured_legs(plan, snap):
+    """R58b：全量重算后按坐标对回灌实测腿字段。
+
+    只回灌「被重算成估算」的腿，且起点+终点坐标对都没变——拓扑真的
+    变了（填充换锚/挪卡撤卡）的腿保留重算值，绝不把 A 对端的实测明细
+    错挂到 B 对端上。返回回灌条数。"""
+    if plan is None or not snap:
+        return 0
+    import copy as _copy
+
+    from app.services.itinerary.legs import _day_city_anchor, leg_pairs
+
+    restored = 0
+    days = list(getattr(plan, "days", ()) or ())
+    for a, b, _km in leg_pairs(plan):
+        src = getattr(a, "leg_source", None)
+        if src and src != "estimate":
+            continue
+        fields = snap.get((_leg_origin_key(a), _leg_origin_key(b)))
+        if not fields:
+            continue
+        for f, v in fields.items():
+            if f == "next_leg_detail" and isinstance(v, dict):
+                v = _copy.deepcopy(v)
+            setattr(a, f, v)
+        restored += 1
+    for day in days:
+        anchor_pt = _day_city_anchor(day)[0]
+        if anchor_pt is None:
+            continue
+        for it in getattr(day, "items", ()) or ():
+            detail = getattr(it, "next_leg_detail", None)
+            if not (isinstance(detail, dict) and detail.get("direction") == "return"):
+                continue
+            src = getattr(it, "leg_source", None)
+            if src and src != "estimate":
+                continue
+            fields = snap.get((_leg_origin_key(it), _leg_origin_key(anchor_pt)))
+            if not fields:
+                continue
+            for f, v in fields.items():
+                if f == "next_leg_detail" and isinstance(v, dict):
+                    v = _copy.deepcopy(v)
+                setattr(it, f, v)
+            restored += 1
+    return restored
+
+
 def _with_gap_bridges(plan):
     """R12 响应件：>=45 分钟同日空档挂「前往下一站」交通桥卡（幂等、
     非变异链路下游再挂一次也安全）。展示糖——挂挂失守绝不挂挂挂挂
@@ -1976,6 +2093,8 @@ def _with_free_meal_fill(plan, session):
         heal_free_meal_cards(
             _SN(plan=_resp, session_id=getattr(session, "session_id", "?"))
         )
+        # R58b：填充重算（heal 内全量 annotate）不得把实测腿打回直线估算。
+        _restore_measured_legs(_resp, _measured_leg_snapshot(plan))
         return _resp
     except Exception:  # noqa: BLE001 - 推荐失败绝不能挡住出站
         logger.warning("plan: free meal fill on response failed", exc_info=True)
@@ -2200,7 +2319,10 @@ def _audit_must_coverage(session: PlanSession) -> None:
         # 去程接驳链整段消失（2026-11-17 慕田峪复验实录：天安门卡挂着
         # 已被移出的老舍茶馆打车腿，09:30 专线无卡可挂）。幂等，重算
         # 只覆写展示腿字段。
+        # R58b：重算不得把图商实测腿打回直线估算——先快照后按坐标对回灌。
+        _measured_before = _measured_leg_snapshot(session.plan)
         annotate_legs(session.plan)
+        _restore_measured_legs(session.plan, _measured_before)
     # 让位→回座→放回是一条会「来回试探」的链：同一个盘面每次过闸都会重算
     # 一遍，文案必须按内容去重（2026-11-22），否则刷新几次假设区就刷出一串
     # 重复的「已让位移出/已放回原时段」。幂等只指盘面，文案这里单独收口。

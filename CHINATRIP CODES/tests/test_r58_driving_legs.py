@@ -16,6 +16,7 @@ from datetime import time
 import httpx
 import pytest
 
+from app.api.plan import _measured_leg_snapshot, _restore_measured_legs
 from app.services.agent.plan import PlanningAgent
 from app.services.amap_client import AmapClient
 from app.services.baidu_client import BaiduClient
@@ -316,3 +317,46 @@ def test_baidu_driving_route_swaps_and_parses():
     # 高德序 'lon,lat'（GCJ-02）→ 百度序 'lat,lng'
     assert captured[0].url.params["origin"].startswith("31.23")
     assert captured[0].url.params["ak"] == "test-ak"
+
+
+def test_measured_leg_snapshot_restore_roundtrip():
+    """audit 门全量重算不得打回实测：坐标对没变=原值回灌。"""
+    plan = _plan()
+    annotate_legs(plan)
+    a = plan.days[0].items[0]
+    # 手工置为「实测」形状（模拟 enrich 的驾车回写）
+    a.distance_to_next_km = 34.48
+    a.next_leg_minutes = 65
+    a.next_leg_cost_cny = 93
+    a.leg_source = "baidu"
+    snap = _measured_leg_snapshot(plan)
+    assert snap, "measured leg must be snapshotted"
+    annotate_legs(plan)  # 全量重算 → 打回直线估算
+    assert a.leg_source == "estimate"
+    assert a.next_leg_minutes == taxi_leg_min(20.18)
+    n = _restore_measured_legs(plan, snap)
+    assert n >= 1
+    assert a.leg_source == "baidu"
+    assert a.distance_to_next_km == pytest.approx(34.48, abs=0.01)
+    assert a.next_leg_minutes == 65
+    assert a.next_leg_cost_cny == 93
+
+
+def test_measured_restore_skips_changed_topology():
+    """终点坐标变了（填充换锚）的腿保留重算值，不把 A 对端实测错挂 B 对端。"""
+    plan = _plan()
+    annotate_legs(plan)
+    a = plan.days[0].items[0]
+    b = plan.days[0].items[1]
+    a.leg_source = "baidu"
+    a.distance_to_next_km = 34.48
+    a.next_leg_minutes = 65
+    a.next_leg_cost_cny = 93
+    snap = _measured_leg_snapshot(plan)
+    # 模拟填充换锚：迪士尼坐标挪位（拓扑变化）
+    b.location = GeoPoint(lon=121.25, lat=31.05)
+    annotate_legs(plan)
+    assert a.leg_source == "estimate"
+    n = _restore_measured_legs(plan, snap)
+    assert a.leg_source == "estimate"
+    assert n == 0
