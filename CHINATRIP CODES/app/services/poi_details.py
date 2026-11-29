@@ -853,6 +853,44 @@ class PoiDetailStore:
                         pid, v, f"POINT({loc[0]} {loc[1]})" if loc else None
                     )
                 )
+        # R57 别名等值绑定（2026-11-29 用户「成都场大熊猫基地没排进」案）：
+        # 简报读点/落地给的是口语短名（大熊猫基地），正名是全称（成都大熊
+        # 猫繁育研究基地），图商检索一挂整条丢弃。别名与正名同权参与精确
+        # 绑定（contains 先例 api/pois.py:417）；元素级等值才收，不做子串
+        # ——「博物馆」这类通用词永不误吸。别名数据由入库侧维护（repair
+        # 口径与 鸟巢(国家体育场) 同类）。
+        if not rows_out and self._db_available():
+            try:
+                with self._factory() as session:
+                    q = session.query(
+                        Poi, func.ST_AsText(Poi.location).label("loc_txt")
+                    ).filter(Poi.name_aliases.contains([n]))
+                    if city_names:
+                        q = q.filter(Poi.city.in_(city_names))
+                    q = q.filter((Poi.status.is_(None)) | (Poi.status == "active"))
+                    rows_out = [_candidate_from_row(r, t) for r, t in q.limit(50).all()]
+            except Exception:
+                self._note_db_failure()
+                logger.warning(
+                    "poi_details: candidate_by_name alias db failed",
+                    exc_info=True,
+                )
+                rows_out = []
+        if not rows_out:
+            nonactive = self._nonactive_pids()
+            for pid, v in self._memory.items():
+                if pid in nonactive:
+                    continue
+                if n not in (v.get("name_aliases") or []):
+                    continue
+                if city_names and (v.get("city") or "").removesuffix("市") != c:
+                    continue
+                loc = v.get("location")
+                rows_out.append(
+                    _memory_candidate_row(
+                        pid, v, f"POINT({loc[0]} {loc[1]})" if loc else None
+                    )
+                )
         if not rows_out:
             return None
         heritage = self._heritage_names()

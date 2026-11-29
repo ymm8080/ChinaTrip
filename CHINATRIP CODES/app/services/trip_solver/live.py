@@ -627,6 +627,114 @@ def snapshot_from_request(
             pool_cand = replace(pool_cand, meal_slot="any")
         candidates.append(pool_cand)
 
+    # R57 头部地标保底（2026-11-29 用户「成都三日游，熊猫基地没排进」案）：
+    # 多站背书的池序头部行（ta/lp/国际平台 width>=3）若动线孤岛（距主簇
+    # 远、自成一簇），tier2 的车程/makespan/时长偏差罚会把它静默挤掉，且
+    # fill 落选无任何披露面——成都实录：width=4 的成都大熊猫繁育研究基地
+    # （10km 北）被目标权衡跳过，3 天盘只排 6 点。类级规则（不点名任何
+    # POI）：窗口 >=2 天的城市，池内 width>=3 且档位 <=2 的最高宽度非餐
+    # 行升格 wish 级 requested（池行已是 fill 候选时原位升格，绝不造同
+    # POI 双候选）——coverage 是字典序第一层，排得下必在场；真排不下走
+    # unplaced 诚实披露（B-01 同语义），不改任何用户必去/心愿。
+    headliner_wishes: list[RequestedItem] = []
+    try:
+        if city_list and int(days or 1) >= 2:
+            from app.services.poi_details import apply_tier_tag as _hatt
+            from app.services.source_tier import named_site_count as _hnsc
+
+            from .model.c17_city_days import _norm as _hnorm
+            from .model.c17_city_days import city_day_windows as _hdw
+
+            if city_days or (int(origin_days or 0) >= 1 and len(city_list) > 1):
+                _wins = _hdw(
+                    city_list, days, dict(city_days or {}), origin_days=origin_days
+                )
+                _span = {
+                    c: _wins[_hnorm(c)][1] - _wins[_hnorm(c)][0] + 1
+                    for c in city_list
+                    if _hnorm(c) in _wins
+                }
+            else:
+                _n_cities = max(1, len(city_list))
+                _span = {
+                    c: max(1, round(float(int(days or 1)) / _n_cities))
+                    for c in city_list
+                }
+            try:
+                _heritage = store._heritage_names()
+            except Exception:
+                _heritage = []
+            for city in city_list:
+                if _span.get(city, 0) < 2:
+                    continue
+                _c_norm = str(city).strip().removesuffix("市")
+                best_row = None
+                best_key = None
+                for row in pool:
+                    if str(row.get("city") or "").strip().removesuffix("市") != _c_norm:
+                        continue
+                    if (row.get("category") or "") == "food":
+                        continue
+                    _width = _hnsc(row.get("source"), row.get("tags"))
+                    if _width < 3:
+                        continue
+                    _tier = row.get("_tier")
+                    if _tier is None:
+                        _tier = _hatt(row, _heritage)
+                    if _tier is None or int(_tier) > 2:
+                        continue
+                    _key = (_width, -int(_tier), float(row.get("rating") or 0.0))
+                    if best_key is None or _key > best_key:
+                        best_key = _key
+                        best_row = row
+                if best_row is None:
+                    continue
+                _rid = "hw%d" % (len(headliner_wishes) + 1)
+                _poi_id = (
+                    str(best_row["id"])
+                    if best_row.get("id")
+                    else (
+                        str(best_row["source_poi_id"])
+                        if best_row.get("source_poi_id")
+                        else None
+                    )
+                )
+                _hit = None
+                for _k, _c in enumerate(candidates):
+                    if _c.kind != "fill":
+                        continue
+                    if _poi_id and _c.poi_id and str(_c.poi_id) == _poi_id:
+                        _hit = _k
+                        break
+                    if _c.name == str(best_row.get("name") or ""):
+                        _hit = _k
+                        break
+                if _hit is not None:
+                    candidates[_hit] = replace(
+                        candidates[_hit], kind="requested", rid=_rid
+                    )
+                else:
+                    candidates.append(
+                        _row_to_candidate(
+                            "h%d" % len(headliner_wishes),
+                            best_row,
+                            kind="requested",
+                            rid=_rid,
+                            remote=bool(_poi_id and _poi_id in profiled_ids),
+                        )
+                    )
+                headliner_wishes.append(
+                    RequestedItem(
+                        rid=_rid,
+                        name=str(best_row.get("name") or ""),
+                        poi_id=_poi_id,
+                        kind="wish",
+                        importance=1,
+                    )
+                )
+    except Exception:
+        logger.warning("trip_solver: headliner wish promotion skipped", exc_info=True)
+
     weather: list[tuple] = []
     if weather_lookup is not None and start_date:
         base = datetime.date.fromisoformat(start_date)
@@ -663,6 +771,7 @@ def snapshot_from_request(
             cities=tuple(cities),
             start_date=start_date,
             musts=tuple(request_musts),
+            wishes=tuple(headliner_wishes),
             arrival_time=arrival_time,
             departure_time=departure_time,
             arrival_no=arrival_no,
