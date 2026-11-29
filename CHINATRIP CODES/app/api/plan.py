@@ -746,9 +746,7 @@ async def _heal_intercity_evening_stubs(
             continue
         # R56d 守卫（钉住铁律 > 傍晚到达偏好）：目的地当天有钉住卡落在傍晚
         # 到达之前 → 保留原上午桩（钉住卡不可重排，先游目的地再登机是矛盾盘）。
-        _day_plan = next(
-            (d for d in session.plan.days if d.day == day_no), None
-        )
+        _day_plan = next((d for d in session.plan.days if d.day == day_no), None)
         _pinned_before = [
             x
             for x in ((_day_plan.items if _day_plan else None) or [])
@@ -797,9 +795,7 @@ async def _heal_intercity_evening_stubs(
     for _round in range(4):
         _acted = False
         for _day in session.plan.days:
-            for _leg in [
-                x for x in (_day.items or []) if isinstance(x, TransferItem)
-            ]:
+            for _leg in [x for x in (_day.items or []) if isinstance(x, TransferItem)]:
                 if _leg.mode != "flight" or not _leg.to_city:
                     continue
                 if origin and _normalize_city(_leg.to_city) == _normalize_city(origin):
@@ -827,9 +823,7 @@ async def _heal_intercity_evening_stubs(
                     agent._flights,
                     from_city=_leg.from_city or "",
                     to_city=_leg.to_city,
-                    date=_leg_date_iso(
-                        getattr(session, "start_date", None), _leg.day
-                    ),
+                    date=_leg_date_iso(getattr(session, "start_date", None), _leg.day),
                     day=_leg.day,
                     seq=_leg.seq or 0,
                     item_id=_leg.item_id,
@@ -1016,7 +1010,6 @@ async def get_plan_session(
             logger.warning(
                 "plan/session %s intercity-hotel-reseat: %s", session_id, note
             )
-
 
     # 腿间隔读闸（2026-11-03 Day2 大明宫→城墙 15:00 零车程事故）：
     # 11-02 前旧兜底产物带腿重排自愈，钉/餐不动，装不下留空披露。

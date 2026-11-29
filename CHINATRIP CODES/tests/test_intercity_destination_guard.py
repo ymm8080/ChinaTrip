@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
 """R56d 守门测试（v2）：只保留 D7 两刀的守卫（pass3 已由并行会话的
 _reseat_arrival_hotel_after_intercity 认领，其测试在其自身文件）。"""
-import re
+
 from pathlib import Path
 
 H5 = Path(r"D:\CHINATRIP\CHINATRIP CODES\app\api\plan.py")
 
+
 def content() -> str:
     return H5.read_text(encoding="utf-8")
+
 
 def test_heal_guard_and_revert_wiring():
     src = content()
@@ -23,11 +25,15 @@ def test_heal_guard_and_revert_wiring():
     # 幂等重扫结构在位
     assert "for _round in range(4):" in src
 
+
 def test_heal_guard_uses_fresh_plan_after_chain_replace():
     src = content()
     # 改乘链会整体替换 session.plan——守卫不得读旧 plan 对象
     guard = src.index("R56d 守卫")
     revert = src.index("R56d 回改通道")
     seg = src[guard:revert]
-    assert "next(\n            (d for d in session.plan.days if d.day == day_no), None\n        )" in src
+    assert (
+        "next(\n            (d for d in session.plan.days if d.day == day_no), None\n        )"
+        in src
+    )
     assert seg.find("session.plan.days") != -1

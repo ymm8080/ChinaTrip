@@ -17,7 +17,10 @@ from __future__ import annotations
 import asyncio
 from datetime import time
 
-from app.api.plan import _heal_intercity_evening_stubs, _reseat_arrival_hotel_after_intercity
+from app.api.plan import (
+    _heal_intercity_evening_stubs,
+    _reseat_arrival_hotel_after_intercity,
+)
 from app.services.agent.plan import PlanningAgent, PlanSession
 from app.services.flights import MockFlightService
 from app.services.itinerary import TransferItem, VisitItem
@@ -169,6 +172,7 @@ def test_move_transfer_validation_errors():
         except ValueError as exc:
             assert str(exc) == code
 
+
 def _evening_session_with_early_checkin():
     """已自愈形态（傍晚班）+ 到达城入住卡错误地排在腿前。"""
     session = _stub_session()
@@ -216,4 +220,6 @@ def test_reseat_skips_morning_leg_and_after_arrival_cards():
     checkin.start_time = time(13, 30)  # 已在到达后
     notes = _reseat_arrival_hotel_after_intercity(session, agent)
     assert notes == []
-    assert next(i for i in d2.items if i.item_id == "hotel-checkin-d2").start_time == time(13, 30)
+    assert next(
+        i for i in d2.items if i.item_id == "hotel-checkin-d2"
+    ).start_time == time(13, 30)
