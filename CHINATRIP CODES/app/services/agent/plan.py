@@ -647,6 +647,7 @@ def _show_night_only(cand: dict) -> bool:
         return True
     return not any(m in hours for m in ("多场", "全天", "日场"))
 
+
 # 夜游/游船体验语素（2026-11-29 上海黄浦江游览案）：名含水上/夜游语素的
 # 观光行=夜游体验本体——库类别漂移（theme_park/attraction，poi_seed 映射
 # 没接住、荐点 merge 不改类别）不改运营形态；「黄浦江游/浦江游览」沿用
@@ -32001,21 +32002,18 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 # 两小时的故宫好过去「想去」区的故宫；2026-11-14「整趟都是
                 # 端点日则必去照排原天」先例的细化）。排除全档：跨日试宿已
                 # 用全档试过，重复试只会原样回滚。
-                _own_is_ep = _day_is_arrival(
-                    cur_day, vcity
-                ) or _day_is_return_home(cur_day, plan.days)
+                _own_is_ep = _day_is_arrival(cur_day, vcity) or _day_is_return_home(
+                    cur_day, plan.days
+                )
                 if _own_is_ep:
                     _full = int(must.duration_minutes or DEFAULT_VISIT_MINUTES)
                     _ladder = sorted(
-                        {min(_full, x) for x in (240, 180, 150, 120, 90, 60)}
-                        - {_full},
+                        {min(_full, x) for x in (240, 180, 150, 120, 90, 60)} - {_full},
                         reverse=True,
                     )
                     for _try in _ladder:
                         _t3 = deepcopy(plan)
-                        _d3 = next(
-                            (dd for dd in _t3.days if dd.day == day.day), None
-                        )
+                        _d3 = next((dd for dd in _t3.days if dd.day == day.day), None)
                         _v3 = next(
                             (
                                 vv
@@ -32047,9 +32045,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                         )
                         _ev_notes3: list[str] = []
                         for _vv in list(_d3.items):
-                            if not (
-                                isinstance(_vv, VisitItem) and _vv is not _v3
-                            ):
+                            if not (isinstance(_vv, VisitItem) and _vv is not _v3):
                                 continue
                             # 已排件不再跳过（R57 四刀）：早前救生会把更弱
                             # 必去先定时坐在端点日（中和殿/鸟巢档），它们
