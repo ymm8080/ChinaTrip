@@ -1483,10 +1483,11 @@ async def start_plan(
         if (
             engine_flag() == ENGINE_CPSAT
             and serving_ready()[0]
-            # R8 形状闸收窄（2026-11-18「全量切引擎」）：映射类字段
-            # （城际方式/班次 override/行前卡标志）透传直连；仍留 legacy
-            # 的唯 brief/带图（读点确认轮）。分城天数（C-17）与起始城
-            # 停留（C-17 shift，2026-11-22 拆闸）均已进引擎。
+            # R60 形状闸全开（2026-11-29 用户令「EVERYTHING SHOULD GO
+            # TO CP-SAT」）：映射类字段（城际方式/班次 override/行前卡
+            # 标志）透传直连；brief/带图的读点确认轮在上游 api 层完成，
+            # 生成阶段不再分流 legacy。分城天数（C-17）与起始城停留
+            # （C-17 shift，2026-11-22 拆闸）均已进引擎。
             and seam_plain_shape(
                 brief=start_brief,
                 images=request.images,
