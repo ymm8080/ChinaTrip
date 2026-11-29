@@ -16577,8 +16577,8 @@ def _separate_remote_must_days(
                             city=v.city,
                             day_hint=tgt.day,
                             reason="yield_remote_must",
-                                        must=bool(getattr(v, "must", False)),
-                                        opening_hours=getattr(v, "opening_hours", None),
+                            must=bool(getattr(v, "must", False)),
+                            opening_hours=getattr(v, "opening_hours", None),
                         )
                     )
                     notes.append(
