@@ -1107,6 +1107,46 @@ def snapshot_from_request(
 
                         nc_row = row
 
+                if nc_row is None and store is not None:
+                    # 池深不足补扫（R60 实录：引擎池=7×days/城，上海 2 天
+                    # =14 行，黄浦江游览全城 #16/#25 恒在池外）：同形态判据
+                    # 池外补扫（legacy 窗外保位同语义），按名去重绝不造
+                    # 双候选。
+                    try:
+                        _deep = store.top_pois_in_city(city, 200) or []
+                    except Exception:
+                        _deep = []
+                    _cand_names = {str(c.name) for c in candidates}
+                    for row in _deep:
+                        if (
+                            str(row.get("city") or "").strip().removesuffix("市")
+                            != _c_norm
+                        ):
+                            continue
+                        if (row.get("category") or "") == "food":
+                            continue
+                        nm = str(row.get("name") or "")
+                        if not any(m in nm for m in _NC_NAME_MARKS):
+                            continue
+                        hours = str(row.get("opening_hours") or "")
+                        bvt = str(row.get("best_visit_time") or "").strip().lower()
+                        if "夜游" not in nm and not any(
+                            m in hours for m in _NC_HOURS_MARKS
+                        ):
+                            if bvt not in ("evening", "night"):
+                                continue
+                            if hours and not any(
+                                t in hours for t in _NC_EVENING_TIME_MARKS
+                            ):
+                                continue
+                        if nm in _cand_names:
+                            continue
+                        _t = row.get("_tier")
+                        _t = int(_t) if _t is not None else 9
+                        _key = (float(row.get("rating") or 0.0), -_t)
+                        if nc_key is None or _key > nc_key:
+                            nc_key = _key
+                            nc_row = row
                 if nc_row is None:
                     continue
 

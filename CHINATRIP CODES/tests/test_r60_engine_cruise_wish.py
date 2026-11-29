@@ -141,3 +141,21 @@ def test_engine_single_day_not_promoted():
     assert all(w.name != "黄浦江游览（东方明珠码头）" for w in snap.request.wishes)
     hits = [c for c in snap.candidates if c.name == "黄浦江游览（东方明珠码头）"]
     assert hits and hits[0].kind == "fill"
+
+
+def test_engine_deep_scans_pool_for_cruise_when_pool_shallow():
+    """引擎池=7×days/城（上海 2 天=14 行）：黄浦江游览全城 #16/#25 恒在
+    池外——池外形态补扫（legacy 窗外保位同语义）仍升格 wish。"""
+    rows = _plains(n=20) + [_cruise_row()]
+    snap = snapshot_from_request(
+        cities=["上海"],
+        days=2,
+        start_date="2026-12-05",
+        musts=[],
+        store=_pool_store(rows),
+    )
+    wish_names = [w.name for w in snap.request.wishes]
+    assert "黄浦江游览（东方明珠码头）" in wish_names
+    hits = [c for c in snap.candidates if c.name == "黄浦江游览（东方明珠码头）"]
+    assert len(hits) == 1 and hits[0].kind == "requested"
+    assert hits[0].best_visit_time == "evening"
