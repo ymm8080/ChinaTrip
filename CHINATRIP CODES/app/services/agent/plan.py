@@ -647,6 +647,7 @@ def _show_night_only(cand: dict) -> bool:
         return True
     return not any(m in hours for m in ("多场", "全天", "日场"))
 
+
 # 夜游/游船体验语素（2026-11-29 上海黄浦江游览案）：名含水上/夜游语素的
 # 观光行=夜游体验本体——库类别漂移（theme_park/attraction，poi_seed 映射
 # 没接住、荐点 merge 不改类别）不改运营形态；「黄浦江游/浦江游览」沿用
@@ -23248,9 +23249,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             rain_days=rain_map,
             heavy_rain_days=heavy_rain_map,
             cut_names=selection_cut_names,
-            wish_order={
-                str(n): i for i, n in enumerate(session.must_visits or [])
-            },
+            wish_order={str(n): i for i, n in enumerate(session.must_visits or [])},
         )
         # 文本日程次序收口（2026-11-14）：句子里的先后就是当天次序。
         plan = self._apply_brief_sequence(plan, session)
@@ -23480,9 +23479,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                             if h.get("name")
                             and h.get("location")
                             and h.get("name") not in _picked_names
-                            and (
-                                _cand_is_show(h) or _cand_is_night_cruise(h)
-                            )
+                            and (_cand_is_show(h) or _cand_is_night_cruise(h))
                             # 无真场次的演出不保位（2026-11-14 用户拍板
                             # 「国家大剧院 HAS NO SHOW TIME INFORMATION, WHY
                             # WE PICK IT UP?」）：opening_hours 解析不出当
@@ -25773,9 +25770,8 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 if cand.get("category") == "food":
                     foods.append(cand)
                 elif (
-                    (_cand_is_show(cand) and _show_night_only(cand))
-                    or _cand_is_night_cruise(cand)
-                ):
+                    _cand_is_show(cand) and _show_night_only(cand)
+                ) or _cand_is_night_cruise(cand):
                     # 仅夜场/傍晚场 → 晚档收尾桶；含下午场/全天滚动（2026-10-31
                     # 场次扩列）→ 落回 sights 按常规时段排。夜游/游船体验
                     # （2026-11-29）与演出同桶：sight 梯子会把 quality=0 的
@@ -29923,9 +29919,8 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     ):
                         continue
                     if (
-                        (_cand_is_show(_cand_e) and _show_night_only(_cand_e))
-                        or _cand_is_night_cruise(_cand_e)
-                    ):
+                        _cand_is_show(_cand_e) and _show_night_only(_cand_e)
+                    ) or _cand_is_night_cruise(_cand_e):
                         continue
                     if _twin_blocks(_cand_e):
                         continue
@@ -31968,21 +31963,18 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 # 两小时的故宫好过去「想去」区的故宫；2026-11-14「整趟都是
                 # 端点日则必去照排原天」先例的细化）。排除全档：跨日试宿已
                 # 用全档试过，重复试只会原样回滚。
-                _own_is_ep = _day_is_arrival(
-                    cur_day, vcity
-                ) or _day_is_return_home(cur_day, plan.days)
+                _own_is_ep = _day_is_arrival(cur_day, vcity) or _day_is_return_home(
+                    cur_day, plan.days
+                )
                 if _own_is_ep:
                     _full = int(must.duration_minutes or DEFAULT_VISIT_MINUTES)
                     _ladder = sorted(
-                        {min(_full, x) for x in (240, 180, 150, 120, 90, 60)}
-                        - {_full},
+                        {min(_full, x) for x in (240, 180, 150, 120, 90, 60)} - {_full},
                         reverse=True,
                     )
                     for _try in _ladder:
                         _t3 = deepcopy(plan)
-                        _d3 = next(
-                            (dd for dd in _t3.days if dd.day == day.day), None
-                        )
+                        _d3 = next((dd for dd in _t3.days if dd.day == day.day), None)
                         _v3 = next(
                             (
                                 vv
@@ -32014,9 +32006,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                         )
                         _ev_notes3: list[str] = []
                         for _vv in list(_d3.items):
-                            if not (
-                                isinstance(_vv, VisitItem) and _vv is not _v3
-                            ):
+                            if not (isinstance(_vv, VisitItem) and _vv is not _v3):
                                 continue
                             if _vv.start_time is not None:
                                 continue  # 已排件交扫尾清算（其梯子处理）
