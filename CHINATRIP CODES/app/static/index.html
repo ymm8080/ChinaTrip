@@ -1452,6 +1452,16 @@ function amapWalkUrl(to) {
     "," + encodeURIComponent(to.name) + "&mode=walk&src=chinatrip&coordinate=gaode&callnative=1";
 }
 
+// R57（2026-11-29 用户令「如果是其它方式就跳转到公共交通」）：接驳/专线腿行点击 →
+// 高德公交路线页（mode=bus）。起点缺省=高德自动定位「我的位置」，终点=下一站坐标；
+// callnative=1 手机直唤高德 App（与步行/驾车 URI 同口径）。
+function amapTransitUrl(to) {
+  const p = legPoint(to);
+  if (!p) return "";
+  return "https://uri.amap.com/navigation?to=" + p.lon + "," + p.lat +
+    "," + encodeURIComponent(I18N.pick(to, "name", "name_en")) + "&mode=bus&src=chinatrip&coordinate=gaode&callnative=1";
+}
+
 // 交通桥卡（leg-bridge-*）点击导航的目的地（2026-11-23 用户令「乘车去下一站点击
 // 应自动启动高德打车、步行去下一站自动启动高德步行导航」）：同日其后首个有坐标
 // 且不与前一站同址的真卡——跳过交通/酒店腿；锚在前一站的占位餐卡（同址 ~0 公里）
@@ -1478,6 +1488,14 @@ function bridgeDestAt(items, idx) {
     return { name: I18N.pick(c, "name", "name_en"), lon: p.lon, lat: p.lat };
   }
   return null;
+}
+
+// R57：taxi-board-* 打车卡的打车终点=乘车点——后端 attach_outbound_taxi_cards 写
+// next_leg_detail.taxi_to（乘车点名+坐标）；旧响应快照缺此字段时不出导航终点。
+function taxiBoardDest(it) {
+  const t = it && it.next_leg_detail && it.next_leg_detail.taxi_to;
+  if (!t || !isFinite(t.lon) || !isFinite(t.lat)) return null;
+  return { name: t.name || it.name || "", lon: t.lon, lat: t.lat };
 }
 
 // 驾车导航（href 兜底；R55 起点击交互默认打车，见 legRowParts 车程分支）：起点=当前位置（URI 无 from=，移动端高德自动定位「我的位置」），终点=下一站；高德 mode=car、百度 mode=driving
@@ -2320,17 +2338,31 @@ function planCard(plan) {
         const isTransferLeg = (it.category || "") === "transfer";
         const isBridgeLeg = isTransferLeg && (it.item_id || "").indexOf("leg-bridge-") === 0;
         // R39：同址占位桥卡不挂整卡导航（没有要去的另一个地方）
+                // R39：同址占位桥卡不挂整卡导航（没有要去的另一个地方）。
+        // R57：taxi-board-* 打车卡也挂整卡导航，终点=乘车点（next_leg_detail.taxi_to）。
         const bDest = (isBridgeLeg && it.next_leg_mode !== "same_venue")
           ? bridgeDestAt(d.items, idx)
-          : null;
-        const bTaxi = !!(bDest && /乘车|打车|🚕|🚞|🚄|🚈|🚌/.test(it.name || ""));
+          : isTaxiCard
+            ? taxiBoardDest(it)
+            : null;
+        // R57：整卡点击的出行方式按 next_leg_mode 分流（步行→高德步行路线 /
+        // 打车→高德打车 / 其它（接驳·专线）→高德公交），不再嗅探卡名——
+        // 旧卡名正则会把 🚌 接驳桥卡也送进打车；无方式数据（自由安排桥卡）沿用步行兜底。
+        // 打车卡近距（乘车点 ≤1.5km）沿用「近距步行」口径（与腿行 km<=1.5 同闸）。
+        const bMode = isTaxiCard
+          ? (typeof it.distance_to_next_km === "number" && it.distance_to_next_km <= 1.5 ? "walk" : "taxi")
+          : (String(it.next_leg_mode || "") === "taxi"
+            ? "taxi"
+            : String(it.next_leg_mode || "") === "access" ? "bus" : "walk");
         const bridgeAttrs = bDest
-          ? ' data-bridge="' + (bTaxi ? "taxi" : "walk") + '" data-dest-name="' + esc(bDest.name) +
+          ? ' data-bridge="' + bMode + '" data-dest-name="' + esc(bDest.name) +
             '" data-dest-lon="' + bDest.lon + '" data-dest-lat="' + bDest.lat + '" style="cursor:pointer" title="' +
-            (bTaxi
+            (bMode === "taxi"
               ? I18N.tf("card.bridge.taxiTitle", "点击发起高德打车（起点=当前位置，终点=")
-              : I18N.tf("card.bridge.walkTitle", "点击发起高德步行导航（起点=当前位置，终点=")) +
-            esc(bDest.name) + I18N.tf("card.walk.titleClose", "）") + '"'
+              : bMode === "bus"
+                ? I18N.tf("card.bridge.busTitle", "点击打开高德公交路线（起点=当前位置，终点=")
+                : I18N.tf("card.bridge.walkTitle", "点击发起高德步行导航（起点=当前位置，终点=")) +
+            esc(bDest.name) + I18N.tf("card.walk.titleClose", "）") + "'"
           : "";
         // R39：桥卡（leg-bridge-*）自身就是统一交通腿行——卡名位渲染「距下一站 X km ·
         // 车程约 N 分钟 · 约 ¥Y」（R41c：纯信息行，不出按钮）。
@@ -2349,9 +2381,10 @@ function planCard(plan) {
             && (!isFinite(km) || km < 0.05)
             && (!isFinite(min) || min <= 1);
         };
-        const brRow = isBridgeCard && !trivialLeg(it) ? legRowParts(it, d.items, idx) : null;
+                const navDest = isTaxiCard ? taxiBoardDest(it) : null; // R57：打车卡终点=乘车点（dest 参数）
+        const brRow = (isBridgeCard || isTaxiCard) && !trivialLeg(it) ? legRowParts(it, d.items, idx, navDest) : null;
         const spP = legPoint(it); // R41c：站点名=高德导航链接（起点=当前位置，终点=所点站点）
-        const blk = el('<div class="visit-block" data-id="' + esc(it.item_id) + '"' + bridgeAttrs + '><div class="row">' + (handle || timePad) + timeCell + (isBridgeCard ? '<span class="muted" style="flex:0 1 auto;min-width:0">' + brRow + "</span>" : '<span style="flex:1 1 auto;min-width:170px">' + (isTransferLeg ? esc(I18N.pick(it, "name", "name_en")) : it.category === "hotel" ? '<a class="site-link hotel-link" data-action="hotelbook" data-name="' + esc(it.name) + '" data-name-en="' + esc(it.name_en || "") + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" title="' + I18N.tf("card.hotel.rsv.title", "点酒店名 → 预订页（Trip / Booking / Agoda 三家比价）") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>" : '<a class="site-link" data-action="brief" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" data-hours="' + esc(it.opening_hours || "") + (spP ? '" data-lon="' + spP.lon + '" data-lat="' + spP.lat : "") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>") + I18N.tf("card.paren.pre","（") + esc(I18N.city(it.city)) + I18N.tf("card.paren.suf","）") + (isNight ? hotelStayLabel(plan, it) : isMorning ? "" : (it.duration_minutes || 0) + I18N.t("card.minutes")) + tail + "</span>") + altChips + "</div></div>");
+        const blk = el('<div class="visit-block" data-id="' + esc(it.item_id) + '"' + bridgeAttrs + '><div class="row">' + (handle || timePad) + timeCell + ((isBridgeCard || isTaxiCard) ? '<span class="muted" style="flex:0 1 auto;min-width:0">' + brRow + "</span>" : '<span style="flex:1 1 auto;min-width:170px">' + (isTransferLeg ? esc(I18N.pick(it, "name", "name_en")) : it.category === "hotel" ? '<a class="site-link hotel-link" data-action="hotelbook" data-name="' + esc(it.name) + '" data-name-en="' + esc(it.name_en || "") + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" title="' + I18N.tf("card.hotel.rsv.title", "点酒店名 → 预订页（Trip / Booking / Agoda 三家比价）") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>" : '<a class="site-link" data-action="brief" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" data-hours="' + esc(it.opening_hours || "") + (spP ? '" data-lon="' + spP.lon + '" data-lat="' + spP.lat : "") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>") + I18N.tf("card.paren.pre","（") + esc(I18N.city(it.city)) + I18N.tf("card.paren.suf","）") + (isNight ? hotelStayLabel(plan, it) : isMorning ? "" : (it.duration_minutes || 0) + I18N.t("card.minutes")) + tail + "</span>") + altChips + "</div></div>");
         // 同街族并卡（2026-11-07 拍板「同街族合成一卡，时长取最大」）：
         // 子站折在主卡名下只读展示（删除/换点作用于整卡），主卡时长已
         // 是族内最长一站，不再叠加。二拍（并卡不消失案）：每子站独立
@@ -2386,6 +2419,18 @@ function planCard(plan) {
           blk.appendChild(el('<div class="muted" style="display:flex;align-items:baseline;flex-wrap:wrap;gap:4px;margin:0 2px 6px ' + ind + '"><span style="flex:0 1 auto">' + metaParts.map(esc).join("") + "</span>" + fbInline + "</div>"));
           fbRowMerged = true;
         }
+        // R56（2026-11-29 用户令「如果信息是属于M50 那应该放在M50下。而不是TRANSPORTATION LEG下」）：
+        // 预约/票务行与回退图标行是本卡自身信息——渲染在 meta 行之后、页脚交通腿行/接驳块之前。
+        // 预约信息行（2026-11-26 起不再挂赞/👎/点评——改挂地址行右端，见 meta 行处；R46 起无预约信息的卡不再出「预约信息无」占位行）。
+        if (it.reservation_hint) { blk.appendChild(el('<div style="display:flex;align-items:baseline;flex-wrap:wrap;gap:4px;margin:0 2px 6px ' + ind + ';color:#b26a00"><span style="flex:0 1 auto">🎫 ' + esc(it.reservation_hint) + ' <a class="fb-btn" data-kind="book" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '"' + (it.booking_url ? ' data-url="' + esc(it.booking_url) + '"' : "") + '>' + I18N.t("card.grab") + "</a></span>" + "</div>")); }
+        else if (it.booking_url || it.category === "entertainment" || it.best_visit_time === "show") { blk.appendChild(el('<div style="display:flex;align-items:baseline;flex-wrap:wrap;gap:4px;margin:0 2px 6px ' + ind + ';color:#0b6e3d"><span style="flex:0 1 auto">🎭 ' + I18N.tf("card.showPref","演出票务") + ' <a class="fb-btn" data-kind="book" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '"' + (it.booking_url ? ' data-url="' + esc(it.booking_url) + '"' : "") + ' data-show="1">' + I18N.tf("card.showGo","订票直达 →") + "</a></span>" + "</div>")); }
+        // 乘车/步行腿不做点赞/好评（2026-11-23 用户令「乘车或者步行腿不需要点赞、
+        // 打卡、好评功能等」）：腿是转场渲染件不是可评价 POI（「✅ 到了」打卡按钮
+        // v41 已全站移除）。
+        if (!fbRowMerged && fbShow) blk.appendChild(el('<div class="muted" style="margin:0 2px 2px ' + ind + ';font-size:12px">' +
+          '<a class="fb-btn" data-kind="up" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '">👍</a> ' +
+          '<a class="fb-btn" data-kind="down" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '">👎</a> ' +
+          '<a class="fb-btn" data-kind="review" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '">' + I18N.tf("card.review","✍️ 点评") + "</a></div>"));
         // 2026-11-29 用户令：规划页酒店卡不再出「进预订页下单（Trip / Booking / Agoda）；
         // 订完把确认邮件转给我们，行程会自动更新。」卡底指路行——文案挪到预订页 🏨 分区
         // （bk.hotel.note 常驻提示）；酒店名链接（data-action=hotelbook）仍是入口。
@@ -2426,7 +2471,7 @@ function planCard(plan) {
           }
           return false;
         })();
-        if (hasKm && !isBridgeCard && !bridgeFollows && !trivialLeg(it)) {
+        if (hasKm && !isBridgeCard && !isTaxiCard && !bridgeFollows && !trivialLeg(it)) {
           const rowParts = legRowParts(it, d.items, idx);
           // R39b：与站点卡同一 .row 栅格——隐藏把手占位对齐时间列（R41c：按钮已下线，行内只留时刻与文字）。
           // R39d：下一站若嵌在卡内（午饭 12:00 落在 13:32 收尾的游览里），出发
@@ -2596,16 +2641,6 @@ function planCard(plan) {
             }
           }
         }
-        // 预约信息行（2026-11-26 起不再挂赞/👎/点评——改挂地址行右端，见 meta 行处；R46 起无预约信息的卡不再出「预约信息无」占位行）。
-        if (it.reservation_hint) { blk.appendChild(el('<div style="display:flex;align-items:baseline;flex-wrap:wrap;gap:4px;margin:0 2px 6px ' + ind + ';color:#b26a00"><span style="flex:0 1 auto">🎫 ' + esc(it.reservation_hint) + ' <a class="fb-btn" data-kind="book" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '"' + (it.booking_url ? ' data-url="' + esc(it.booking_url) + '"' : "") + '>' + I18N.t("card.grab") + "</a></span>" + "</div>")); }
-        else if (it.booking_url || it.category === "entertainment" || it.best_visit_time === "show") { blk.appendChild(el('<div style="display:flex;align-items:baseline;flex-wrap:wrap;gap:4px;margin:0 2px 6px ' + ind + ';color:#0b6e3d"><span style="flex:0 1 auto">🎭 ' + I18N.tf("card.showPref","演出票务") + ' <a class="fb-btn" data-kind="book" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '"' + (it.booking_url ? ' data-url="' + esc(it.booking_url) + '"' : "") + ' data-show="1">' + I18N.tf("card.showGo","订票直达 →") + "</a></span>" + "</div>")); }
-        // 乘车/步行腿不做点赞/好评（2026-11-23 用户令「乘车或者步行腿不需要点赞、
-        // 打卡、好评功能等」）：腿是转场渲染件不是可评价 POI（「✅ 到了」打卡按钮
-        // v41 已全站移除）。
-        if (!fbRowMerged && fbShow) blk.appendChild(el('<div class="muted" style="margin:0 2px 2px ' + ind + ';font-size:12px">' +
-          '<a class="fb-btn" data-kind="up" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '">👍</a> ' +
-          '<a class="fb-btn" data-kind="down" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '">👎</a> ' +
-          '<a class="fb-btn" data-kind="review" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '">' + I18N.tf("card.review","✍️ 点评") + "</a></div>"));
         dayItems.appendChild(blk);
       }
     });
@@ -2712,12 +2747,15 @@ function planCard(plan) {
       enrichBrief(info, link.getAttribute("data-city"), link.getAttribute("data-name"));
       return;
     }
-    const brg = ev.target.closest ? ev.target.closest(".visit-block[data-bridge]") : null;
-    if (brg && box.contains(brg) && !ev.target.closest("button,input")) { // 乘车/步行腿卡整卡点击（2026-11-23）：乘车卡→高德打车，步行卡→高德步行导航；卡内按钮/时间输入（hopedit 改出发时刻）优先于导航
+        const brg = ev.target.closest ? ev.target.closest(".visit-block[data-bridge]") : null;
+    if (brg && box.contains(brg) && !ev.target.closest("button,input")) { // 乘车/步行/接驳腿卡整卡点击（2026-11-23；R57 按方式分流：打车→高德打车、步行→高德步行、其它→高德公交）；卡内按钮/时间输入（hopedit 改出发时刻）优先于导航
       const blon = parseFloat(brg.getAttribute("data-dest-lon")), blat = parseFloat(brg.getAttribute("data-dest-lat"));
       const bnm = brg.getAttribute("data-dest-name");
       if (isFinite(blon) && isFinite(blat)) {
+        ev.preventDefault(); // R57：导航由本分支接管——卡内腿链接（步行 href）不再原生二次打开
         if (brg.getAttribute("data-bridge") === "taxi") callTaxiTo(bnm, blon, blat);
+        // R57（用户令「其它方式就跳转到公共交通」）：接驳/专线桥卡 → 高德公交路线（mode=bus）
+        else if (brg.getAttribute("data-bridge") === "bus") window.open("https://uri.amap.com/navigation?to=" + blon + "," + blat + "," + encodeURIComponent(bnm) + "&mode=bus&src=chinatrip&coordinate=gaode&callnative=1", "_blank", "noopener");
         // 步行腿固定高德（2026-11-23 用户点名高德；与 CALL TAXI 的 amapuri 同口径，
         // 不受 MAP_VENDOR 图商开关影响——当前线上 provider=baidu，amapWalkUrl 会落百度 marker 页）
         else window.open("https://uri.amap.com/navigation?to=" + blon + "," + blat + "," + encodeURIComponent(bnm) + "&mode=walk&src=chinatrip&coordinate=gaode&callnative=1", "_blank", "noopener");
@@ -6288,8 +6326,8 @@ function switchTab(name) {
 /* ---- R39 统一交通腿行（2026-11-25 用户令「三种交通腿统一成一种：时间在前」） ----
    站间交通腿只有一种呈现：距下一站 X km · 车程/步行/接驳约 N 分钟 · 约 ¥Y（来源）——
    R41c（2026-11-25 用户令）起为纯信息行，不出按钮；导航入口=站点名链接（起点=当前位置、
-   终点=所点站点）。站点页脚与桥卡（leg-bridge-*）共用本函数。 */
-function legRowParts(it, items, idx) {
+   终点=所点站点）。站点页脚与桥卡（leg-bridge-*）、打车卡（taxi-board-*，R57 终点=乘车点）共用本函数。 */
+function legRowParts(it, items, idx, dest) {
   // 同址占位（午/晚饭就在刚逛完的景点里）：也算一段腿——步行约 1 分钟；不出按钮
   if (it.next_leg_mode === "same_venue") {
     const kmTxt = (typeof it.distance_to_next_km === "number") ? it.distance_to_next_km.toFixed(1) : "0.0";
@@ -6298,18 +6336,27 @@ function legRowParts(it, items, idx) {
   }
   const km = it.distance_to_next_km;
   const isBridge = String(it.item_id || "").indexOf("leg-bridge-") === 0;
+  const isBoard = String(it.item_id || "").indexOf("taxi-board-") === 0; // R57：打车卡（终点=乘车点）
+  if (isBoard && !(dest && dest.location && isFinite(dest.location.lon) && isFinite(dest.location.lat))) {
+    // R57：旧响应快照缺 taxi_to——终点数据缺失时不挂导航（宁缺毋错向），回落卡名
+    return it.name || "";
+  }
   let nxt = null; // 同日下一站（与 legs.annotate_legs 的口径一致：跳过 TransferItem）
-  // 同址占位餐卡（锚在本站的午饭/晚饭）不作导航终点：否则出一张 0 公里的驾车链接
-  // （2026-11-16 朱家角案）。没坐标的卡（酒店夜卡等）也不作终点。
-  const here0 = legPoint(it);
-  for (let j = idx + 1; j < items.length; j++) {
-    const cand = items[j];
-    if (cand.from_city) continue;
-    const cp = legPoint(cand);
-    if (!cp) continue;
-    if (here0 && Math.abs(here0.lon - cp.lon) < 0.005 && Math.abs(here0.lat - cp.lat) < 0.005) continue;
-    nxt = cand;
-    break;
+  if (dest && dest.location && isFinite(dest.location.lon) && isFinite(dest.location.lat)) {
+    nxt = dest; // R57：打车卡终点=乘车点（dest 显式给出），不再向后搜下一张有坐标的卡
+  } else {
+    // 同址占位餐卡（锚在本站的午饭/晚饭）不作导航终点：否则出一张 0 公里的驾车链接
+    // （2026-11-16 朱家角案）。没坐标的卡（酒店夜卡等）也不作终点。
+    const here0 = legPoint(it);
+    for (let j = idx + 1; j < items.length; j++) {
+      const cand = items[j];
+      if (cand.from_city) continue;
+      const cp = legPoint(cand);
+      if (!cp) continue;
+      if (here0 && Math.abs(here0.lon - cp.lon) < 0.005 && Math.abs(here0.lat - cp.lat) < 0.005) continue;
+      nxt = cand;
+      break;
+    }
   }
   let seg = "";
   let text = it.name || ""; // 无距离可算（两端缺坐标）：沿用后端桥卡名「前往下一站（自由安排）」
@@ -6330,24 +6377,37 @@ function legRowParts(it, items, idx) {
       const legLabel = legAccess ? I18N.t("card.access") : I18N.t("card.taxi");
       const legTail = legAccess ? I18N.t("card.access_min") : I18N.t("card.taxi_min");
       const legFare = (typeof it.next_leg_cost_cny === "number") ? I18N.t("card.fare") + it.next_leg_cost_cny : "";
-      const driveHref = navDriveUrl(it, nxt); // href 兜底：起点=当前位置（R55）；空餐卡只有锚点，吃 legPoint
-      // R55（2026-11-29 用户令「车程链接默认是 TAXI；起点=当前位置，终点=下个 SITE」）：
-      // 点击车程/接驳腿行=高德打车——复用桥卡 callTaxiTo（amapuri 深链+桌面扫码桥），
-      // 打车标记由点击委托拦截（preventDefault 后 href 兜底与桥卡整卡分支不再双触发）。
+      // R57（2026-11-29 用户令「步行→步行路线 / 打车→打车 / 其它→公共交通」）：
+      // 接驳/专线腿点击 → 高德公交路线（mode=bus）；打车腿点击 → 高德打车（R55，
+      // data-taxi 由点击委托拦截）；打车卡（taxi-board）终点=乘车点（dest 显式给出，
+      // href 不依赖卡自身坐标——URI 无 from=，起点缺省=我的位置）。
       const np = legPoint(nxt);
       const destName = I18N.pick(nxt, "name", "name_en");
       const taxiAttrs = (np && destName)
         ? ' data-taxi="1" data-name="' + esc(destName) + '" data-lon="' + np.lon + '" data-lat="' + np.lat + '"'
         : "";
+      const boardHref = (dest && dest.location && isFinite(dest.location.lon) && isFinite(dest.location.lat))
+        ? "https://uri.amap.com/navigation?to=" + dest.location.lon + "," + dest.location.lat +
+          "," + encodeURIComponent(destName || "") + "&mode=car&src=chinatrip&coordinate=gaode&callnative=1"
+        : "";
+      const driveHref = boardHref || navDriveUrl(it, nxt); // href 兜底：起点=当前位置（R55）；空餐卡只有锚点，吃 legPoint
+      const transitHref = nxt ? amapTransitUrl(nxt) : "";
       // 词条自带前导分隔符（" · 车程约 "）；链接前已有 " · "，链接内去掉，免出双点
       const stripDot = (s) => String(s).replace(/^\s*·\s*/, "");
-      seg = driveHref
-        ? ' · <a class="leg-link" target="_blank" rel="noopener"' + taxiAttrs + ' href="' + driveHref + '" title="' + I18N.tf("card.drive.titlePre", "打开高德打车（起点=当前位置，终点=") + esc(destName) + I18N.tf("card.drive.titleClose", "）") + '"' + stripDot(legLabel) + taxiMin + legTail + legFare + "</a>"
-        : legLabel + taxiMin + legTail + legFare;
+      if (legAccess) {
+        seg = transitHref
+          ? ' · <a class="leg-link" target="_blank" rel="noopener" href="' + transitHref + '" title="' + I18N.tf("card.transit.titlePre", "打开高德公交路线（起点=当前位置，终点=") + esc(destName) + I18N.tf("card.walk.titleClose", "）") + '">' + stripDot(legLabel) + taxiMin + legTail + legFare + "</a>"
+          : legLabel + taxiMin + legTail + legFare;
+      } else {
+        seg = driveHref
+          ? ' · <a class="leg-link" target="_blank" rel="noopener"' + taxiAttrs + ' href="' + driveHref + '" title="' + I18N.tf("card.drive.titlePre", "打开高德打车（起点=当前位置，终点=") + esc(destName) + I18N.tf("card.drive.titleClose", "）") + '"' + stripDot(legLabel) + taxiMin + legTail + legFare + "</a>"
+          : legLabel + taxiMin + legTail + legFare;
+      }
     }
     const legFrom = (it.next_leg_detail && it.next_leg_detail.to_city)
       ? I18N.tf("card.to_city", "回城 ")
-      : I18N.t("card.to_next");
+      : isBoard ? I18N.tf("card.to_board", "↓ 距乘车点 ") : I18N.t("card.to_next");
+    const kmUnit = isBoard ? I18N.tf("card.km_board", " km") : I18N.t("card.km");
     const src = (it.leg_source && it.leg_source !== "estimate") ? I18N.t("card.leg_amap") : I18N.t("card.leg_est");
     // 桥卡空档远大于车程时，保留此前写在桥卡名里的「先自由活动」提示
     let free = "";
@@ -6357,7 +6417,7 @@ function legRowParts(it, items, idx) {
       if (wait > 60) free = "🕒 " + I18N.tf("card.leg.freeThen", "自由活动约 {n} 分钟后 · ").replace("{n}", String(wait));
       else if (wait > 10) waitNote = I18N.tf("card.leg.waitNote", "（含自由等候约 {n} 分钟）").replace("{n}", String(wait));
     }
-    text = free + legFrom + km.toFixed(1) + I18N.t("card.km") + seg + src + waitNote;
+    text = free + legFrom + km.toFixed(1) + kmUnit + seg + src + waitNote;
   }
   // R41c：按钮已下线（导航入口=站点名链接），腿行只回文字
   return text;

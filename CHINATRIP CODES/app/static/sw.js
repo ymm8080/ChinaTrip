@@ -123,7 +123,9 @@
 // 邮件转给我们，行程会自动更新。」卡底指路行（用户令），指路文案挪到预订页 🏨 分区常驻
 // 提示（bk.hotel.note）；酒店名链接仍是入口。改了 index.html + i18n.js + 守门，必须 bump 拉新缓存壳。
 // v172 2026-11-29: 车程/接驳腿行点击默认高德打车——复用桥卡 callTaxiTo（起点=当前位置、终点=下一站；amapuri 深链+桌面扫码桥），href 兜底驾车路线去掉 from=（起点=当前位置）并 callnative=1，终点名/悬停标题 EN 走 I18N（name_en 可用时出英文）。
-const VERSION = 'v172';
+// v174 2026-11-29: 🎫 预约/🎭 票务行与回退图标行上移——渲染在地址/时刻 meta 行之后、页脚交通腿行/接驳块之前（用户令「信息应该放在 M50 下，而不是 TRANSPORTATION LEG 下」，R56）。必须 bump 拉新缓存壳。
+// v175 2026-11-29: 交通腿统一成一种形式（R57，用户令「①距下一站X公里·车程约N分·约¥Y→点高德；②乘车前往下一站→点高德打车；两者统一成第一种；步行→步行路线、打车→打车、其它→公共交通」）——taxi-board 打车卡带统一腿字段（mode/distance/minutes（含叫车）/cost/taxi_to 终点=乘车点），卡名位改用 legRowParts 渲染「↓ 距乘车点 X km · 车程约 N 分（含叫车） · 约 ¥Y」；接驳/专线腿行与桥卡整卡点击改高德公交路线（mode=bus），桥卡分流按 next_leg_mode 不再嗅探卡名（🚌 接驳不再误进打车）；≤1.5km 近距乘车点沿用步行口径；桥卡分支补 preventDefault 免腿链接 href 双开。改了 index.html + i18n.js + legs.py，必须 bump 拉新缓存壳。
+const VERSION = 'v175';
 const CACHE = 'chinatrip-h5-' + VERSION;
 const SHELL = [
   './', './index.html', './i18n.js', './qrcode.min.js', './sortable.min.js', './manifest.webmanifest', './agent.html',
