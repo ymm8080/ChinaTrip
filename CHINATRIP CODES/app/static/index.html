@@ -2734,7 +2734,7 @@ function planCard(plan) {
       // 手机 callnative=1 直接唤起高德 App。无坐标卡（自由安排餐卡等）保持旧行为。
       const slon = parseFloat(link.getAttribute("data-lon")), slat = parseFloat(link.getAttribute("data-lat"));
       if (isFinite(slon) && isFinite(slat)) {
-        window.open("https://uri.amap.com/navigation?to=" + slon + "," + slat + "," + encodeURIComponent(link.getAttribute("data-name") || "") + "&mode=car&src=chinatrip&coordinate=gaode&callnative=1", "_blank", "noopener");
+        openAmapNavTo(link.getAttribute("data-name") || "", slon, slat, "car");
         return;
       }
       if (!document.getElementById("flow-plan")) return;
@@ -6424,6 +6424,41 @@ function legRowParts(it, items, idx, dest) {
   }
   // R41c：按钮已下线（导航入口=站点名链接），腿行只回文字
   return text;
+}
+
+// R58（2026-11-29 用户令「CLICK SITE WILL TURN TO AMAP, YET DEFAULT START POINT SHOULD BE CURRENT ADDRESS. FIX」）：
+// 站点/导航点击的起点=浏览器定位当前位置——点击手势内同步开窗（异步回调里 window.open
+// 会被弹窗拦截器拦掉），URI 先不带 from= 立即落高德路线页；定位回包（≤3.5s，60s 缓存
+// 复用）后经 wgs2gcj 纠偏（浏览器 WGS-84 → 高德 GCJ-02，源头一次转换）拼
+// from=lon,lat,我的位置/My location 改址；定位不可用/被拒/超时=保留原窗
+//（移动端高德 from 空=自动定位，现状兜底不变）。
+function openAmapNavTo(name, lon, lat, mode) {
+  const base = "https://uri.amap.com/navigation?to=" + lon + "," + lat + "," + encodeURIComponent(name) +
+    "&mode=" + (mode || "car") + "&src=chinatrip&coordinate=gaode&callnative=1";
+  let win = null;
+  try { win = window.open(base, "_blank"); } catch (e) { win = null; }
+  if (win) { try { win.opener = null; } catch (e) { /* 断 opener 失败不拦导航 */ } }
+  const nav = window.navigator;
+  if (!(win && nav && nav.geolocation)) return; // 无窗（拦截器）或无定位 API：原页已是终态
+  let done = false, timer = null;
+  const finish = (q) => {
+    if (done) return; done = true;
+    if (timer) clearTimeout(timer);
+    if (!q) return; // 定位不可用：保留不带 from 的原窗（高德侧自动定位兜底）
+    try { win.location.replace(base + "&from=" + q); } catch (e) { /* 已被 App 接管/跨域：留原窗 */ }
+  };
+  timer = setTimeout(() => finish(""), 4000); // geolocation timeout 之外的兜底闸
+  try {
+    nav.geolocation.getCurrentPosition(
+      (pos) => {
+        if (done) return;
+        const g = wgs2gcj(pos.coords.longitude, pos.coords.latitude);
+        finish(g.lon.toFixed(6) + "," + g.lat.toFixed(6) + "," + encodeURIComponent(I18N.tf("card.nav.fromMe", "我的位置")));
+      },
+      () => finish(""),
+      { enableHighAccuracy: true, timeout: 3500, maximumAge: 60000 }
+    );
+  } catch (e) { finish(""); }
 }
 
 function callTaxiTo(name, lon, lat) {
