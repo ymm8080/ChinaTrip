@@ -105,7 +105,7 @@ const gates = [
   ["面板 Agoda 按钮", /getElementById\("bkHotelSelAgoda"\)\.addEventListener\("click", \(\) => bkHotelOutbound\("agoda"\)\)/],
   ["面板清除按钮清选中态", /getElementById\("bkHotelSelClear"\)\.addEventListener\("click", \(\) => \{[\s\S]*?BOOK\.hotelPick = null/],
   ["规划页酒店名是 hotel-link", /it\.category === "hotel" \? '<a class="site-link hotel-link" data-action="hotelbook"/],
-  ["酒店卡卡底指路行也是 hotel-link", /if \(it\.category === "hotel"\) blk\.appendChild\(el\('<div class="muted" style="margin:0 2px 6px ' \+ ind \+ ';font-size:11px"><a class="site-link hotel-link" data-action="hotelbook"/],
+  ["预订页 🏨 分区带指路提示（bk.hotel.note）", /data-i18n="bk\.hotel\.note"/],
   ["卡片点击委托真的调用 hotelGotoBook", /closest\('a\.hotel-link'\)[\s\S]{0,400}?hotelGotoBook\(/],
   ["hotelGotoBook 切预订页并刷面板", /function hotelGotoBook\(name, city, addr, nameEn\) \{[\s\S]*?switchTab\("book"\);[\s\S]*?bkShow\("hotel"\);[\s\S]*?bkHotelSelPaint\(\);/],
   ["bkShow(hotel) 刷新选中面板", /if \(kind === "hotel"\) \{\s*\n\s*bkRenderPlanDays\(\);\s*\n\s*bkHotelSelPaint\(\);/],
@@ -119,6 +119,10 @@ gates.forEach(([label, re]) => {
 /* 面板必须默认隐藏（没选酒店时不能挡表单） */
 if (/id="bkHotelSel"[^>]*style="display:none/.test(src)) ok("选中面板默认隐藏：在位");
 else fail("选中面板默认隐藏：缺失（没选酒店就顶在表单上面）");
+
+/* 2026-11-29 用户令：规划页卡底指路行撤除（文案挪预订页 🏨 分区，酒店名仍是入口） */
+if (/blk\.appendChild\(el\('<div class="muted" style="margin:0 2px 6px ' \+ ind \+ ';font-size:11px"><a class="site-link hotel-link"/.test(src)) fail("规划页酒店卡仍出卡底指路行（2026-11-29 用户令已撤）");
+else ok("规划页酒店卡卡底指路行已撤：在位");
 
 if (failed) {
   console.error("\n酒店→预订页守门失败 " + failed + " 项");

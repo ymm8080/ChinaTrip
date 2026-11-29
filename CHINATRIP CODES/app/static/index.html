@@ -835,6 +835,8 @@
           <button class="btn ghost mini" id="bkHotelBooking">Booking</button>
           <button class="btn ghost mini" id="bkHotelAgoda">Agoda</button>
         </div>
+        <!-- 2026-11-29 用户令：指路文案从规划页酒店卡挪到这里常驻（原卡底行已撤，酒店名仍是入口） -->
+        <div class="muted" style="font-size:11px;margin-top:6px" data-i18n="bk.hotel.note">预订页下单（Trip / Booking / Agoda）；订完把确认邮件转给我们，行程会自动更新。</div>
         <!-- R52（2026-11-26 用户令「点酒店要跳到预订页，页上有酒店名 + Trip/Booking/Agoda 三个按钮」）：
              规划页酒店卡点进来后，顶部钉住这一家：酒店名 + 城市/地址 + 三家平台按钮。 -->
         <div id="bkHotelSel" class="card" style="display:none;padding:10px 12px;margin:0 0 8px">
@@ -2384,11 +2386,9 @@ function planCard(plan) {
           blk.appendChild(el('<div class="muted" style="display:flex;align-items:baseline;flex-wrap:wrap;gap:4px;margin:0 2px 6px ' + ind + '"><span style="flex:0 1 auto">' + metaParts.map(esc).join("") + "</span>" + fbInline + "</div>"));
           fbRowMerged = true;
         }
-        // R44d（2026-11-25 用户令）：酒店卡底文字改指路预订页 + 转发确认邮件（<USER ID> 是
-        // 字面占位——plan 链路不下发用户 ID，后端无此概念）。
-        // R52（2026-11-26 用户令「点酒店 → 预订页」）：卡底整行也是入口（手机小名不好点），
-        // 文案指路预订页三家平台；确认邮件转回后行程自动更新（原 <USER ID> 是字面占位）。
-        if (it.category === "hotel") blk.appendChild(el('<div class="muted" style="margin:0 2px 6px ' + ind + ';font-size:11px"><a class="site-link hotel-link" data-action="hotelbook" data-name="' + esc(it.name) + '" data-name-en="' + esc(it.name_en || "") + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '">' + I18N.tf("card.hotel.rsvNote", "🏨 进预订页下单（Trip / Booking / Agoda）；订完把确认邮件转给我们，行程会自动更新。") + "</a></div>"));
+        // 2026-11-29 用户令：规划页酒店卡不再出「进预订页下单（Trip / Booking / Agoda）；
+        // 订完把确认邮件转给我们，行程会自动更新。」卡底指路行——文案挪到预订页 🏨 分区
+        // （bk.hotel.note 常驻提示）；酒店名链接（data-action=hotelbook）仍是入口。
         // 回城段独立成卡后，景区卡只留一行提示（2026-11-16 用户拍板「回程卡应该是独立卡」）
         if (it.return_hint) blk.appendChild(el('<div class="muted" style="margin:0 2px 6px ' + ind + '">' + esc(it.return_hint) + "</div>"));
         const hasKm = typeof it.distance_to_next_km === "number";

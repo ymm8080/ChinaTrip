@@ -119,7 +119,10 @@
 // v170 2026-11-26: 修复渲染中断「Cannot access 'trivialLeg' before initialization」——
 // trivialLeg 的 const 定义被写在 brRow 首次引用之后，暂时性死区在渲染期抛
 // ReferenceError（数据已返回但整页卡死）；定义前移到所有引用之前。必须 bump 拉新缓存壳。
-const VERSION = 'v170';
+// v171 2026-11-29: 规划页酒店卡撤除「进预订页下单（Trip / Booking / Agoda）；订完把确认
+// 邮件转给我们，行程会自动更新。」卡底指路行（用户令），指路文案挪到预订页 🏨 分区常驻
+// 提示（bk.hotel.note）；酒店名链接仍是入口。改了 index.html + i18n.js + 守门，必须 bump 拉新缓存壳。
+const VERSION = 'v171';
 const CACHE = 'chinatrip-h5-' + VERSION;
 const SHELL = [
   './', './index.html', './i18n.js', './qrcode.min.js', './sortable.min.js', './manifest.webmanifest', './agent.html',
