@@ -35450,9 +35450,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         edited = _find_transfer_item(candidate, item_id)
         if edited is None:
             raise ValueError("item_not_found")
-        src_day = next(
-            (d for d in candidate.days if edited in (d.items or [])), None
-        )
+        src_day = next((d for d in candidate.days if edited in (d.items or [])), None)
         if src_day is None:
             raise ValueError("item_not_found")
         dst_day = candidate.days[new_day - 1]

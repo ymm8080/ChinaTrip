@@ -103,8 +103,8 @@ from app.services.agent.wish_fast import consume_fast_turn
 from app.services.ctrip_hours import get_ctrip_hours
 from app.services.entitlement import EntitlementService
 from app.services.fast_lane import FastLane
-from app.services.flights_variflight import build_flight_service
 from app.services.flights import build_flight_transfer_item
+from app.services.flights_variflight import build_flight_service
 from app.services.gate import Lane, RequestGate
 from app.services.itinerary import DiffOp, GeoPoint, TransferItem, VisitItem, mutate
 from app.services.itinerary.hotfix_1117 import (
@@ -716,9 +716,7 @@ async def _heal_intercity_evening_stubs(
                 continue
             if origin and _normalize_city(it.to_city) == _normalize_city(origin):
                 continue  # 早回上午窗=既有拍板，保持中午前到城
-            stubs.append(
-                (it.item_id, it.from_city, it.to_city, it.day, it.seq or 0)
-            )
+            stubs.append((it.item_id, it.from_city, it.to_city, it.day, it.seq or 0))
     notes: list[str] = []
     for item_id, frm, to, day_no, seq_no in stubs:
         try:
@@ -785,7 +783,9 @@ async def get_plan_session(
     # 同站合并读闸（2026-10-28 变脸 x4 事故）：历史脏数据打开即自愈，
     # 与下方实测腿刷新同模式（读路径修复 + store.save 持久化）。
     if not _keep_seq:
-        dedupe_plan_visits(session.plan)    # R57 城际傍晚读闸（2026-11-29 用户令「城市交通腿放下午/晚上到达」）：
+        dedupe_plan_visits(
+            session.plan
+        )  # R57 城际傍晚读闸（2026-11-29 用户令「城市交通腿放下午/晚上到达」）：
     # 存量早晨桩腿打开即改选傍晚班并重排受影响天；幂等，早回上午窗不动。
     if not _keep_seq:
         for note in await _heal_intercity_evening_stubs(session, agent):

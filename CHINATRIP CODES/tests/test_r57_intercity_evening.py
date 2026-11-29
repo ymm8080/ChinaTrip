@@ -18,9 +18,9 @@ import asyncio
 from datetime import time
 
 from app.api.plan import _heal_intercity_evening_stubs
-from app.services.agent.plan import PlanSession, PlanningAgent
+from app.services.agent.plan import PlanningAgent, PlanSession
 from app.services.flights import MockFlightService
-from app.services.itinerary import GeoPoint, TransferItem, VisitItem
+from app.services.itinerary import TransferItem, VisitItem
 from app.services.itinerary.models import DayPlan, ItineraryPlan
 from app.services.trains import MockTrainService
 
@@ -81,7 +81,9 @@ def _stub_session(cities: list[str] | None = None) -> PlanSession:
         cities=cities or ["上海", "成都"],
         days=[
             DayPlan(day=1, base_city="上海", items=[_visit("v1", 1, "上海", "am")]),
-            DayPlan(day=2, base_city="上海", items=[xfer, _visit("v2", 2, "上海", "am")]),
+            DayPlan(
+                day=2, base_city="上海", items=[xfer, _visit("v2", 2, "上海", "am")]
+            ),
             DayPlan(day=3, base_city="成都", items=[_visit("v3", 3, "成都", "am")]),
             DayPlan(day=4, base_city="成都", items=[_visit("v4", 4, "成都", "am")]),
         ],
@@ -92,10 +94,7 @@ def _stub_session(cities: list[str] | None = None) -> PlanSession:
 
 def _xfer_of(session: PlanSession) -> TransferItem:
     return next(
-        i
-        for d in session.plan.days
-        for i in d.items
-        if isinstance(i, TransferItem)
+        i for d in session.plan.days for i in d.items if isinstance(i, TransferItem)
     )
 
 
@@ -160,7 +159,10 @@ def test_move_transfer_within_day_after_visit():
 def test_move_transfer_validation_errors():
     agent = _agent()
     session = _stub_session()
-    for day, after, code in ((9, None, "day_not_found"), (2, "nope", "after_not_found")):
+    for day, after, code in (
+        (9, None, "day_not_found"),
+        (2, "nope", "after_not_found"),
+    ):
         try:
             agent.move_item(session, "t89", new_day=day, after_item_id=after)
             raise AssertionError(f"expected ValueError {code}")
