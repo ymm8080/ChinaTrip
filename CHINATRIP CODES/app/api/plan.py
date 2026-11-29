@@ -3349,6 +3349,59 @@ class PlanTransferModeRequest(BaseModel):
     mode: Literal["train", "flight"]
 
 
+def _intercity_manual_change_notes(session: PlanSession) -> list[str]:
+    """R57c（2026-11-29）：手动改乘/回填班次号后的目的地钉住冲突披露。
+
+    R56d 的守卫/回改只覆盖 GET 读闸自动改班；用户在规划页手动改乘
+    （mode/number 端点）属显式意图，不回改、不拒绝——但目的地当天
+    钉住卡早于新到达的矛盾必须当轮说清（R59b 实录「先游北京再登机」
+    盘）。类级判据与 heal 同源：傍晚（出发≥12:00）城际腿 + to_city
+    钉住非交通卡 start<到达。酒店卡由
+    ``_reseat_arrival_hotel_after_intercity`` 负责重座，不在此列。
+    """
+    plan = session.plan
+    if plan is None:
+        return []
+    notes: list[str] = []
+    seen: set[str] = set()
+    for day in plan.days:
+        for xfer in day.items or []:
+            if not isinstance(xfer, TransferItem):
+                continue
+            if (
+                not xfer.from_city
+                or not xfer.to_city
+                or xfer.start_time is None
+                or xfer.start_time < time(12, 0)
+                or xfer.end_time is None
+            ):
+                continue
+            to_norm = _normalize_city(xfer.to_city)
+            for x in day.items or []:
+                if not isinstance(x, TransferItem) and x.pinned and x.start_time:
+                    if _normalize_city(getattr(x, "city", "") or "") != to_norm:
+                        continue
+                    if x.start_time >= xfer.end_time:
+                        continue
+                    key = str(x.item_id or x.name or "")
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    hh = f"{x.start_time.hour:02d}:{x.start_time.minute:02d}"
+                    arr = f"{xfer.end_time.hour:02d}:{xfer.end_time.minute:02d}"
+                    notes.append(
+                        L(
+                            f"「{x.name}」钉住 {hh}，早于 {xfer.from_city}→"
+                            f"{xfer.to_city} 的到达 {arr}——可改选上午班，"
+                            f"或在卡片上调整时间",
+                            f'"{x.name}" is pinned at {hh}, earlier than the '
+                            f"{xfer.from_city}→{xfer.to_city} arrival at {arr} — "
+                            f"pick a morning departure or adjust the card",
+                        )
+                    )
+    return notes
+
+
 @router.post("/plan/{session_id}/transfers/{item_id}/mode")
 async def switch_transfer_mode(
     session_id: str,
@@ -3386,6 +3439,10 @@ async def switch_transfer_mode(
     except PoiStoreUnavailableError:
         # 实测腿刷新是增强步骤：库降级保留直线估算，不挡已生效的改乘。
         logger.warning("plan/transfers_mode refresh poi_store_unavailable")
+    # R57c：到达城酒店卡重座 + 目的地钉住冲突当轮披露（手动改乘同样适用）。
+    notes = list(notes) + _reseat_arrival_hotel_after_intercity(
+        session, agent
+    ) + _intercity_manual_change_notes(session)
     store.save(session)
     base = (
         summary.change_summary[0]
@@ -3437,6 +3494,10 @@ async def set_transfer_number(
     except PoiStoreUnavailableError:
         # 实测腿刷新是增强步骤：库降级保留直线估算，不挡已生效的班次回填。
         logger.warning("plan/transfers_number refresh poi_store_unavailable")
+    # R57c：到达城酒店卡重座 + 目的地钉住冲突当轮披露（班次号回填同理）。
+    notes = list(notes) + _reseat_arrival_hotel_after_intercity(
+        session, agent
+    ) + _intercity_manual_change_notes(session)
     store.save(session)
     base = (
         summary.change_summary[0]

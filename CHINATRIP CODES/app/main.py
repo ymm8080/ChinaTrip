@@ -4,9 +4,8 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.staticfiles import StaticFiles
-from starlette.responses import Response
 
 from app import __version__
 from app.api.amap import router as amap_router
@@ -101,14 +100,15 @@ async def _lifespan(_app: FastAPI):
 
 
 class _RevalidatedStaticFiles(StaticFiles):
-    """H5 静态文件一律 ``Cache-Control: no-cache``（2026-11-29）。
+    """H5 静态文件一律 ``Cache-Control: no-cache``（R57c，2026-11-29）。
 
     此前响应只有 ETag/Last-Modified、没有 Cache-Control，浏览器按启发式
     新鲜度复用旧副本：发布后首开会出现「新 index.html + 旧 i18n.js」的
     中英混版，并行开发期间还命中过写盘中途的残缺快照（整段脚本不执行）。
     no-cache=每次带 If-None-Match / If-Modified-Since 协商：没变走 304
     （照样快），变了立刻拿到新文件；Service Worker 的预缓存同样受益。
-    只作用于 /h5/ 静态目录，不动 API 响应。"""
+    只作用于 /h5/ 静态目录，不动 API 响应。（与并行会话主树暂存实现同形）
+    """
 
     def file_response(
         self, full_path, stat_result, scope, status_code: int = 200
@@ -176,7 +176,9 @@ def create_app() -> FastAPI:
 
     static_dir = Path(__file__).resolve().parent / "static"
     app.mount(
-        "/h5", _RevalidatedStaticFiles(directory=static_dir, html=True), name="h5"
+        "/h5",
+        _RevalidatedStaticFiles(directory=static_dir, html=True),
+        name="h5",
     )
     return app
 

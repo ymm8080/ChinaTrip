@@ -535,6 +535,7 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
     _attach_leg_returns(plan)
     _attach_engine_outbound_legs(plan)  # R13m: 引擎去程卡班次显示链
     _gate_item_links(plan)
+    _scrub_board_day_taxi_fields(plan)
     return plan
 
 
@@ -1784,6 +1785,45 @@ def _access_return_detail(a: VisitItem, b: VisitItem, br: dict) -> dict:
         "official_url": _url(_pick("access_official_url"))
         or _url(getattr(a, "website", None)),
     }
+
+
+def _scrub_board_day_taxi_fields(plan: ItineraryPlan) -> None:
+    """R62 收口（2026-11-29「同一段打车显示三遍」的Backend 半边）。
+
+    当日存在 ``taxi-board-*``（去程打车卡）时，打车段由打车卡的统一腿行
+    独家呈现——同日其它卡出向接驳明细（``next_leg_detail``，mode=access
+    且非回城）里的打车段字段清零，避免 R14 清零被出站前全量 annotate
+    重算回来后留下「无显示消费方的双写数据」。回城明细
+    （direction=return）与打车卡自身字段不动；
+    ``estimate_taxi_fare(city, 0)`` 返回起步价，故清零为 0 值而非 None。
+    """
+    for day in plan.days:
+        has_board = any(
+            str(getattr(i, "item_id", "") or "").startswith("taxi-board-")
+            for i in day.items
+        )
+        if not has_board:
+            continue
+        for item in day.items:
+            if str(getattr(item, "item_id", "") or "").startswith("taxi-board-"):
+                continue
+            detail = getattr(item, "next_leg_detail", None)
+            if not isinstance(detail, dict):
+                continue
+            if detail.get("mode") != "access" or detail.get("direction") == "return":
+                continue
+            detail["taxi_km"] = 0.0
+            detail["taxi_minutes"] = 0
+            detail["taxi_cost"] = 0
+            for o in detail.get("options") or []:
+                if isinstance(o, dict):
+                    o["taxi_km"] = 0.0
+                    o["taxi_minutes"] = 0
+                    o["taxi_cost"] = 0
+            try:
+                item.next_leg_cost_cny = float(detail.get("access_cost") or 0)
+            except (TypeError, ValueError):
+                item.next_leg_cost_cny = 0
 
 
 def _clear_leg(item: VisitItem) -> None:
