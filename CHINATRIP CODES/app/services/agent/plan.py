@@ -16387,6 +16387,51 @@ def _separate_remote_must_days(
                 >= int(v.duration_minutes or DEFAULT_VISIT_MINUTES)
             ]
             if not alt:
+                if preserve_timed and r.start_time is not None:
+                    # reopen 保位（preserve_timed）：远郊必去已有时刻=占天诉求
+                    # 已兑现，不再为它把不可挪的邻居挤落「想去」。
+                    continue
+                # R57 占天收口（2026-11-29 用户拍板「故宫/长城最重要，优先级
+                # 最高」）：挪不走的城心必去，重要度不吃亏（名录秩/档位 ≤）
+                # 时为远郊整档让位落「想去」——旧口径留在同天把远郊必去挤成
+                # 灰卡，「占一天」拍板落空（2026-11-26 北京 8 天案：颐和园
+                # 300′ 挡住慕田峪整天，慕田峪灰卡，故宫/长城连锁落想去）。
+                # 严格更弱的远郊件不抢：保留更强的城心必去共享该天。
+                _rk_r = _must_rank_key(r)[:2]
+                _rk_v = _must_rank_key(v)[:2]
+                if _rk_r <= _rk_v:
+                    tgt.items.remove(v)
+                    plan.unplaced.append(
+                        UnplacedCandidate(
+                            name=v.name,
+                            name_en=v.name_en,
+                            poi_id=v.poi_id,
+                            best_visit_time=getattr(v, "best_visit_time", None),
+                            category=v.category,
+                            tier=v.tier,
+                            duration_minutes=v.duration_minutes,
+                            location=v.location,
+                            city=v.city,
+                            day_hint=tgt.day,
+                            reason="yield_remote_must",
+                        )
+                    )
+                    notes.append(
+                        L(
+                            f"远郊那天只留「{r.name}」：必去「{v.name}」无处可挪，"
+                            f"已让位落「想去」——要加回可指定其他天",
+                            f'Remote day kept for "{r.name}": must-visit '
+                            f'"{v.name}" has no alternative day and stepped '
+                            "aside to the wishlist — name another day to add "
+                            "it back",
+                        )
+                    )
+                    logger.warning(
+                        "plan: remote day %d evicted city must %s (yield to %s)",
+                        tgt.day,
+                        v.name,
+                        r.name,
+                    )
                 continue
             dest = max(alt, key=_day_free_minutes)
             tgt.items.remove(v)
@@ -31532,6 +31577,38 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             _med_cache[vc] = med
             return med
 
+        def _strip_stale_timing_notes(target_plan: ItineraryPlan, name: str) -> None:
+            # 滞留披露剥除（2026-11-13）：救生/压缩采纳成功后，「排不上时刻/
+            # 暂留原天待重排」类旧披露成反向信息。按名剥 token（披露行可能
+            # 聚合同日多名，整行丢弃会吃掉同伴的滞留披露——剥到行内无名可剥
+            # 才整行撤下）；无这些语素的含名披露（预约提醒等）不受影响。
+            stale_markers = (
+                "排不上时刻",
+                "落地后已无游览时间",
+                "暂留原天待重排",
+                "could not be timed",
+                "no sightseeing time left",
+                "stays for re-timing",
+            )
+            kept: list[str] = []
+            for a in target_plan.assumptions:
+                if not (name in a and any(m in a for m in stale_markers)):
+                    kept.append(a)
+                    continue
+                for tok in (f"「{name}」", f'"{name}"'):
+                    if tok in a:
+                        seps = (f"{tok}、", f"、{tok}", f"{tok}, ", f", {tok}")
+                        for sep in seps:
+                            if sep in a:
+                                a = a.replace(sep, "", 1)
+                                break
+                        else:
+                            a = a.replace(tok, "", 1)
+                        break
+                if "「" in a or '"' in a:
+                    kept.append(a)
+            target_plan.assumptions = kept
+
         for day in list(plan.days):
             stuck = [
                 v
@@ -31801,32 +31878,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     # 聚合同日多名，整行丢弃会吃掉同伴的滞留披露——剥到
                     # 行内无名可剥才整行撤下）；无这些语素的含名披露（预约
                     # 提醒等）不受影响。
-                    stale_markers = (
-                        "排不上时刻",
-                        "落地后已无游览时间",
-                        "暂留原天待重排",
-                        "could not be timed",
-                        "no sightseeing time left",
-                        "stays for re-timing",
-                    )
-                    kept: list[str] = []
-                    for a in plan.assumptions:
-                        if not (must.name in a and any(m in a for m in stale_markers)):
-                            kept.append(a)
-                            continue
-                        for tok in (f"「{must.name}」", f'"{must.name}"'):
-                            if tok in a:
-                                seps = (f"{tok}、", f"、{tok}", f"{tok}, ", f", {tok}")
-                                for sep in seps:
-                                    if sep in a:
-                                        a = a.replace(sep, "", 1)
-                                        break
-                                else:
-                                    a = a.replace(tok, "", 1)
-                                break
-                        if "「" in a or '"' in a:
-                            kept.append(a)
-                    plan.assumptions = kept
+                    _strip_stale_timing_notes(plan, must.name)
                     day = next(d for d in plan.days if d.day == day.day)
                     adopted = True
                     break
@@ -31846,6 +31898,138 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 )
                 if cur_must is None:
                     # 已被早前采纳的克隆换位带走/挤掉，无需再处理。
+                    continue
+                # R57 端点必去压缩收口（2026-11-29 用户拍板「故宫/长城最重要，
+                # 优先级最高」）：跨日救生全候选日失败且自身在端点日时，先试
+                # 同天压缩档再谈「移除/灰卡」——按营业窗把时长逐级收缩
+                # （240→180→150→120→90→60），CP 落得下就保留+披露（闭馆前
+                # 两小时的故宫好过去「想去」区的故宫；2026-11-14「整趟都是
+                # 端点日则必去照排原天」先例的细化）。排除全档：跨日试宿已
+                # 用全档试过，重复试只会原样回滚。
+                _own_is_ep = _day_is_arrival(
+                    cur_day, vcity
+                ) or _day_is_return_home(cur_day, plan.days)
+                if _own_is_ep:
+                    _full = int(must.duration_minutes or DEFAULT_VISIT_MINUTES)
+                    _ladder = sorted(
+                        {min(_full, x) for x in (240, 180, 150, 120, 90, 60)}
+                        - {_full},
+                        reverse=True,
+                    )
+                    for _try in _ladder:
+                        _t3 = deepcopy(plan)
+                        _d3 = next(
+                            (dd for dd in _t3.days if dd.day == day.day), None
+                        )
+                        _v3 = next(
+                            (
+                                vv
+                                for vv in (_d3.items if _d3 else [])
+                                if isinstance(vv, VisitItem)
+                                and vv.item_id == must.item_id
+                            ),
+                            None,
+                        )
+                        if _v3 is None:
+                            continue
+                        if _stay:
+                            # 违例件原时刻正是违规源：清掉重排压缩档。
+                            _v3.start_time = None
+                            _v3.end_time = None
+                        _v3.duration_minutes = _try
+                        _must_visit_room_sweep(_t3, cap_relax=True)
+                        # 铁律 19 只认「钉住时刻」（同跨日试宿口径）：清算后
+                        # 摘钉求解，采纳后按解出时刻回钉。
+                        _v3.pinned = False
+                        for _dd in _t3.days:
+                            for _vv in _dd.items:
+                                if (
+                                    isinstance(_vv, VisitItem)
+                                    and (_vv.category or "") == "food"
+                                    and _vv.pinned
+                                ):
+                                    _vv.soft_pin = False
+                        _solved3 = self._solve(_t3, meal_flex=True)
+                        _cand3 = _solved3 if _solved3 is not None else _t3
+                        if _solved3 is None:
+                            _fallback_sequence_times(_cand3)
+                        _placed3 = any(
+                            isinstance(_vv, VisitItem)
+                            and _vv.item_id == must.item_id
+                            and _vv.start_time is not None
+                            for _dd in _cand3.days
+                            for _vv in _dd.items
+                        )
+                        if not _placed3:
+                            continue
+                        _kept3 = {
+                            _vv.item_id
+                            for _dd in _cand3.days
+                            for _vv in _dd.items
+                            if isinstance(_vv, VisitItem)
+                        }
+                        _tkeys3 = {(u.poi_id or u.name) for u in _t3.unplaced}
+                        for _dd in plan.days:
+                            for _vv in _dd.items:
+                                if (
+                                    isinstance(_vv, VisitItem)
+                                    and _vv.item_id not in _kept3
+                                    and (_vv.poi_id or _vv.name) not in _tkeys3
+                                    and not is_lunch_placeholder(_vv)
+                                    and not is_dinner_placeholder(_vv)
+                                    and not is_hotel_night(_vv)
+                                    and not is_hotel_morning(_vv)
+                                ):
+                                    _t3.unplaced.append(
+                                        UnplacedCandidate(
+                                            name=_vv.name,
+                                            name_en=_vv.name_en,
+                                            poi_id=_vv.poi_id,
+                                            best_visit_time=getattr(
+                                                _vv, "best_visit_time", None
+                                            ),
+                                            category=_vv.category,
+                                            tier=_vv.tier,
+                                            duration_minutes=_vv.duration_minutes,
+                                            location=_vv.location,
+                                            city=_vv.city,
+                                            day_hint=_dd.day,
+                                            reason="yield_must",
+                                        )
+                                    )
+                        _cand3.unplaced = list(_t3.unplaced)
+                        _cand3.assumptions = plan.assumptions
+                        for _dd in _cand3.days:
+                            for _vv in _dd.items:
+                                if (
+                                    isinstance(_vv, VisitItem)
+                                    and _vv.item_id == must.item_id
+                                ):
+                                    _vv.pinned = True
+                        annotate_legs(_cand3)
+                        plan = _cand3
+                        notes.append(
+                            L(
+                                f"必去「{must.name}」其余各天结构性排不下，已压缩为"
+                                f"约 {_try} 分钟保留在第{day.day}天（端点日紧凑参访；"
+                                f"原计划 {_full} 分钟）",
+                                f'must-visit "{must.name}" has no other feasible '
+                                f"day; kept on endpoint day {day.day} compressed "
+                                f"to ~{_try} min (originally {_full} min)",
+                            )
+                        )
+                        logger.warning(
+                            "plan: endpoint must %s kept on day %d compressed "
+                            "%d->%d min",
+                            must.name,
+                            day.day,
+                            _full,
+                            _try,
+                        )
+                        _strip_stale_timing_notes(plan, must.name)
+                        adopted = True
+                        break
+                if adopted:
                     continue
                 _ep_viol = (
                     _day_is_arrival(cur_day, vcity)
