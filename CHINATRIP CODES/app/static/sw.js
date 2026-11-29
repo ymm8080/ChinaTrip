@@ -129,7 +129,8 @@
 // v176 2026-11-29: 站点名点击 → 高德导航的起点=浏览器定位「当前位置」（R58，用户令「DEFAULT START POINT SHOULD BE CURRENT ADDRESS」）——点击手势内同步开窗（异步回调开窗会被拦截器拦），URI 先不带 from= 立即落高德路线页；定位回包（≤3.5s，60s 缓存复用）经 wgs2gcj（WGS-84→GCJ-02）纠偏拼 from=lon,lat,我的位置/My location 改址；定位不可用/被拒/超时=保留原窗（移动端高德 from 空=自动定位兜底）。改了 index.html + i18n.js + 守门，必须 bump 拉新缓存壳。
 // v177 2026-11-29: 餐卡🍚 MORE 直唤美团 App 本地生活首页（裸 imeituan://，Android intent 包装保留 S.browser_fallback_url=美团网页版兜底；不再用 web 容器加载 meishi 网页）——无 App/桌面回落改开美团本地生活网页版 www.meituan.com（用户令「应该转到美团本地生活页面」）；按钮提示与订流注释同步，移除 kw/guess 死代码。改了 index.html + i18n.js，必须 bump 拉新缓存壳。
 // v178 2026-11-29: 城际交通腿卡（R57，用户令「交通腿应该和hotel一样。点击到RESERVATION页面，放TRIP button TO LINK TO TRIP ENGLISH VERSION／放在下午晚上到达／跟其它景点一样可挪日期顺序」）——planCard 城际 transfer 卡渲染「✈️/🚄 A → B · 班次号」+「请在「🎫 预订」页预订车票/机票」提示行，卡名点击切预订页火车/机票分区并预填起讫城与日期（＋Trip 深链 Trip 英文版）；页脚腿行遇城际卡让位（类级 from_city&&to_city 判据）；城际行可拖拽换天/换序（Sortable transfer-row + onEnd 全量块序）。改了 index.html + i18n.js + ops/check_h5_static.js 守门，必须 bump 拉新缓存壳。
-const VERSION = 'v178';
+// v179 2026-11-29: 远郊日去程「酒店 → 乘车点」打车段只呈现一次（R62，用户令「交通腿统一成一种形式」收尾）——打车段已拆成独立打车卡（统一腿行「↓ 距乘车点 X km」）时：同日去程班车卡已自带班车链，酒店晨卡不再重复渲染整块接驳链；链内「打车 X km · 约 N 分钟 → 乘车点」行让位（多方式块退成「乘车点」行）；购票行只写「接驳约 ¥b」（新增词条 card.hop.costShuttle）。判据=当日是否存在指向同一站点的打车卡/去程卡，不嗅探文案；无去程卡的 legacy 盘面照旧。改了 index.html + i18n.js，必须 bump 拉新缓存壳。
+const VERSION = 'v179';
 const CACHE = 'chinatrip-h5-' + VERSION;
 const SHELL = [
   './', './index.html', './i18n.js', './qrcode.min.js', './sortable.min.js', './manifest.webmanifest', './agent.html',

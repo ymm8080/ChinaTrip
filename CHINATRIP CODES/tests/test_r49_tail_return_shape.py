@@ -93,7 +93,8 @@ def test_frontend_pay_gate_guard():
     """前端购票行必须挂 hasShuttle 渲染闸（兜存量会话的持久化空槽）。"""
     html = (REPO / "app" / "static" / "index.html").read_text(encoding="utf-8")
     assert html.count("const hasShuttle") == 1
-    gate = "if (hasShuttle && (legD.taxi_cost || 0) + (legD.access_cost || 0) > 0) {"
+    # R62：打车份走 chainTaxi 变量，hasShuttle 闸不变
+    gate = "if (hasShuttle && chainTaxi + (legD.access_cost || 0) > 0) {"
     assert html.count(gate) == 1
 
 

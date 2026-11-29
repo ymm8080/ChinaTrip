@@ -2514,8 +2514,27 @@ function planCard(plan) {
           // 四拍定稿：固定三行表格——打车段 / 专线段 / 购票与官网，图标+段名+量化值）。
           const legD = it.next_leg_detail;
           // 回城段已独立成卡（it.return_hint）：本卡只留一行提示，不再重复整段块
+          // R62（2026-11-29 用户令「交通腿统一成一种形式」收尾——远郊日同一段打车
+          // 显示三遍）：打车段已拆成独立打车卡（taxi-board-*，统一腿行）时，
+          // ①同日去程班车卡（access-out-*）自带同一份班车链，晨卡等真卡不再重复
+          // 渲染整块；②链内「打车 X km · 约 N 分钟 → 乘车点」行让位（多方式块退成
+          // 「乘车点」行）；③购票行只写接驳票价。判据=当日是否存在指向同一站点的
+          // 打车卡/去程卡（类级，不嗅探文案）；无去程卡的 legacy 盘面照旧在晨卡出链。
+          const taxiRowOwn = (function () {
+            const iid = String(it.item_id || "");
+            const siteId = iid.indexOf("access-out-") === 0
+              ? iid.slice("access-out-".length)
+              : ((legD && legD.next_item_id) || null);
+            return !!siteId && (d.items || []).some(function (x) {
+              return String((x && x.item_id) || "") === "taxi-board-" + siteId;
+            });
+          })();
+          const chainOnOutboundCard = !isSynth && !!legD && legD.direction !== "return" && (d.items || []).some(function (x) {
+            const xd = x && x.next_leg_detail;
+            return String((x && x.item_id) || "").indexOf("access-out-") === 0 && !!xd && xd.service_name !== undefined && (!legD.next_item_id || xd.next_item_id === legD.next_item_id);
+          });
           const retMoved = !!(it.return_hint && legD && legD.direction === "return");
-          if (!retMoved && legD && legD.service_name !== undefined && (legD.mode === "access" || legD.taxi_km != null)) {
+          if (!chainOnOutboundCard && !retMoved && legD && legD.service_name !== undefined && (legD.mode === "access" || legD.taxi_km != null)) {
             const opts = Array.isArray(legD.options) ? legD.options.filter(function (o) { return o && o.service_name; }) : [];
             if (opts.length > 1) {
               // 多方式并排块（2026-11-16 用户拍板：有接驳车/火车等不同方式时分 BLOCK 并排，
@@ -2533,7 +2552,7 @@ function planCard(plan) {
                 const tips = [];
                 const noTT = o.has_timetable === false;
                 if (noTT) tips.push(I18N.tf("card.hop.noTT", "班次以官网为准"));
-                if ((Number(o.taxi_km) || 0) > 0.05 && o.boarding_stop) {
+                if (!taxiRowOwn && (Number(o.taxi_km) || 0) > 0.05 && o.boarding_stop) {
                   rows.push('<div class="lr"><span class="li">\uD83D\uDE95</span><span class="lb">' +
                     I18N.tf("card.hop.lTaxi", "打车") + '</span><span class="lv">' +
                     I18N.tf("card.hop.valTaxi", "{km} km · 约 {n} 分钟 → {stop}")
@@ -2561,9 +2580,11 @@ function planCard(plan) {
                   if ((o.transfers || 0) > 0) tips.push(I18N.tf("card.hop.xfers", "{n} 次换乘").replace("{n}", String(o.transfers)));
                 }
                 const pay = [];
-                if ((o.taxi_cost || 0) + (o.access_cost || 0) > 0) {
-                  pay.push(I18N.tf("card.hop.cost", "打车约 ¥{a} + 接驳约 ¥{b}")
-                    .replace("{a}", String(o.taxi_cost || 0)).replace("{b}", String(o.access_cost || 0)));
+                const oTaxi = taxiRowOwn ? 0 : (o.taxi_cost || 0); // R62：打车段已由独立打车卡呈现
+                if (oTaxi + (o.access_cost || 0) > 0) {
+                  pay.push(oTaxi > 0
+                    ? I18N.tf("card.hop.cost", "打车约 ¥{a} + 接驳约 ¥{b}").replace("{a}", String(oTaxi)).replace("{b}", String(o.access_cost || 0))
+                    : I18N.tf("card.hop.costShuttle", "接驳约 ¥{b}").replace("{b}", String(o.access_cost || 0)));
                 }
                 if (o.booking_url) pay.push('<a class="leg-link" target="_blank" rel="noopener" href="' + esc(o.booking_url) + '">' + I18N.tf("card.hop.book", "购票/预约 →") + "</a>");
                 if (o.official_url && o.official_url !== o.booking_url) pay.push('<a class="leg-link" target="_blank" rel="noopener" href="' + esc(o.official_url) + '">' + I18N.tf("card.hop.official", "官网 →") + "</a>");
@@ -2594,7 +2615,7 @@ function planCard(plan) {
                   .replace("{n}", String(legD.walk_minutes || 0))
                   .replace("{stop}", esc(legD.gateway || "")) + "</span></div>");
             }
-            if (!isRet && (Number(legD.taxi_km) || 0) > 0.05) {
+            if (!isRet && !taxiRowOwn && (Number(legD.taxi_km) || 0) > 0.05) {
               rows.push('<div class="lr"><span class="li">\uD83D\uDE95</span><span class="lb">' +
                 I18N.tf("card.hop.lTaxi", "打车") + '</span><span class="lv">' +
                 I18N.tf("card.hop.valTaxi", "{km} km · 约 {n} 分钟 → {stop}")
@@ -2640,9 +2661,11 @@ function planCard(plan) {
               (Array.isArray(legD.departures) && legD.departures.length) ||
               (Array.isArray(legD.returns) && legD.returns.length));
             const pay = [];
-            if (hasShuttle && (legD.taxi_cost || 0) + (legD.access_cost || 0) > 0) {
-              pay.push(I18N.tf("card.hop.cost", "打车约 ¥{a} + 接驳约 ¥{b}")
-                .replace("{a}", String(legD.taxi_cost || 0)).replace("{b}", String(legD.access_cost || 0)));
+            const chainTaxi = (!isRet && taxiRowOwn) ? 0 : (legD.taxi_cost || 0); // R62：打车段已由独立打车卡呈现
+            if (hasShuttle && chainTaxi + (legD.access_cost || 0) > 0) {
+              pay.push(chainTaxi > 0
+                ? I18N.tf("card.hop.cost", "打车约 ¥{a} + 接驳约 ¥{b}").replace("{a}", String(chainTaxi)).replace("{b}", String(legD.access_cost || 0))
+                : I18N.tf("card.hop.costShuttle", "接驳约 ¥{b}").replace("{b}", String(legD.access_cost || 0)));
             }
             if (legD.booking_url) pay.push('<a class="leg-link" target="_blank" rel="noopener" href="' + esc(legD.booking_url) + '">' + I18N.tf("card.hop.book", "购票/预约 →") + "</a>");
             if (legD.official_url && legD.official_url !== legD.booking_url) pay.push('<a class="leg-link" target="_blank" rel="noopener" href="' + esc(legD.official_url) + '">' + I18N.tf("card.hop.official", "官网 →") + "</a>");
