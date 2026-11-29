@@ -1495,7 +1495,8 @@ function bridgeDestAt(items, idx) {
 function taxiBoardDest(it) {
   const t = it && it.next_leg_detail && it.next_leg_detail.taxi_to;
   if (!t || !isFinite(t.lon) || !isFinite(t.lat)) return null;
-  return { name: t.name || it.name || "", lon: t.lon, lat: t.lat };
+  // 形状契约：扁平 lon/lat 供整卡 data-dest-*，location 供 legPoint/legRowParts 的 dest 参数
+  return { name: t.name || it.name || "", lon: t.lon, lat: t.lat, location: { lon: t.lon, lat: t.lat } };
 }
 
 // 驾车导航（href 兜底；R55 起点击交互默认打车，见 legRowParts 车程分支）：起点=当前位置（URI 无 from=，移动端高德自动定位「我的位置」），终点=下一站；高德 mode=car、百度 mode=driving
@@ -2381,10 +2382,12 @@ function planCard(plan) {
             && (!isFinite(km) || km < 0.05)
             && (!isFinite(min) || min <= 1);
         };
-                const navDest = isTaxiCard ? taxiBoardDest(it) : null; // R57：打车卡终点=乘车点（dest 参数）
+        // R57：不出腿行的同址占位桥卡（trivial）回落卡名——「同址 · 就在附近 /
+        // 自由活动约N分钟」不被吞（此前字段被清空时恰好靠卡名兜着）。
+        const navDest = isTaxiCard ? taxiBoardDest(it) : null; // R57：打车卡终点=乘车点（dest 参数）
         const brRow = (isBridgeCard || isTaxiCard) && !trivialLeg(it) ? legRowParts(it, d.items, idx, navDest) : null;
         const spP = legPoint(it); // R41c：站点名=高德导航链接（起点=当前位置，终点=所点站点）
-        const blk = el('<div class="visit-block" data-id="' + esc(it.item_id) + '"' + bridgeAttrs + '><div class="row">' + (handle || timePad) + timeCell + ((isBridgeCard || isTaxiCard) ? '<span class="muted" style="flex:0 1 auto;min-width:0">' + brRow + "</span>" : '<span style="flex:1 1 auto;min-width:170px">' + (isTransferLeg ? esc(I18N.pick(it, "name", "name_en")) : it.category === "hotel" ? '<a class="site-link hotel-link" data-action="hotelbook" data-name="' + esc(it.name) + '" data-name-en="' + esc(it.name_en || "") + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" title="' + I18N.tf("card.hotel.rsv.title", "点酒店名 → 预订页（Trip / Booking / Agoda 三家比价）") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>" : '<a class="site-link" data-action="brief" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" data-hours="' + esc(it.opening_hours || "") + (spP ? '" data-lon="' + spP.lon + '" data-lat="' + spP.lat : "") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>") + I18N.tf("card.paren.pre","（") + esc(I18N.city(it.city)) + I18N.tf("card.paren.suf","）") + (isNight ? hotelStayLabel(plan, it) : isMorning ? "" : (it.duration_minutes || 0) + I18N.t("card.minutes")) + tail + "</span>") + altChips + "</div></div>");
+        const blk = el('<div class="visit-block" data-id="' + esc(it.item_id) + '"' + bridgeAttrs + '><div class="row">' + (handle || timePad) + timeCell + ((isBridgeCard || isTaxiCard) ? '<span class="muted" style="flex:0 1 auto;min-width:0">' + (brRow || esc(I18N.pick(it, "name", "name_en"))) + "</span>" : '<span style="flex:1 1 auto;min-width:170px">' + (isTransferLeg ? esc(I18N.pick(it, "name", "name_en")) : it.category === "hotel" ? '<a class="site-link hotel-link" data-action="hotelbook" data-name="' + esc(it.name) + '" data-name-en="' + esc(it.name_en || "") + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" title="' + I18N.tf("card.hotel.rsv.title", "点酒店名 → 预订页（Trip / Booking / Agoda 三家比价）") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>" : '<a class="site-link" data-action="brief" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" data-hours="' + esc(it.opening_hours || "") + (spP ? '" data-lon="' + spP.lon + '" data-lat="' + spP.lat : "") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>") + I18N.tf("card.paren.pre","（") + esc(I18N.city(it.city)) + I18N.tf("card.paren.suf","）") + (isNight ? hotelStayLabel(plan, it) : isMorning ? "" : (it.duration_minutes || 0) + I18N.t("card.minutes")) + tail + "</span>") + altChips + "</div></div>");
         // 同街族并卡（2026-11-07 拍板「同街族合成一卡，时长取最大」）：
         // 子站折在主卡名下只读展示（删除/换点作用于整卡），主卡时长已
         // 是族内最长一站，不再叠加。二拍（并卡不消失案）：每子站独立
@@ -6382,7 +6385,7 @@ function legRowParts(it, items, idx, dest) {
       const legFare = (typeof it.next_leg_cost_cny === "number") ? I18N.t("card.fare") + it.next_leg_cost_cny : "";
       // R57（2026-11-29 用户令「步行→步行路线 / 打车→打车 / 其它→公共交通」）：
       // 接驳/专线腿点击 → 高德公交路线（mode=bus）；打车腿点击 → 高德打车（R55，
-      // data-taxi 由点击委托拦截）；打车卡（taxi-board）终点=乘车点（dest 显式给出，
+      // 打车标记由点击委托拦截）；打车卡（taxi-board）终点=乘车点（dest 显式给出，
       // href 不依赖卡自身坐标——URI 无 from=，起点缺省=我的位置）。
       const np = legPoint(nxt);
       const destName = I18N.pick(nxt, "name", "name_en");

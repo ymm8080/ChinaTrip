@@ -484,6 +484,17 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
             if not isinstance(item, TransferItem):
                 if only_missing and _has_leg(item):
                     continue
+                if str(getattr(item, "item_id", "") or "").startswith(
+                    _RESPONSE_RENDER_PREFIXES
+                ):
+                    # R57（2026-11-29 用户令「交通腿统一成一种形式」线上实报根因）：
+                    # 出站口 heal_free_meal_cards 在真填进餐厅后，会对已挂好桥卡/
+                    # 打车卡的响应副本再跑一遍全量 annotate。这两族是
+                    # VisitItem(category=transfer) 而非 TransferItem，此前照常
+                    # 清腿；leg_pairs 又不以它们成对——清了就补不回来，下发时
+                    # 距离/方式/分钟/费用全空，H5 只能回落裸卡名
+                    # 「🚕 乘车前往下一站·约 N 分钟」（用户实报的第二种形式）。
+                    continue
                 _clear_leg(item)
     for a, b, km in leg_pairs(plan):
         if only_missing and _has_leg(a):
@@ -1027,6 +1038,13 @@ OUTBOUND_CARD_PREFIX = "access-out-"
 # R14：引擎去程打车段渲染卡前缀（响应副本渲染件，attach_outbound_taxi_cards
 # 幂等挂载；会话本体零打车卡——同 leg-bridge-/access-return- 渲染件家族）。
 TAXI_BOARD_PREFIX = "taxi-board-"
+# R57：桥卡 id 前缀镜像（bridges.BRIDGE_ID_PREFIX；itinerary 层不 import
+# 引擎装配层，同 RETURN/OUTBOARD 前缀的镜像常量模式）。
+_BRIDGE_ID_PREFIX = "leg-bridge-"
+# 响应副本合成渲染卡（会话本体恒零这两族）：腿字段自成本体，
+# annotate 的清腿循环对它们豁免。access-return-* 不在其列——引擎日
+# 会话盘里也有回城卡，尾段腿由 annotate 自己推导。
+_RESPONSE_RENDER_PREFIXES = (_BRIDGE_ID_PREFIX, TAXI_BOARD_PREFIX)
 
 
 def _clock_minutes(value) -> int | None:
@@ -1432,6 +1450,30 @@ def attach_outbound_taxi_cards(plan: ItineraryPlan) -> ItineraryPlan:
                 duration_minutes=span,
                 synthetic=True,
             )
+            # R56（2026-11-29 用户令「交通腿统一成『距下一站 X km · 车程约 N 分 ·
+            # ¥Y』一种形式，点击按方式分流」）：打车卡带统一腿字段——H5 用同一
+            # legRowParts 渲染成「↓ 距乘车点 X km · 车程约 N 分钟（含叫车） · 约
+            # ¥Y」，不再裸出「🚕 打车前往乘车点」卡名；打车终点=乘车点（taxi_to），
+            # 前端整卡/腿行点击都分流到高德打车（起点=当前位置）。距离/分钟/费用
+            # 与晨卡页脚同源（锚点→乘车点直线距离 + 档案车程或几何估 + 城市价目），
+            # 不编造；字段随响应副本派发（幂等重挂），会话本体与存量快照零变化。
+            taxi.next_leg_mode = "taxi"
+            taxi.distance_to_next_km = round(km, 2)
+            taxi.next_walk_minutes = max(
+                1, round(km * 1000.0 * DETOUR_FACTOR / WALK_METERS_PER_MINUTE)
+            )
+            taxi.next_leg_minutes = taxi_min
+            taxi.next_leg_cost_cny = estimate_taxi_fare(
+                item.city or site.city, float(km)
+            )
+            taxi.leg_source = "estimate"
+            taxi.next_leg_detail = {
+                "taxi_to": {
+                    "name": gateway or L("乘车点", "the shuttle stop"),
+                    "lon": boarding.lon,
+                    "lat": boarding.lat,
+                }
+            }
             day.items.insert(idx, taxi)
             # 下发副本剥掉去程卡的打车行（打车信息由独立卡自明，防双显）；
             # 车费行同步去掉打车份。session 侧 detail 不动（机器面零变化）。

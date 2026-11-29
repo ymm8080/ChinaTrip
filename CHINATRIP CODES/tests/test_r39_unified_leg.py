@@ -294,12 +294,14 @@ def test_h5_unified_leg_row_wiring_and_syntax(tmp_path):
     static = Path(__file__).resolve().parents[1] / "app" / "static"
     html = (static / "index.html").read_text(encoding="utf-8")
 
-    assert "function legRowParts(it, items, idx) {" in html
+    # R57：签名加 dest（打车卡终点=乘车点；页脚/桥卡调用不传 dest 行为不变）
+    assert "function legRowParts(it, items, idx, dest) {" in html
     assert "!bridgeFollows && !trivialLeg(it)) {" in html  # 页脚闸
     # R51：同址 0km/1 分钟桥卡不出腿行
+    # R57：打车卡（taxi-board-*）也走 legRowParts 渲染统一腿行（dest=乘车点）
     assert (
-        "const brRow = isBridgeCard && !trivialLeg(it) ? "
-        "legRowParts(it, d.items, idx) : null;" in html
+        "const brRow = (isBridgeCard || isTaxiCard) && !trivialLeg(it) ? "
+        "legRowParts(it, d.items, idx, navDest) : null;" in html
     )
     assert "if (isRet && !hasKm && (Number(legD.taxi_km) || 0) > 0.05) {" in html
     # 页脚：出发时刻在前、腿文字随后（R41c：按钮 span 已删）

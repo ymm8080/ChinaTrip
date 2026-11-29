@@ -15,10 +15,15 @@ def test_h5_trivial_walk_row_hidden():
     html = _html()
     assert "const trivialLeg = (x) => {" in html
     assert '(mode === "walk" || mode === "same_venue")' in html
-    assert "if (hasKm && !isBridgeCard && !bridgeFollows && !trivialLeg(it)) {" in html
+    # R57：打车卡（taxi-board-*）同样只出一行（卡名位 brRow），页脚闸排除
     assert (
-        "const brRow = isBridgeCard && !trivialLeg(it) ? "
-        "legRowParts(it, d.items, idx) : null;" in html
+        "if (hasKm && !isBridgeCard && !isTaxiCard "
+        "&& !bridgeFollows && !trivialLeg(it)) {" in html
+    )
+    # R57：打车卡也走同一 brRow 闸（trivialLeg 同判）
+    assert (
+        "const brRow = (isBridgeCard || isTaxiCard) && !trivialLeg(it) ? "
+        "legRowParts(it, d.items, idx, navDest) : null;" in html
     )
 
 

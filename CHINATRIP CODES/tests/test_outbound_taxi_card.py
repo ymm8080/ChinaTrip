@@ -291,3 +291,101 @@ def test_response_copy_only_session_untouched():
         if str(i.item_id or "").startswith(TAXI_BOARD_PREFIX)
     ]
     assert (out.next_leg_detail or {})["taxi_km"] == session_taxi_km
+
+
+def test_taxi_card_unified_leg_fields_r56():
+    """R56：打车卡带统一腿字段（距离/方式/分钟/费用/直线估算 + taxi_to 终点）——
+    H5 用同一 legRowParts 渲染成「距乘车点 X km · 车程约 N 分 · ¥Y」，不再裸卡名。"""
+    items, out, mt, ret = _remote_day()
+    plan = _plan(items)
+    annotate_legs(plan)
+    attach_outbound_taxi_cards(plan)
+    taxi = plan.days[0].items[1]
+    assert taxi.next_leg_mode == "taxi"
+    assert isinstance(taxi.distance_to_next_km, (int, float))
+    assert (
+        1.0 < taxi.distance_to_next_km < 3.0
+    )  # 酒店(116.412,39.91)→乘车点(116.3982,39.8988)
+    assert taxi.next_leg_minutes == 30  # 档案车程 15 + 叫车 15（R16 口径）
+    assert isinstance(taxi.next_leg_cost_cny, (int, float))
+    assert taxi.next_leg_cost_cny > 0
+    assert taxi.leg_source == "estimate"
+    assert isinstance(taxi.next_walk_minutes, int)
+    assert taxi.next_walk_minutes >= 1
+    dest = (taxi.next_leg_detail or {}).get("taxi_to") or {}
+    assert dest.get("name") == mt.access_boarding_stop  # 乘车点名=档案 boarding_stop
+    assert abs(dest["lon"] - mt.access_boarding.lon) < 1e-6
+    assert abs(dest["lat"] - mt.access_boarding.lat) < 1e-6
+
+
+def test_annotate_rerun_keeps_render_item_leg_fields_r57():
+    """R57 根因回归（用户实报「乘车前往下一站」与「距下一站 X km」两种形式并存）。
+
+    出站口 R41h-b 的 heal_free_meal_cards 在真填进餐厅后，会对**已挂好桥卡/
+    打车卡的响应副本**再跑一遍全量 annotate_legs。桥卡/打车卡是
+    VisitItem(category=transfer) 而非 TransferItem，清腿循环若照常清，
+    leg_pairs 又不以它们成对——下发时距离/方式/分钟/费用全空，H5 只能回落
+    裸卡名「🚕 乘车前往下一站·约 N 分钟」（线上 a3f0504a/f19b103f 实测 6~7 张）。
+    合成渲染卡的腿字段自成本体，annotate 一律不动。
+    """
+    from app.services.trip_solver.assembly.bridges import attach_gap_bridges
+
+    # 远郊日：打车卡（attach_outbound_taxi_cards 带统一腿字段 + taxi_to 终点）
+    items, out, mt, ret = _remote_day()
+    remote = _plan(items)
+    annotate_legs(remote)
+    attach_outbound_taxi_cards(remote)
+    # 城内日：两张相邻景点之间的步行桥卡
+    a = VisitItem(
+        item_id="a",
+        name="景山公园",
+        category="historic",
+        city="北京",
+        day=1,
+        location=GeoPoint(lon=116.397, lat=39.923),
+        start_time=dtime(9, 0),
+        end_time=dtime(10, 0),
+        duration_minutes=60,
+    )
+    b = VisitItem(
+        item_id="b",
+        name="北海公园",
+        category="historic",
+        city="北京",
+        day=1,
+        location=GeoPoint(lon=116.39, lat=39.925),
+        start_time=dtime(11, 0),
+        end_time=dtime(12, 0),
+        duration_minutes=60,
+    )
+    city = _plan([a, b])
+    annotate_legs(city)
+    attach_gap_bridges(city)
+
+    def _taxi(plan):
+        return next(
+            i for i in plan.days[0].items if i.item_id.startswith("taxi-board-")
+        )
+
+    def _bridge(plan):
+        return next(
+            i for i in plan.days[0].items if i.item_id.startswith("leg-bridge-")
+        )
+
+    # 挂卡后字段齐备
+    assert _taxi(remote).distance_to_next_km and _taxi(remote).next_leg_mode == "taxi"
+    assert _bridge(city).distance_to_next_km is not None
+    assert _bridge(city).next_leg_mode == "walk"
+    # 模拟 heal_free_meal_cards 结尾那次全量 annotate（plan.py: notes 非空才跑）
+    annotate_legs(remote)
+    annotate_legs(city)
+    taxi = _taxi(remote)
+    assert taxi.distance_to_next_km and taxi.next_leg_mode == "taxi"
+    assert (taxi.next_leg_detail or {}).get("taxi_to"), (
+        "打车终点（乘车点）被 annotate 清掉"
+    )
+    bridge = _bridge(city)
+    assert bridge.distance_to_next_km is not None, "桥卡距离被 annotate 清掉"
+    assert bridge.next_leg_mode == "walk", "桥卡方式被 annotate 清掉"
+    # 真卡照常被 annotate 重算（豁免只给合成渲染卡）
+    assert a.distance_to_next_km is not None and a.next_leg_mode == "walk"
