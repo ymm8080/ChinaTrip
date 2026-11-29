@@ -34558,6 +34558,12 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         plan = session.plan
         if plan is None:
             raise ValueError("no_plan")
+        if _find_transfer_item(plan, item_id) is not None:
+            # R57（2026-11-29 用户令「城际交通腿跟其它景点一样可以挪到
+            # 日期、景点顺序」）：transfer 整腿搬家，走改乘同款链。
+            return self._move_transfer_item(
+                session, item_id, new_day=new_day, after_item_id=after_item_id
+            )
         visit = next(
             (
                 i
@@ -35416,6 +35422,81 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     f"改乘{cn}{tag}，时刻已按班次更新",
                     f"Day {src.day}: {src.from_city}→{src.to_city} switched to "
                     f"{en}{tag}, times updated from the schedule",
+                )
+            ],
+            affected_items_count=1,
+        )
+        return report, summary, notes
+
+    def _move_transfer_item(
+        self,
+        session: PlanSession,
+        item_id: str,
+        *,
+        new_day: int,
+        after_item_id: str | None,
+    ) -> tuple[ValidationReport, ChangeSummary, list[str]]:
+        """R57（2026-11-29 用户令「城际交通腿跟其它景点一样可以挪到日期、
+        景点顺序等」）：transfer 整腿搬家——原日 items 摘除、目标日 after
+        位置插入（None=日首），全盘 transfer seq 重排，随后走改乘同款
+        reconcile 链（_reconcile_transfer_days + _fallback_sequence_times
+        + reanchor + 校验 + 腿标注 + 实测回放）。纯计算，不调 LLM。"""
+        plan = session.plan
+        assert plan is not None  # 调用方已查过
+        target_probe = next((d for d in plan.days if d.day == new_day), None)
+        if target_probe is None:
+            raise ValueError("day_not_found")
+        candidate = plan.model_copy(deep=True)
+        edited = _find_transfer_item(candidate, item_id)
+        if edited is None:
+            raise ValueError("item_not_found")
+        src_day = next(
+            (d for d in candidate.days if edited in (d.items or [])), None
+        )
+        if src_day is None:
+            raise ValueError("item_not_found")
+        dst_day = candidate.days[new_day - 1]
+        after: VisitItem | None = None
+        if after_item_id:
+            after = next(
+                (
+                    i
+                    for i in (dst_day.items or [])
+                    if isinstance(i, VisitItem) and i.item_id == after_item_id
+                ),
+                None,
+            )
+            if after is None:
+                raise ValueError("after_not_found")
+        if edited in (src_day.items or []):
+            (src_day.items or []).remove(edited)
+        if dst_day.items is None:
+            dst_day.items = []
+        idx = (dst_day.items.index(after) + 1) if after is not None else 0
+        dst_day.items.insert(idx, edited)
+        edited.day = new_day
+        for d in candidate.days:
+            seq = 0
+            for it in d.items or []:
+                if isinstance(it, TransferItem):
+                    seq += 1
+                    it.seq = seq
+        notes = _reconcile_transfer_days(candidate, user_edit=True)
+        _fallback_sequence_times(candidate, keep_list_order=True)
+        reanchor_hotel_cards(candidate.days)
+        report = validate_plan(candidate, poi_hours=[])
+        annotate_legs(candidate)
+        self._replay_measured_legs(candidate)
+        session.plan = candidate
+        src_ref = _find_transfer_item(plan, item_id)
+        assert src_ref is not None
+        summary = ChangeSummary(
+            change_summary=[
+                L(
+                    f"城际交通 {src_ref.from_city}→{src_ref.to_city} 已移到"
+                    f"第{new_day}天",
+                    f"Intercity transfer {src_ref.from_city}→{src_ref.to_city} "
+                    f"moved to day {new_day}",
                 )
             ],
             affected_items_count=1,

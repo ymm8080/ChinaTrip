@@ -1686,7 +1686,7 @@ function initPlanDrag(box, plan) {
       // 落点收两组：本列表（跨天移动）+ 备选 chip（pull:clone 拖入）
       group: { name: "plan-visits", pull: true, put: ["plan-visits", "plan-alts"] },
       handle: ".drag-handle",
-      draggable: ".visit-block",
+      draggable: ".visit-block, .transfer-row", // R57 后续（2026-11-29 用户令「城际腿跟其它景点一样可挪日期/顺序」）：交通腿行整行也可拖换天/换序（把手=行首 drag-handle，filter:"button, a" 保证链接/按钮不起拖）
       filter: "button, a",
       preventOnFilter: false,
       animation: 150,
@@ -1696,15 +1696,21 @@ function initPlanDrag(box, plan) {
       onEnd: (evt) => {
         const id = evt.item.getAttribute("data-id");
         const to = evt.to;
-        const blocks = Array.prototype.slice.call(to.querySelectorAll(":scope > .visit-block"));
+        const isTransferRow = !!(evt.item.classList && evt.item.classList.contains("transfer-row")); // R57 后续：拖的是交通腿行
+        // 非 transfer 卡块序仍=visit-block（腿行不参与，既有口径不变）；transfer 行块序=
+        // visit-block+transfer-row 全量交错序，origAfter 同口径按全量链取——否则旧 origVisits
+        // 过滤把腿行算成 oi=-1→after=null，同日重排会误发/错发 move。
+        const blocks = isTransferRow
+          ? Array.prototype.slice.call(to.children).filter(n => n.classList && (n.classList.contains("visit-block") || n.classList.contains("transfer-row")))
+          : Array.prototype.slice.call(to.querySelectorAll(":scope > .visit-block"));
         const pos = blocks.indexOf(evt.item);
         const afterId = pos > 0 ? blocks[pos - 1].getAttribute("data-id") : null;
         const newDay = parseInt(to.getAttribute("data-day"), 10);
         const origDay = (plan.days || []).find(dd => (dd.items || []).some(i => i.item_id === id));
         if (!origDay) return;
-        const origVisits = (origDay.items || []).filter(i => !i.from_city);
-        const oi = origVisits.findIndex(i => i.item_id === id);
-        const origAfter = oi > 0 ? origVisits[oi - 1].item_id : null;
+        const seq = isTransferRow ? (origDay.items || []) : (origDay.items || []).filter(i => !i.from_city);
+        const oi = seq.findIndex(i => i.item_id === id);
+        const origAfter = oi > 0 ? seq[oi - 1].item_id : null;
         if (origDay.day === newDay && origAfter === afterId) return;
         api("/api/v1/plan/" + sid + "/items/" + encodeURIComponent(id) + "/move",
             { day: newDay, after_item_id: afterId }, "POST")
@@ -2243,13 +2249,17 @@ function planCard(plan) {
     const dayItems = el('<div class="day-items" data-day="' + d.day + '"></div>');
     box.appendChild(dayItems);
     (d.items || []).forEach((it, idx) => {
-      if (it.from_city) { // TransferItem：不可拖；改乘/班次号/订票跳转（2026-11-04 规划页路途行程三件套）
+      if (it.from_city) { // TransferItem：会话内整行可拖换天/换序（2026-11-29 用户令）；改乘/班次号/订票跳转（2026-11-04 规划页路途行程三件套）
         const inSess = planSession && planSession.session_id;
         const legNo = it.train_no || it.flight_no || "";
         const legStops = (it.from_station || it.to_station)
           ? ' <span class="muted">' + esc(it.from_station || "") + " → " + esc(it.to_station || "") + "</span>"
           : "";
-        const legMain = modeLabel(it.mode) + " " + esc(I18N.city(it.from_city)) + " → " + esc(I18N.city(it.to_city)) + legStops + (legNo ? " <code>" + esc(legNo) + "</code>" : "");
+        const isIntercity = !!(it.from_city && it.to_city); // R57 类级判据：出站响应里城际 TransferItem 无 kind/category 包裹（t89/t90 实测），就认 from_city+to_city
+        const intercityIcon = (MODE_CN[it.mode] || ["🚌"])[0]; // R57：train=🚄 flight=✈️ 复用 MODE_CN；car/bus 及未知名目回落 🚌
+        const legMain = isIntercity
+          ? '<a class="site-link intercity-link" data-action="intercitybook" data-from="' + esc(it.from_city) + '" data-to="' + esc(it.to_city) + '" data-mode="' + esc(it.mode || "") + '" data-day="' + esc(it.day != null ? it.day : (d.day != null ? d.day : "")) + '" data-no="' + esc(legNo) + '" href="javascript:void(0)">' + intercityIcon + " " + esc(I18N.city(it.from_city)) + " → " + esc(I18N.city(it.to_city)) + (legNo ? " <code>" + esc(legNo) + "</code>" : "") + "</a>" + legStops
+          : esc(I18N.pick(it, "name", "name_en"));
         const isLeg = it.mode === "train" || it.mode === "flight";
         let legTail = "";
         if (inSess && isLeg) {
@@ -2257,7 +2267,9 @@ function planCard(plan) {
             ' <button class="btn mini ghost" data-action="tmode" data-item-id="' + esc(it.item_id) + '" data-mode="train"' + (it.mode === "train" ? " disabled" : "") + ' title="' + I18N.tf("card.tmode.train.title", "改乘火车：重查车次并自动更新时刻") + '">🚄</button>' +
             ' <button class="btn mini ghost" data-action="tno" data-item-id="' + esc(it.item_id) + '" title="' + I18N.tf("card.tno.title", "输入航班号/车次号（如 CA1234 / G1234），校验后自动更新时刻") + '">' + I18N.tf("card.tno", "🔢 班次") + "</button>";
         }
-        dayItems.appendChild(el('<div class="row"><span class="t">' + fmtTime(it.start_time) + '</span><span style="flex:1;min-width:0;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">' + legMain + legTail + "</span></div>"));
+        const legHandle = inSess // R57 后续（2026-11-29 用户令）：会话内仿 VisitItem 卡挂 ⠿ 把手，本行整行可拖换天/换序
+          ? '<span class="drag-handle" title="' + I18N.tf("card.drag.title", "拖 ⠿ 排序 / 跨天") + '">⠿</span>' : "";
+        dayItems.appendChild(el('<div class="row transfer-row" data-id="' + esc(it.item_id) + '">' + legHandle + '<span class="t">' + fmtTime(it.start_time) + '</span><span style="flex:1;min-width:0;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">' + legMain + legTail + "</span></div>"));
         if (inSess && isLeg) {
           // 订票跳转（铁律 22/23）：点开拉渠道卡（机票=携程/去哪儿/飞猪，火车=12306），
           // 每渠道一枚按钮，点击过 bkConfirm 退改浮层后才跳转
@@ -2265,6 +2277,9 @@ function planCard(plan) {
             ? I18N.tf("card.tbook.flight", "🎟 去哪儿 / 飞猪 订票")
             : I18N.tf("card.tbook.train", "🎟 12306 订票");
           dayItems.appendChild(el('<div class="muted" style="margin:0 2px 6px 56px;display:flex;gap:6px;align-items:center;flex-wrap:wrap"><button class="btn mini ghost" data-action="tbook" data-item-id="' + esc(it.item_id) + '">' + tbookLabel + "</button></div>"));
+        }
+        if (isIntercity) { // R57：卡底指路行——zh 走 tf 第二参，en 词典 card.intercity.hint（R52 口径）
+          dayItems.appendChild(el('<div class="muted" style="margin:0 2px 6px 56px;font-size:11px">' + I18N.tf("card.intercity.hint", "请在「🎫 预订」页预订车票/机票") + "</div>"));
         }
       } else { // VisitItem
         let tail = "";
@@ -2721,6 +2736,12 @@ function planCard(plan) {
     if (hlink && box.contains(hlink)) { // R52（2026-11-26 用户令「点酒店 → 预订页」）：酒店卡点名/点卡底指路行 → 预订页 🏨 分区，钉住所选酒店 + 三家平台按钮
       sitePopHideNow();
       hotelGotoBook(hlink.getAttribute("data-name"), hlink.getAttribute("data-city"), hlink.getAttribute("data-addr"), hlink.getAttribute("data-name-en"));
+      return;
+    }
+    const ilink = ev.target.closest ? ev.target.closest('a.intercity-link') : null;
+    if (ilink && box.contains(ilink)) { // R57（2026-11-29 用户令）：城际交通卡点名 → 「🎫 预订」页火车/机票分区并预填（仿 R52 hotel-link；置于 site-link 通用分支之前，R55 腿行分支字节不动）
+      sitePopHideNow();
+      intercityGotoBook(ilink.getAttribute("data-from"), ilink.getAttribute("data-to"), ilink.getAttribute("data-mode"), ilink.getAttribute("data-day"));
       return;
     }
     const llink = ev.target.closest ? ev.target.closest('a.leg-link[data-taxi]') : null;
@@ -5935,6 +5956,32 @@ function hotelGotoBook(name, city, addr, nameEn) {
   const sel = document.getElementById("bkHotelSel");
   if (sel && sel.scrollIntoView) sel.scrollIntoView({ block: "start" });
 }
+/* R57（2026-11-29 用户令）：规划页城际交通卡（TransferItem）点名 → 「🎫 预订」页
+   火车/机票分区并预填出发/到达城市与日期。与 hotelGotoBook 同口径：只切页+回填
+   表单，不直接外跳——外跳仍走 ＋ Trip 的 bkTripUrl（铁律 22/23 口径不变）。
+   · 预填中文城市名：I18N.slug / I18N.iata 查表前都先经 cityEn() 归一（i18n.js），
+     与用户手输中文同一链路，深链质量不受影响；
+   · 日期=预订页行程开始日期 + (day−1)（bookStartDate「第 N 天 = 开始日期 + N−1 天」
+     既有口径；PLAN.startDate 兜底；planSession 无 .plan 字段故不取它），UTC 运算避免时区坑；无开始日期不动日期框。 */
+function intercityGotoBook(from, to, mode, day) {
+  const kind = mode === "flight" ? "flight" : "train";
+  BOOK.intercityPick = { from: from || "", to: to || "", mode: mode || "", day: parseInt(day, 10) || null };
+  switchTab("book");
+  bkShow(kind);
+  const fromEl = document.getElementById(kind === "flight" ? "bkFlightFrom" : "bkTrainFrom");
+  const toEl = document.getElementById(kind === "flight" ? "bkFlightTo" : "bkTrainTo");
+  if (fromEl && from) fromEl.value = from;
+  if (toEl && to) toEl.value = to;
+  const dateEl = document.getElementById(kind === "flight" ? "bkFlightDate" : "bkTrainDate");
+  const sd = String(bkStartDate() || (PLAN && PLAN.startDate) || "");
+  const m = sd.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const dNo = BOOK.intercityPick.day;
+  if (dateEl && m && dNo) {
+    const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + (dNo - 1)));
+    dateEl.value = dt.getUTCFullYear() + "-" + String(dt.getUTCMonth() + 1).padStart(2, "0") + "-" + String(dt.getUTCDate()).padStart(2, "0");
+  }
+}
+
 
 /* R44d（2026-11-25 用户令「酒店三个预定按钮应该放到预定页面」）：Trip / Booking / Agoda
    按选中酒店（没选中则按住宿城市）直开三家官网搜酒店（新窗口，无联盟参数）。 */

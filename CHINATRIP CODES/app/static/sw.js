@@ -128,7 +128,8 @@
 // v175 2026-11-29: 交通腿统一成一种形式（R57，用户令「①距下一站X公里·车程约N分·约¥Y→点高德；②乘车前往下一站→点高德打车；两者统一成第一种；步行→步行路线、打车→打车、其它→公共交通」）——taxi-board 打车卡带统一腿字段（mode/distance/minutes（含叫车）/cost/taxi_to 终点=乘车点），卡名位改用 legRowParts 渲染「↓ 距乘车点 X km · 车程约 N 分（含叫车） · 约 ¥Y」；接驳/专线腿行与桥卡整卡点击改高德公交路线（mode=bus），桥卡分流按 next_leg_mode 不再嗅探卡名（🚌 接驳不再误进打车）；≤1.5km 近距乘车点沿用步行口径；桥卡分支补 preventDefault 免腿链接 href 双开。改了 index.html + i18n.js + legs.py，必须 bump 拉新缓存壳。
 // v176 2026-11-29: 站点名点击 → 高德导航的起点=浏览器定位「当前位置」（R58，用户令「DEFAULT START POINT SHOULD BE CURRENT ADDRESS」）——点击手势内同步开窗（异步回调开窗会被拦截器拦），URI 先不带 from= 立即落高德路线页；定位回包（≤3.5s，60s 缓存复用）经 wgs2gcj（WGS-84→GCJ-02）纠偏拼 from=lon,lat,我的位置/My location 改址；定位不可用/被拒/超时=保留原窗（移动端高德 from 空=自动定位兜底）。改了 index.html + i18n.js + 守门，必须 bump 拉新缓存壳。
 // v177 2026-11-29: 餐卡🍚 MORE 直唤美团 App 本地生活首页（裸 imeituan://，Android intent 包装保留 S.browser_fallback_url=美团网页版兜底；不再用 web 容器加载 meishi 网页）——无 App/桌面回落改开美团本地生活网页版 www.meituan.com（用户令「应该转到美团本地生活页面」）；按钮提示与订流注释同步，移除 kw/guess 死代码。改了 index.html + i18n.js，必须 bump 拉新缓存壳。
-const VERSION = 'v177';
+// v178 2026-11-29: 城际交通腿卡（R57，用户令「交通腿应该和hotel一样。点击到RESERVATION页面，放TRIP button TO LINK TO TRIP ENGLISH VERSION／放在下午晚上到达／跟其它景点一样可挪日期顺序」）——planCard 城际 transfer 卡渲染「✈️/🚄 A → B · 班次号」+「请在「🎫 预订」页预订车票/机票」提示行，卡名点击切预订页火车/机票分区并预填起讫城与日期（＋Trip 深链 Trip 英文版）；页脚腿行遇城际卡让位（类级 from_city&&to_city 判据）；城际行可拖拽换天/换序（Sortable transfer-row + onEnd 全量块序）。改了 index.html + i18n.js + ops/check_h5_static.js 守门，必须 bump 拉新缓存壳。
+const VERSION = 'v178';
 const CACHE = 'chinatrip-h5-' + VERSION;
 const SHELL = [
   './', './index.html', './i18n.js', './qrcode.min.js', './sortable.min.js', './manifest.webmanifest', './agent.html',

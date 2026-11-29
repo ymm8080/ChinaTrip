@@ -104,8 +104,9 @@ from app.services.ctrip_hours import get_ctrip_hours
 from app.services.entitlement import EntitlementService
 from app.services.fast_lane import FastLane
 from app.services.flights_variflight import build_flight_service
+from app.services.flights import build_flight_transfer_item
 from app.services.gate import Lane, RequestGate
-from app.services.itinerary import DiffOp, GeoPoint, VisitItem, mutate
+from app.services.itinerary import DiffOp, GeoPoint, TransferItem, VisitItem, mutate
 from app.services.itinerary.hotfix_1117 import (
     evict_fillers_when_must_unseated,
     evict_pre_remote_fillers,
@@ -692,6 +693,72 @@ async def start_plan_from_itinerary(
     return body
 
 
+async def _heal_intercity_evening_stubs(
+    session: PlanSession, agent: PlanningAgent
+) -> list[str]:
+    """R57 城际傍晚读闸（2026-11-29 用户令「城市交通腿放在下午/晚上
+    到达，不要早上到达」）：存量会话的去程/中途城际腿还钉在早晨桩
+    （mock MU1001 09:00）上——按新口径改选傍晚班（15:00-21:00 窗内
+    最早，mock=17:00），受影响天非钉重排（复用改乘链
+    _apply_transfer_schedule）。只认「mode=flight 且 flight_no=MU1001
+    且 09:00 出发且不到达出发城」的旧桩：早回上午窗（回城日早于末日
+    的既有拍板）与已改签的腿不动；幂等（改后 MU1002 不再命中）。"""
+    plan = session.plan
+    if plan is None:
+        return []
+    origin = (plan.cities or [""])[0]
+    stubs: list[tuple[str, str, str, int, int]] = []
+    for day in plan.days:
+        for it in day.items or []:
+            if not isinstance(it, TransferItem):
+                continue
+            if (it.flight_no or "") != "MU1001" or it.start_time != time(9, 0):
+                continue
+            if origin and _normalize_city(it.to_city) == _normalize_city(origin):
+                continue  # 早回上午窗=既有拍板，保持中午前到城
+            stubs.append(
+                (it.item_id, it.from_city, it.to_city, it.day, it.seq or 0)
+            )
+    notes: list[str] = []
+    for item_id, frm, to, day_no, seq_no in stubs:
+        try:
+            best = await build_flight_transfer_item(
+                agent._flights,
+                from_city=frm,
+                to_city=to,
+                date=_leg_date_iso(getattr(session, "start_date", None), day_no),
+                day=day_no,
+                seq=seq_no,
+                item_id=item_id,
+                preferred_window=(time(12, 0), time(21, 0)),
+            )
+        except Exception:
+            logger.warning(
+                "plan: intercity-evening re-pick failed %s", item_id, exc_info=True
+            )
+            best = None
+        if best is None:
+            continue
+        _report, _summary, heal_notes = agent._apply_transfer_schedule(
+            session,
+            item_id,
+            mode=best.mode,
+            start_time=best.start_time,
+            end_time=best.end_time,
+            duration_minutes=best.duration_minutes,
+            train_no=best.train_no,
+            flight_no=best.flight_no,
+        )
+        notes.extend(heal_notes)
+        session.plan.assumptions.append(
+            L(
+                f"城际交通时刻已按「傍晚出发、当晚到达」口径更新（{frm}→{to}）",
+                f"Intercity transfer {frm}→{to} rescheduled to the evening-arrival policy",
+            )
+        )
+    return notes
+
+
 @router.get("/plan/{session_id}")
 async def get_plan_session(
     session_id: str,
@@ -718,7 +785,14 @@ async def get_plan_session(
     # 同站合并读闸（2026-10-28 变脸 x4 事故）：历史脏数据打开即自愈，
     # 与下方实测腿刷新同模式（读路径修复 + store.save 持久化）。
     if not _keep_seq:
-        dedupe_plan_visits(session.plan)
+        dedupe_plan_visits(session.plan)    # R57 城际傍晚读闸（2026-11-29 用户令「城市交通腿放下午/晚上到达」）：
+    # 存量早晨桩腿打开即改选傍晚班并重排受影响天；幂等，早回上午窗不动。
+    if not _keep_seq:
+        for note in await _heal_intercity_evening_stubs(session, agent):
+            logger.warning(
+                "plan/session %s intercity-evening heal: %s", session_id, note
+            )
+
     # 腿间隔读闸（2026-11-03 Day2 大明宫→城墙 15:00 零车程事故）：
     # 11-02 前旧兜底产物带腿重排自愈，钉/餐不动，装不下留空披露。
     # R39c：keep/both=引擎盘，跳过（引擎的接驳链/顺延口径读闸不认）。
