@@ -862,6 +862,38 @@ async def _heal_intercity_evening_stubs(
         if not _acted:
             break
 
+    # R56d pass4（傍晚班日晨卡回日始）：当天最早城际腿 ≥12:00（纯傍晚出
+    # 发）时，出发城晨卡若停在清晨（旧早晨桩时代按班次回拨的 06:00）→
+    # 复位日始窗口 08:30-09:00（同 R57i 二拍口径）；含上午班的天不触发
+    # （06:00 赶 09:00 班次合理）。只动非钉系统卡，幂等（复位后不再命中）。
+    for _day in session.plan.days:
+        _leg_starts = [
+            x.start_time
+            for x in (_day.items or [])
+            if isinstance(x, TransferItem) and x.start_time
+        ]
+        if not _leg_starts or min(_leg_starts) < time(12, 0):
+            continue
+        for _mi in [
+            x
+            for x in (_day.items or [])
+            if not isinstance(x, TransferItem)
+            and not x.pinned
+            and (x.item_id or "").startswith("hotel-morning")
+            and x.start_time
+            and x.start_time < time(8, 30)
+        ]:
+            _mi.start_time = time(8, 30)
+            _mi.end_time = time(9, 0)
+            _mi.duration_minutes = 30
+            session.plan.assumptions.append(
+                L(
+                    f"傍晚出发日的晨卡已复位到日始窗口（第{_day.day}天）",
+                    f"Morning card on an evening-departure day reset to the "
+                    f"day-start window (day {_day.day})",
+                )
+            )
+    return notes
     return notes
     return notes
 
