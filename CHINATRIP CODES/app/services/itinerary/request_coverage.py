@@ -66,6 +66,18 @@ def _norm(name: str | None) -> str:
     return _JUNK_RE.sub("", (name or "").strip().lower())
 
 
+def _strip_generic_tails(name: str) -> str:
+    """削掉通用尾缀（景区/博物馆/古镇…；专名性后缀不在表内）。R59b。"""
+    changed = True
+    while changed:
+        changed = False
+        for tail in _GENERIC_TAILS:
+            if name != tail and name.endswith(tail):
+                name = name[: -len(tail)]
+                changed = True
+    return name
+
+
 def _twin_cover(a: str, b: str) -> bool:
     """双胞胎互含判定：多出部分必须是通用修饰才算同一景点。
 
@@ -77,6 +89,14 @@ def _twin_cover(a: str, b: str) -> bool:
       北外滩 ≠ 外滩（余量 1 字）——被排成邻近的另一景点必须披露，不允许
       静默顶替。
     """
+    if a == b:
+        return True
+    # R59b：先削通用尾缀再互含——「海淀区圆明园景区」之于「圆明园」是
+    # 前缀修饰+通用尾缀叠加形态，不削尾恒 miss → 横幅误报「必去未排上」
+    # （c89b6e81 案实录：圆明园已排为「海淀区圆明园景区」仍在横幅）。
+    # 专名性后缀（源/湾/村）不在表内，外滩源 ≠ 外滩 的裁定不变。
+    a = _strip_generic_tails(a)
+    b = _strip_generic_tails(b)
     if a == b:
         return True
     short, long = (a, b) if len(a) <= len(b) else (b, a)
@@ -201,6 +221,9 @@ def demote_untimed_musts(plan: ItineraryPlan, *, lang: str = "zh") -> list[str]:
                     city=item.city,
                     day_hint=item.day,
                     reason="must_unseated",
+                    # R59b：必去来源+闭馆文案随身（填充跳过必去件）。
+                    must=True,
+                    opening_hours=getattr(item, "opening_hours", None),
                 )
             ]
             notes.append(
