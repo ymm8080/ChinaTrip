@@ -31906,21 +31906,18 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 # 两小时的故宫好过去「想去」区的故宫；2026-11-14「整趟都是
                 # 端点日则必去照排原天」先例的细化）。排除全档：跨日试宿已
                 # 用全档试过，重复试只会原样回滚。
-                _own_is_ep = _day_is_arrival(
-                    cur_day, vcity
-                ) or _day_is_return_home(cur_day, plan.days)
+                _own_is_ep = _day_is_arrival(cur_day, vcity) or _day_is_return_home(
+                    cur_day, plan.days
+                )
                 if _own_is_ep:
                     _full = int(must.duration_minutes or DEFAULT_VISIT_MINUTES)
                     _ladder = sorted(
-                        {min(_full, x) for x in (240, 180, 150, 120, 90, 60)}
-                        - {_full},
+                        {min(_full, x) for x in (240, 180, 150, 120, 90, 60)} - {_full},
                         reverse=True,
                     )
                     for _try in _ladder:
                         _t3 = deepcopy(plan)
-                        _d3 = next(
-                            (dd for dd in _t3.days if dd.day == day.day), None
-                        )
+                        _d3 = next((dd for dd in _t3.days if dd.day == day.day), None)
                         _v3 = next(
                             (
                                 vv
