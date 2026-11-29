@@ -2,7 +2,6 @@
 """R63：0 距离打车段（taxi-board 插卡后清零字段被 _options_detail 重算捞回）
 按 legs.py 同款 0.05 闸清零——真实短途起步价口径不变；taxi_leg_min(0)=0 锁定。"""
 
-
 from app.services.agent.plan import PlanningAgent  # noqa: F401  (module import sanity)
 from app.services.itinerary.fares import estimate_taxi_fare
 from app.services.itinerary.legs import _options_detail
@@ -46,9 +45,7 @@ def test_options_detail_real_km_keeps_fare():
     b = _v("b", "B", 116.3975, 39.9087)
     br = {"taxi_km": 1.2, "taxi_minutes": 8, "rush": 0, "board": 0}
     opts = [dict(taxi_km=1.2, taxi_minutes=8)]
-    _options_detail(
-        a, b, br, opts, GeoPoint(lon=116.3975, lat=39.9087), "北京"
-    )
+    _options_detail(a, b, br, opts, GeoPoint(lon=116.3975, lat=39.9087), "北京")
     assert opts[0]["taxi_cost"] == 13  # 北京起步价（原口径）
 
 
