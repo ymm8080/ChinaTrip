@@ -693,6 +693,11 @@ async def start_plan_from_itinerary(
     return body
 
 
+def _time_plus(t: time, minutes: int) -> time:
+    """time + 分钟（跨午夜回绕到 00:00 起）。"""
+    return (datetime.combine(datetime.min, t) + timedelta(minutes=minutes)).time()
+
+
 async def _heal_intercity_evening_stubs(
     session: PlanSession, agent: PlanningAgent
 ) -> list[str]:
@@ -702,7 +707,12 @@ async def _heal_intercity_evening_stubs(
     最早，mock=17:00），受影响天非钉重排（复用改乘链
     _apply_transfer_schedule）。只认「mode=flight 且 flight_no=MU1001
     且 09:00 出发且不到达出发城」的旧桩：早回上午窗（回城日早于末日
-    的既有拍板）与已改签的腿不动；幂等（改后 MU1002 不再命中）。"""
+    的既有拍板）与已改签的腿不动；幂等（改后 MU1002 不再命中）。
+    R56d 补充（2026-11-29 真会话 c89b6e81 实锤 D4/D7 矛盾盘）：①目的地当天
+    有钉住卡早于傍晚到达 → 保留上午桩（钉住铁律 > 傍晚偏好）；②已改傍晚
+    的腿与钉住卡冲突 → 改回最早上午班；③傍晚到达后，目的地入住/夜卡顺延
+    到到达之后、出发城晨卡回 08:30 日始（只动非钉系统卡）。
+    """
     plan = session.plan
     if plan is None:
         return []
@@ -737,6 +747,32 @@ async def _heal_intercity_evening_stubs(
             best = None
         if best is None:
             continue
+        # R56d 守卫（钉住铁律 > 傍晚到达偏好）：目的地当天有钉住卡落在傍晚
+        # 到达之前 → 保留原上午桩（钉住卡不可重排，先游目的地再登机是矛盾盘）。
+        _day_plan = next((d for d in plan.days if d.day == day_no), None)
+        _pinned_before = [
+            x
+            for x in ((_day_plan.items if _day_plan else None) or [])
+            if not isinstance(x, TransferItem)
+            and x.pinned
+            and x.start_time
+            and x.end_time
+            and _normalize_city(getattr(x, "city", "") or "") == _normalize_city(to)
+            and x.start_time < best.end_time
+        ]
+        if _pinned_before:
+            if not any(
+                "保留上午班" in str(a) and frm in str(a)
+                for a in session.plan.assumptions
+            ):
+                session.plan.assumptions.append(
+                    L(
+                        f"目的地当日有钉住景点在傍晚到达前，城际腿保留上午班（{frm}→{to}）",
+                        f"Destination-day pinned sight precedes the evening arrival; "
+                        f"intercity leg kept on the morning flight ({frm}→{to})",
+                    )
+                )
+            continue
         _report, _summary, heal_notes = agent._apply_transfer_schedule(
             session,
             item_id,
@@ -754,6 +790,131 @@ async def _heal_intercity_evening_stubs(
                 f"Intercity transfer {frm}→{to} rescheduled to the evening-arrival policy",
             )
         )
+
+    # R56d 回改通道：已改傍晚的城际腿若与目的地当天钉住卡冲突（钉住卡早于
+    # 到达）→ 改回最早上午班（钉住铁律 19 > 傍晚到达偏好）；幂等（改回后
+    # start<12:00 不再命中）。无上午班/上午班仍冲突时不动、不加噪音。
+    for _day in plan.days:
+        for _leg in [x for x in (_day.items or []) if isinstance(x, TransferItem)]:
+            if _leg.mode != "flight" or not _leg.to_city:
+                continue
+            if origin and _normalize_city(_leg.to_city) == _normalize_city(origin):
+                continue  # 早回上午窗=既有拍板
+            if (
+                not _leg.start_time
+                or not _leg.end_time
+                or _leg.start_time < time(12, 0)
+            ):
+                continue
+            _pinned_before = [
+                x
+                for x in (_day.items or [])
+                if not isinstance(x, TransferItem)
+                and x.pinned
+                and x.start_time
+                and x.end_time
+                and _normalize_city(getattr(x, "city", "") or "")
+                == _normalize_city(_leg.to_city)
+                and x.start_time < _leg.end_time
+            ]
+            if not _pinned_before:
+                continue
+            _morning = await build_flight_transfer_item(
+                agent._flights,
+                from_city=_leg.from_city or "",
+                to_city=_leg.to_city,
+                date=_leg_date_iso(getattr(session, "start_date", None), _leg.day),
+                day=_leg.day,
+                seq=_leg.seq or 0,
+                item_id=_leg.item_id,
+                preferred_window=(time(8, 0), time(12, 0)),
+            )
+            if _morning is None or not _morning.start_time:
+                continue
+            if _morning.start_time >= time(12, 0):
+                continue
+            if _morning.end_time and _morning.end_time > min(
+                x.start_time for x in _pinned_before
+            ):
+                continue  # 上午班仍压住钉住卡 → 诚实保留（不硬掰）
+            _r2, _s2, _n2 = agent._apply_transfer_schedule(
+                session,
+                _leg.item_id,
+                mode=_morning.mode,
+                start_time=_morning.start_time,
+                end_time=_morning.end_time,
+                duration_minutes=_morning.duration_minutes,
+                train_no=None,
+                flight_no=_morning.flight_no,
+            )
+            notes.extend(_n2)
+            session.plan.assumptions.append(
+                L(
+                    f"城际腿与当日钉住景点冲突，已改回最早上午班（{_leg.from_city}→{_leg.to_city}）",
+                    f"Intercity leg conflicted with a same-day pinned sight; moved back "
+                    f"to the earliest morning flight ({_leg.from_city}→{_leg.to_city})",
+                )
+            )
+
+    # R56d 到达后重排：目的地「酒店入住/回酒店夜卡」早于到达 → 顺延（入住=
+    # 到达+30 分，夜卡随后 60 分）；出发城晨卡因傍晚班停在清晨 → 回 08:30
+    # 日始。只动非钉系统卡，幂等（顺延后不再命中）。
+    for _day in plan.days:
+        _legs = [
+            x
+            for x in (_day.items or [])
+            if isinstance(x, TransferItem) and x.to_city and x.start_time and x.end_time
+        ]
+        for _leg in _legs:
+            _to = _normalize_city(_leg.to_city)
+            _from = _normalize_city(_leg.from_city or "")
+            _cards = [x for x in (_day.items or []) if not isinstance(x, TransferItem)]
+            _shifted_end = None
+            for _ci in [
+                x
+                for x in _cards
+                if not x.pinned
+                and (x.item_id or "").startswith("hotel-checkin")
+                and _normalize_city(getattr(x, "city", "") or "") == _to
+                and x.start_time
+                and x.start_time < _leg.end_time
+            ]:
+                _dur = _ci.duration_minutes or 60
+                _ci.start_time = _time_plus(_leg.end_time, 30)
+                _ci.end_time = _time_plus(_ci.start_time, _dur)
+                _shifted_end = _ci.end_time
+            if _shifted_end is not None:
+                for _ni in [
+                    x
+                    for x in _cards
+                    if not x.pinned
+                    and (x.item_id or "").startswith("hotel-night")
+                    and _normalize_city(getattr(x, "city", "") or "") == _to
+                    and x.start_time
+                    and x.start_time < _shifted_end
+                ]:
+                    _ndur = _ni.duration_minutes or 60
+                    _ni.start_time = _shifted_end
+                    _ni.end_time = _time_plus(_shifted_end, _ndur)
+                session.plan.assumptions.append(
+                    L(
+                        f"目的地酒店卡已顺延到城际到达之后（{_leg.to_city}）",
+                        f"Destination hotel cards moved after the intercity arrival ({_leg.to_city})",
+                    )
+                )
+            if _leg.start_time >= time(12, 0):
+                for _mi in [
+                    x
+                    for x in _cards
+                    if not x.pinned
+                    and (x.item_id or "").startswith("hotel-morning")
+                    and _from
+                    and _normalize_city(getattr(x, "city", "") or "") == _from
+                    and x.start_time
+                    and x.start_time < time(8, 30)
+                ]:
+                    _mi.start_time = time(8, 30)
+                    _mi.end_time = time(9, 0)
     return notes
 
 
@@ -1236,6 +1397,10 @@ async def start_plan(
     # legacy cascade with a disclosure (M8 rollback shape).
     trip_session = None
     trip_outcome = None
+    # R59b：缝是否真的尝试过（形状闸/旗通过）——尝试过而未承接时必须
+    # 披露，绝不静默换管线（c89b6e81 案实证：引擎解完、legacy 收尾、
+    # 会话零披露；交接条件本身另案排查）。
+    seam_attempted_local = False
     # 2026-11-21 成都环球中心案（心愿单被引擎缝吞掉）：R8 全量切引擎后，
     # 纯开局走 generate_session_via_trip_solver(musts=[]) 硬编码空必去，
     # 绕开 legacy 的 _generate_v0 → _absorb_wishlist——行程中心心愿单里属于
@@ -1279,6 +1444,7 @@ async def start_plan(
             # 二期：本请求已由 api 缝尝试引擎——_generate_v0 重解钩子
             # 不再重试（防双跑/双披露）；失败回落由缝自带披露
             set_seam_attempted()
+            seam_attempted_local = True
 
             # 复用 agent 的心愿吸收（与 legacy _generate_v0 同一函数）：构造
             # 轻会话只带设备/城市，读心愿单得到本行程城市心愿名 + 跨城披露。
@@ -1461,6 +1627,16 @@ async def start_plan(
                 session.must_visits = list(
                     dict.fromkeys([*(session.must_visits or []), *_fb_musts])
                 )
+        if seam_attempted_local and not (
+            trip_outcome is not None
+            and getattr(trip_outcome, "fallback", False)
+            and trip_outcome.disclosures
+        ):
+            # R59b：缝尝试过、引擎未承接、又没有标准回落披露——补一条
+            # 事实披露（绝不静默；engine 侧交接条件另案排查）。
+            session.assumptions.append(
+                "求解引擎未能承接本次生成，行程由现行管线生成（口径不变）"
+            )
     # 2026-11-14（用户拍板「心愿单/已排期按 USER ID 出内容」）：会话记住
     # 登录账号——会话里建的心愿行落 owner_account_id
     session.account_id = account or session.account_id

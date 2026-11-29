@@ -919,6 +919,70 @@ def _ep_stay_violation(
     return False
 
 
+def _must_removal_blocker(
+    plan: "ItineraryPlan", vcity: str, must: "VisitItem"
+) -> tuple[str, str]:
+    """R59b：移除端点日必去前，判定其余各天真正的阻塞原因。
+
+    返回 (zh, en) 详情；空串=无法归类（调用方沿用旧口径文案）。
+    ①同城其余各天全部闭馆（按 start_date+day-1 的星期对照闭馆日）→
+      点名闭馆天——旧文案「想加回可指定其他天」指向不存在的解
+      （c89b6e81 案：北京 12-06 只余下午、12-07 周一闭馆）；
+    ②有开放天但被必去占满 → 点名占用的必去（要加回请删减/加天）。
+    """
+    closed_set = _closed_weekdays(getattr(must, "opening_hours", None))
+    regular = []
+    for d in plan.days:
+        if str(d.base_city or "").strip().removesuffix("市") != vcity:
+            continue
+        if _day_is_arrival(d, vcity) or _day_is_return_home(d, plan.days):
+            continue
+        regular.append(d)
+    if not regular:
+        return "", ""
+    start_iso = str(getattr(plan, "start_date", "") or "")[:10]
+    closed_days: list[int] = []
+    open_days: list[int] = []
+    for d in regular:
+        wd = None
+        if start_iso:
+            try:
+                wd = (_date.fromisoformat(start_iso).weekday() + d.day - 1) % 7
+            except ValueError:
+                wd = None
+        if wd is not None and wd in closed_set:
+            closed_days.append(d.day)
+        else:
+            open_days.append(d.day)
+    if closed_days and not open_days:
+        return (
+            "第" + "、".join(str(x) for x in closed_days) + "天闭馆",
+            "closed on the only regular day(s)",
+        )
+    if open_days:
+        open_set = set(open_days)
+        occupant: list[str] = []
+        for d in plan.days:
+            if d.day not in open_set:
+                continue
+            for v in d.items:
+                if (
+                    isinstance(v, VisitItem)
+                    and getattr(v, "must", False)
+                    and (v.category or "") not in ("food", "hotel")
+                    and str(v.name or "") != str(must.name or "")
+                ):
+                    occupant.append(str(v.name or ""))
+        if occupant:
+            uniq = list(dict.fromkeys(occupant))[:6]
+            return (
+                "其余各天已被必去占满（" + "、".join(uniq) + "）",
+                "the other regular day(s) are taken by must-visits ("
+                + ", ".join(uniq) + ")",
+            )
+    return "", ""
+
+
 def _street_block_priority(
     ordered: list[tuple[int, dict]],
 ) -> list[tuple[int, dict]]:
@@ -1242,6 +1306,25 @@ def _site_rank(cand: dict) -> int:
 # 的秩/品类常量直接引用，不再复制一份。
 _LANDMARK_SITE_RANK = LANDMARK_SITE_RANK
 _LANDMARK_SIGHT_CATS = LANDMARK_SIGHT_CATS
+
+
+def _cand_name_hits_musts(cand_name: str, must_names) -> bool:
+    """R59b：候选名是否命中点名必去（双向包含，短侧 ≥2 字）。
+
+    选点层桶/品类闸豁免判据：「故宫博物院」命中必去「故宫博物院/故宫」；
+    别名等值绑定在必去合并层，这里用包含匹配兜住
+    「国家体育场 ⊂ 鸟巢(国家体育场)」形态。
+    """
+    s = (cand_name or "").strip()
+    if not s:
+        return False
+    for m in must_names or ():
+        mm = str(m or "").strip()
+        if len(mm) < 2:
+            continue
+        if mm in s or s in mm:
+            return True
+    return False
 
 
 def _spec_site_rank(spec: dict) -> int:
@@ -17006,6 +17089,7 @@ def _bench_candidates_from_library(
                 reason="library_bench",
                 tags=[str(t) for t in (row.get("tags") or [])],
                 best_visit_time=row.get("best_visit_time"),
+                opening_hours=row.get("opening_hours"),
                 rating=rating,
             )
         )
@@ -17257,9 +17341,20 @@ def _fill_leftover_with_diverse_sights(
     filled = any(
         mark in str(note) for note in plan.assumptions for mark in _LEFTOVER_FILL_MARKS
     )
+    # R59b：闭馆日期闸的基准日（start_date + day-1 的星期几）。
+    start_iso = str(getattr(plan, "start_date", "") or "")[:10]
     day_end = 21 * 60 + 30
     hours_by_poi = {h.poi_id: h for h in _plan_poi_hours(plan)}
     for day in plan.days:
+        # R59b：当天的星期几（闭馆闸用）；start_date 缺失=不猜不拦。
+        day_wd = None
+        if start_iso:
+            try:
+                day_wd = (
+                    _date.fromisoformat(start_iso).weekday() + day.day - 1
+                ) % 7
+            except ValueError:
+                day_wd = None
         if (filled or morning_only) and not (
             _day_opening_hole(day) or day.day in reopen
         ):
@@ -17360,6 +17455,16 @@ def _fill_leftover_with_diverse_sights(
                 u
                 for u in source
                 if (u.category or "") not in ("food", "hotel")
+                # R59b：必去来源件不补——必去要么带时刻在场、要么在想去
+                # 区诚实披露；被当普通填充卡加回=心愿假排+横幅失声
+                # （c89b6e81 案：故宫 extras-8 回魂）。
+                and not getattr(u, "must", False)
+                # R59b：当天闭馆闸——周一闭馆件不进周一空档。
+                and (
+                    day_wd is None
+                    or day_wd
+                    not in _closed_weekdays(getattr(u, "opening_hours", None))
+                )
                 # 城市闸（2026-11-22 上海外滩进北京天案）：补点只能补**当天
                 # 真正留得出时间的那座城**。旧口径只靠「离当天簇 ≤5km」这条
                 # 几何闸，而转场日/无落点天的 day_pts 是空的——闸根本不生效，
@@ -23101,6 +23206,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 cut_names=selection_cut_names,
                 start_date=session.start_date,
                 tail_return_days=tail_return,
+                must_names=set(session.must_visits or []),
             )
             llm_assumptions = [
                 L(
@@ -25641,6 +25747,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         cut_names: set[str] | None = None,
         start_date: str | None = None,
         tail_return_days: set[int] | None = None,
+        must_names: set[str] | None = None,
     ) -> list[dict]:
         """确定性选点（2026-10-28 用户拍板：规划=特定算法，非通用 LLM；暂不评分）。
 
@@ -26209,6 +26316,15 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 # 共存。桶定义（_itin_cap_bucket：nature 品类+scenic 源
                 # 行）从来就该计数；偏好命中仍全豁免。
                 if _pref_hit(p_[1]):
+                    _cat_kept.append(p_)
+                    continue
+                if must_names and _cand_name_hits_musts(
+                    str(p_[1].get("name") or ""), must_names
+                ):
+                    # R59b：必去行不受桶/品类闸——不裁、不计数、不进
+                    # type_asks（必去走合并通道必在场；被问「默认未排入」
+                    # 是反向信息——c89b6e81 案：故宫被 museum 桶挡在门外
+                    # 还被问「要不要多排博物馆」）。
                     _cat_kept.append(p_)
                     continue
                 _bucket = _itin_cap_bucket(p_[1])
@@ -31883,6 +31999,10 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                                         city=v.city,
                                         day_hint=d.day,
                                         reason="yield_must",
+                                        must=bool(getattr(v, "must", False)),
+                                        opening_hours=getattr(
+                                            v, "opening_hours", None
+                                        ),
                                     )
                                 )
                     cand.unplaced = list(trial.unplaced) + extra
@@ -32007,11 +32127,38 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 )
                 if _own_is_ep:
                     _full = int(must.duration_minutes or DEFAULT_VISIT_MINUTES)
+                    # R59b：闭馆日不压缩保位——周一闭馆的故宫压缩到 60 分钟
+                    # 留在周一仍是闭馆卡；宁落想去+诚实移除披露。
+                    _own_closed = False
+                    _own_wd = None
+                    if getattr(plan, "start_date", None):
+                        try:
+                            _own_wd = (
+                                _date.fromisoformat(
+                                    str(plan.start_date)[:10]
+                                ).weekday()
+                                + day.day
+                                - 1
+                            ) % 7
+                        except ValueError:
+                            _own_wd = None
+                    if (
+                        _own_wd is not None
+                        and _own_wd
+                        in _closed_weekdays(getattr(must, "opening_hours", None))
+                    ):
+                        logger.warning(
+                            "plan: endpoint must %s closed on day %d weekday; "
+                            "skip compression ladder",
+                            must.name,
+                            day.day,
+                        )
+                        _own_closed = True
                     _ladder = sorted(
                         {min(_full, x) for x in (240, 180, 150, 120, 90, 60)} - {_full},
                         reverse=True,
                     )
-                    for _try in _ladder:
+                    for _try in (([]) if _own_closed else _ladder):
                         _t3 = deepcopy(plan)
                         _d3 = next((dd for dd in _t3.days if dd.day == day.day), None)
                         _v3 = next(
@@ -32180,6 +32327,10 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                                             city=_vv.city,
                                             day_hint=_dd.day,
                                             reason="yield_must",
+                                            must=bool(getattr(_vv, "must", False)),
+                                            opening_hours=getattr(
+                                                _vv, "opening_hours", None
+                                            ),
                                         )
                                     )
                         _cand3.unplaced = list(_t3.unplaced)
@@ -32230,6 +32381,13 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     # 永不删=保留+披露；移除对象=pinned+must 引擎托管必去，
                     # 真用户手钉（must=False）进不了闸，铁律 19 不删。
                     _heavy = _arrival_heavy_visit(cur_must)
+                    # R59b：移除前判定其余各天的真实阻塞原因（闭馆点名
+                    # 日期/容量点名必去）——「想加回可指定其他天」在无解
+                    # 时是反向指引（c89b6e81 案：北京 12-06 只余下午、
+                    # 12-07 周一闭馆）。
+                    _blk_zh, _blk_en = _must_removal_blocker(
+                        plan, vcity, cur_must
+                    )
                     _why = (
                         "为重磅景点，端点日不安排大景点时间"
                         if _heavy
@@ -32328,19 +32486,36 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                             city=cur_must.city,
                             day_hint=cur_day.day,
                             reason="endpoint_stay",
+                            # R59b：必去来源+闭馆文案随身——填充跳过、横幅
+                            # 与重排都能拿到真实约束。
+                            must=bool(getattr(cur_must, "must", False)),
+                            opening_hours=getattr(cur_must, "opening_hours", None),
                         )
                     )
                     annotate_legs(plan)
-                    notes.append(
-                        L(
-                            f"必去「{cur_must.name}」{_why}，其余各天也排不下，"
-                            f"已从行程移除——想加回可指定其他天",
-                            f'must-visit "{cur_must.name}" {_why_en}, and '
-                            f"every other day was full, so it was removed "
-                            f"from the itinerary — ask to place it on a "
-                            f"specific day to add it back",
+                    if _blk_zh:
+                        notes.append(
+                            L(
+                                f"必去「{cur_must.name}」在{vcity}的其余各天"
+                                f"无法安排（{_blk_zh}）——已从行程移除；要看"
+                                f"请调整{vcity}段日期或删减其他必去",
+                                f'must-visit "{cur_must.name}" cannot fit on '
+                                f"any other {vcity} day ({_blk_en}); removed — "
+                                f"adjust the {vcity} dates or drop other "
+                                "must-visits to add it back",
+                            )
                         )
-                    )
+                    else:
+                        notes.append(
+                            L(
+                                f"必去「{cur_must.name}」{_why}，其余各天也"
+                                f"排不下，已从行程移除——想加回可指定其他天",
+                                f'must-visit "{cur_must.name}" {_why_en}, and '
+                                f"every other day was full, so it was removed "
+                                f"from the itinerary — ask to place it on a "
+                                f"specific day to add it back",
+                            )
+                        )
         return plan, notes
 
     def _evict_shows_for_windowed_stage(

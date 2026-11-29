@@ -271,6 +271,14 @@ class UnplacedCandidate(BaseModel):
     # 排序在档位之后按 rating 降序；None=库行无评分（bulk 导入行常见，
     # 沙滩嘉年华案）——零证据行同时失去 INTL 快车道资格（intl 牌≠口碑）。
     rating: float | None = None
+    # R59b：必去来源标记——被裁/降级的必去落 unplaced 时带 must=True，
+    # 空档填充据此跳过（必去要么带时刻在场、要么在想去区诚实披露；被当
+    # 普通填充卡加回=心愿假排+「必去未排上」横幅失声——c89b6e81 案：
+    # 故宫被端点日规则裁掉后以 extras-8 非必去卡回魂）。
+    must: bool = False
+    # R59b：营业时间文案透传——空档填充按它做「当天闭馆」日期闸
+    # （周一闭馆件不再被补进周一空档；旧 probe 不带 hours 无从判）。
+    opening_hours: str | None = None
 
 
 class PlanAlternative(BaseModel):
