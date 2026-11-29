@@ -1606,9 +1606,7 @@ def _options_detail(
         # R63：0 距离打车段（taxi-board 插卡后字段清零又被全量重算捞回）
         # 按 legs.py 同款 0.05m 闸清零——真实短途起步价口径不变。
         _r63_km = float(o.get("taxi_km") or 0.0)
-        o["taxi_cost"] = (
-            estimate_taxi_fare(city, _r63_km) if _r63_km > 0.05 else 0
-        )
+        o["taxi_cost"] = estimate_taxi_fare(city, _r63_km) if _r63_km > 0.05 else 0
         _fare = o.get("fare_cny")
         o["access_cost"] = (
             float(_fare) if _fare is not None else access_fare_estimate(o.get("mode"))

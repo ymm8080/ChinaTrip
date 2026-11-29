@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """R63：0 距离打车段（taxi-board 插卡后清零字段被 _options_detail 重算捞回）
 按 legs.py 同款 0.05 闸清零——真实短途起步价口径不变；taxi_leg_min(0)=0 锁定。"""
-from datetime import time as _t
+
 
 from app.services.agent.plan import PlanningAgent  # noqa: F401  (module import sanity)
 from app.services.itinerary.fares import estimate_taxi_fare
@@ -46,7 +46,9 @@ def test_options_detail_real_km_keeps_fare():
     b = _v("b", "B", 116.3975, 39.9087)
     br = {"taxi_km": 1.2, "taxi_minutes": 8, "rush": 0, "board": 0}
     opts = [dict(taxi_km=1.2, taxi_minutes=8)]
-    detail = _options_detail(a, b, br, opts, GeoPoint(lon=116.3975, lat=39.9087), "北京")
+    _options_detail(
+        a, b, br, opts, GeoPoint(lon=116.3975, lat=39.9087), "北京"
+    )
     assert opts[0]["taxi_cost"] == 13  # 北京起步价（原口径）
 
 
@@ -56,7 +58,8 @@ def test_seam_source_gates_untouched():
     import os as _os
 
     root = _os.environ.get("R63_REPO", r"D:\chinatrip\CHINATRIP CODES")
-    src = _io.open(_os.path.join(root, "app", "services", "agent", "plan.py"),
-                   encoding="utf-8").read()
+    src = _io.open(
+        _os.path.join(root, "app", "services", "agent", "plan.py"), encoding="utf-8"
+    ).read()
     assert "def _cand_name_hits_musts(" in src
     assert "def _must_removal_blocker(" in src
