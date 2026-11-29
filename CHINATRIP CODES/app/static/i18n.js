@@ -518,7 +518,7 @@
       "card.review": "✍️ Review",
       "card.walk.titleClose": ")",
       "card.drive.titleClose": ")",
-      "card.drive.titlePre": "Open driving directions (start = current site, ~30 min hail included, end = ",
+      "card.drive.titlePre": "Open AMap taxi-hailing (start = your current location, end = ",
       "card.walk.titlePre": "Open walking directions (start = my location, end = ",
       "card.walkLink": "~",
       "change.pre": "✅ Changes (",

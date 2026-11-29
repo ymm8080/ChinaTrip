@@ -122,7 +122,8 @@
 // v171 2026-11-29: 规划页酒店卡撤除「进预订页下单（Trip / Booking / Agoda）；订完把确认
 // 邮件转给我们，行程会自动更新。」卡底指路行（用户令），指路文案挪到预订页 🏨 分区常驻
 // 提示（bk.hotel.note）；酒店名链接仍是入口。改了 index.html + i18n.js + 守门，必须 bump 拉新缓存壳。
-const VERSION = 'v171';
+// v172 2026-11-29: 车程/接驳腿行点击默认高德打车——复用桥卡 callTaxiTo（起点=当前位置、终点=下一站；amapuri 深链+桌面扫码桥），href 兜底驾车路线去掉 from=（起点=当前位置）并 callnative=1，终点名/悬停标题 EN 走 I18N（name_en 可用时出英文）。
+const VERSION = 'v172';
 const CACHE = 'chinatrip-h5-' + VERSION;
 const SHELL = [
   './', './index.html', './i18n.js', './qrcode.min.js', './sortable.min.js', './manifest.webmanifest', './agent.html',

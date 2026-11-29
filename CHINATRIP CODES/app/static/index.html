@@ -1480,7 +1480,7 @@ function bridgeDestAt(items, idx) {
   return null;
 }
 
-// 驾车导航（打车模型 2026-10-31）：起点=当前站点，终点=下一站；高德 mode=car、百度 mode=driving
+// 驾车导航（href 兜底；R55 起点击交互默认打车，见 legRowParts 车程分支）：起点=当前位置（URI 无 from=，移动端高德自动定位「我的位置」），终点=下一站；高德 mode=car、百度 mode=driving
 function navDriveUrl(from, to) {
   const a = legPoint(from), b = legPoint(to);
   if (!a || !b) return ""; // 起点可是空餐卡（只有锚点）——空餐卡吃锚点，两缺则不出链接
@@ -1490,9 +1490,9 @@ function navDriveUrl(from, to) {
       "&mode=driving&region=" + encodeURIComponent(to.city || from.city || "") +
       "&output=html&coord_type=gcj02&src=chinatrip";
   }
-  return "https://uri.amap.com/navigation?from=" + a.lon + "," + a.lat +
-    "," + encodeURIComponent(from.name || "") + "&to=" + b.lon + "," + b.lat +
-    "," + encodeURIComponent(to.name) + "&mode=car&src=chinatrip&coordinate=gaode&callnative=0";
+  // 官方（lbs.amap.com URI API）：from 为空 → 移动端自动以「我的位置」为起点；callnative=1 手机直唤高德 App。
+  return "https://uri.amap.com/navigation?to=" + b.lon + "," + b.lat +
+    "," + encodeURIComponent(I18N.pick(to, "name", "name_en")) + "&mode=car&src=chinatrip&coordinate=gaode&callnative=1";
 }
 
 // 天气：高德天气文本 → 图标；/api/weather 无数据（抓取作业未跑/城市未收录）时静默跳过
@@ -2683,6 +2683,12 @@ function planCard(plan) {
     if (hlink && box.contains(hlink)) { // R52（2026-11-26 用户令「点酒店 → 预订页」）：酒店卡点名/点卡底指路行 → 预订页 🏨 分区，钉住所选酒店 + 三家平台按钮
       sitePopHideNow();
       hotelGotoBook(hlink.getAttribute("data-name"), hlink.getAttribute("data-city"), hlink.getAttribute("data-addr"), hlink.getAttribute("data-name-en"));
+      return;
+    }
+    const llink = ev.target.closest ? ev.target.closest('a.leg-link[data-taxi]') : null;
+    if (llink && box.contains(llink)) { // R55（2026-11-29 用户令「车程链接默认是 TAXI」）：车程/接驳腿行点击=高德打车——复用桥卡 callTaxiTo（起点=当前位置、终点=下一站）
+      const tlon = parseFloat(llink.getAttribute("data-lon")), tlat = parseFloat(llink.getAttribute("data-lat"));
+      if (isFinite(tlon) && isFinite(tlat)) { ev.preventDefault(); callTaxiTo(llink.getAttribute("data-name") || "", tlon, tlat); } // preventDefault：href 兜底与桥卡整卡分支不再双触发；无坐标罕见形态放行 href
       return;
     }
     const link = ev.target.closest ? ev.target.closest('a.site-link') : null;
@@ -6277,7 +6283,7 @@ function switchTab(name) {
   document.querySelectorAll(".tab").forEach(s => s.classList.toggle("active", s.id === "tab-" + name));
 }
 
-/* ---- callTaxiTo（腿卡整卡点击 → 高德打车，2026-11-04；R41c 起仅桥卡路径使用）：起点=当前位置，终点=下一站 ---- */
+/* ---- callTaxiTo（腿卡整卡点击/车程腿行点击 → 高德打车，2026-11-04；R41c 起桥卡路径使用，R55 起车程/接驳腿行共用）：起点=当前位置，终点=下一站 ---- */
 
 /* ---- R39 统一交通腿行（2026-11-25 用户令「三种交通腿统一成一种：时间在前」） ----
    站间交通腿只有一种呈现：距下一站 X km · 车程/步行/接驳约 N 分钟 · 约 ¥Y（来源）——
@@ -6324,11 +6330,19 @@ function legRowParts(it, items, idx) {
       const legLabel = legAccess ? I18N.t("card.access") : I18N.t("card.taxi");
       const legTail = legAccess ? I18N.t("card.access_min") : I18N.t("card.taxi_min");
       const legFare = (typeof it.next_leg_cost_cny === "number") ? I18N.t("card.fare") + it.next_leg_cost_cny : "";
-      const driveHref = navDriveUrl(it, nxt); // 起点=当前站点；空餐卡只有锚点，吃 legPoint
+      const driveHref = navDriveUrl(it, nxt); // href 兜底：起点=当前位置（R55）；空餐卡只有锚点，吃 legPoint
+      // R55（2026-11-29 用户令「车程链接默认是 TAXI；起点=当前位置，终点=下个 SITE」）：
+      // 点击车程/接驳腿行=高德打车——复用桥卡 callTaxiTo（amapuri 深链+桌面扫码桥），
+      // 打车标记由点击委托拦截（preventDefault 后 href 兜底与桥卡整卡分支不再双触发）。
+      const np = legPoint(nxt);
+      const destName = I18N.pick(nxt, "name", "name_en");
+      const taxiAttrs = (np && destName)
+        ? ' data-taxi="1" data-name="' + esc(destName) + '" data-lon="' + np.lon + '" data-lat="' + np.lat + '"'
+        : "";
       // 词条自带前导分隔符（" · 车程约 "）；链接前已有 " · "，链接内去掉，免出双点
       const stripDot = (s) => String(s).replace(/^\s*·\s*/, "");
       seg = driveHref
-        ? ' · <a class="leg-link" target="_blank" rel="noopener" href="' + driveHref + '" title="' + I18N.tf("card.drive.titlePre", "在地图打开驾车导航（起点=当前站点，含叫车等候约30分钟，终点=") + esc(nxt.name) + I18N.tf("card.drive.titleClose", "）") + '">' + stripDot(legLabel) + taxiMin + legTail + legFare + "</a>"
+        ? ' · <a class="leg-link" target="_blank" rel="noopener"' + taxiAttrs + ' href="' + driveHref + '" title="' + I18N.tf("card.drive.titlePre", "打开高德打车（起点=当前位置，终点=") + esc(destName) + I18N.tf("card.drive.titleClose", "）") + '"' + stripDot(legLabel) + taxiMin + legTail + legFare + "</a>"
         : legLabel + taxiMin + legTail + legFare;
     }
     const legFrom = (it.next_leg_detail && it.next_leg_detail.to_city)
