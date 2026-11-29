@@ -124,7 +124,7 @@
       "card.leg.freeThen": "free time ~{n} min, then ", "card.leg.waitNote": " (incl. ~{n} min waiting)",
       "card.bridge.taxiTitle": "Tap to open Amap taxi (origin = current location, destination = ",
       "card.bridge.walkTitle": "Tap to open Amap walking directions (origin = current location, destination = ", "card.bridge.busTitle": "Tap to open Amap transit directions (origin = current location, destination = ",
-      "card.mt": "MORE", "card.mt.title": "Open the Meituan app for table booking / ordering; falls back to the Meituan web page when the app isn't installed; your registered traveler profile is attached and status is checked every 2 minutes until complete",
+      "card.mt": "MORE", "card.mt.title": "Open the Meituan app (local-life home); falls back to the Meituan web page when the app isn't installed; your registered traveler profile is attached and status is checked every 2 minutes until complete",
       "card.hotel.book": "Book hotel", "card.hotel.book.title": "Pull Ctrip / Meituan / Fliggy channel cards for tonight's hotel; falls back to the day's last located sight when the hotel isn't verified yet",
       "card.hotel.book.title.morning": "This morning card points at last night's stay — pull Ctrip / Meituan / Fliggy channel cards for the previous night; falls back to the previous day's last located sight when the hotel isn't verified yet",
       "card.hotel.set.title": "Type a hotel name — verified against live map data and written onto tonight's card (name + address)",

@@ -2955,10 +2955,10 @@ function mtLaunchMeituan(webUrl) {
   try {
     if (isAndroid) {
       window.location.href =
-        "intent://www.meituan.com/web#Intent;scheme=imeituan;package=com.sankuai.meituan;S.browser_fallback_url=" +
+        "intent://home#Intent;scheme=imeituan;package=com.sankuai.meituan;S.browser_fallback_url=" +
         encodeURIComponent(webUrl || "") + ";end";
     } else {
-      window.location.href = "imeituan://www.meituan.com/web?url=" + encodeURIComponent(webUrl || "");
+      window.location.href = "imeituan://"; // 裸 scheme=美团 App 本地生活首页
     }
     return true;
   } catch (e) { return false; }
@@ -2974,17 +2974,16 @@ function mtLaunchMeituan(webUrl) {
 // 美团侧表单由本人账号登录自动带入（平台无第三方预填，诚实口径）。
 // 跳转即起 2 分钟跟踪器：每 120s 轮询 /backfill/handoffs/{id}，状态离开
 // opened（「订单回填」粘贴/手动确认）即停并报完成——scheduler till complete。
+const MT_WEB_HOME = "https://www.meituan.com/"; // 美团本地生活网页版（无 App/桌面回落）
 const MT_WATCH = { timer: null, handoffId: null, itemId: null };
 const MT_WATCH_MS = 120000; // 2 分钟（用户拍板：每 2 分钟核对直到完成）
 async function mtBook(name, city, itemId) {
   try {
-    const kw = (((city || "") + (name || "")) + "").trim() || String(name || "");
-    const guess = "https://www.meituan.com/meishi/" + encodeURIComponent(kw);
-    const launched = mtLaunchMeituan(guess); // ① 直接 CALL 美团 App（移动端 scheme）
+    const launched = mtLaunchMeituan(MT_WEB_HOME); // ① 直唤美团 App（本地生活首页——2026-11-29 用户令「应该转到美团本地生活页面」）
     const intent = await api("/api/v1/booking-auto/restaurant-intent", { name, city });
     if (launched) await new Promise((r) => setTimeout(r, 1500)); // App 启动窗口后再判接管（iOS 唤起略慢）
     const appTook = launched && document.hidden;
-    if (!appTook) window.open(guess, "_blank", "noopener"); // 2026-11-29 用户令：未唤起 App 一律开美团本地生活消费者页（同 App 内路径、不带联盟参数），不再开后端联盟归因/官方合作页
+    if (!appTook) window.open(MT_WEB_HOME, "_blank", "noopener"); // ② 未唤起 App → 美团本地生活网页版（2026-11-29 用户令「应该转到美团本地生活页面」，无联盟参数）
     const ct = intent.contact;
     toast((appTook ? I18N.tf("mt.app", "已唤起美团 App") : I18N.tf("mt.opened", "已打开美团本地生活页")) +
       (ct ? I18N.tf("mt.attached.pre", "（出行人资料已挂单：") + (ct.name || ct.label || "") +
