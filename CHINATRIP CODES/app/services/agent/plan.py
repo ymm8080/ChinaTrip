@@ -978,7 +978,8 @@ def _must_removal_blocker(
             return (
                 "其余各天已被必去占满（" + "、".join(uniq) + "）",
                 "the other regular day(s) are taken by must-visits ("
-                + ", ".join(uniq) + ")",
+                + ", ".join(uniq)
+                + ")",
             )
     return "", ""
 
@@ -17350,9 +17351,7 @@ def _fill_leftover_with_diverse_sights(
         day_wd = None
         if start_iso:
             try:
-                day_wd = (
-                    _date.fromisoformat(start_iso).weekday() + day.day - 1
-                ) % 7
+                day_wd = (_date.fromisoformat(start_iso).weekday() + day.day - 1) % 7
             except ValueError:
                 day_wd = None
         if (filled or morning_only) and not (
@@ -17462,8 +17461,7 @@ def _fill_leftover_with_diverse_sights(
                 # R59b：当天闭馆闸——周一闭馆件不进周一空档。
                 and (
                     day_wd is None
-                    or day_wd
-                    not in _closed_weekdays(getattr(u, "opening_hours", None))
+                    or day_wd not in _closed_weekdays(getattr(u, "opening_hours", None))
                 )
                 # 城市闸（2026-11-22 上海外滩进北京天案）：补点只能补**当天
                 # 真正留得出时间的那座城**。旧口径只靠「离当天簇 ≤5km」这条
@@ -32000,9 +31998,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                                         day_hint=d.day,
                                         reason="yield_must",
                                         must=bool(getattr(v, "must", False)),
-                                        opening_hours=getattr(
-                                            v, "opening_hours", None
-                                        ),
+                                        opening_hours=getattr(v, "opening_hours", None),
                                     )
                                 )
                     cand.unplaced = list(trial.unplaced) + extra
@@ -32134,18 +32130,14 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     if getattr(plan, "start_date", None):
                         try:
                             _own_wd = (
-                                _date.fromisoformat(
-                                    str(plan.start_date)[:10]
-                                ).weekday()
+                                _date.fromisoformat(str(plan.start_date)[:10]).weekday()
                                 + day.day
                                 - 1
                             ) % 7
                         except ValueError:
                             _own_wd = None
-                    if (
-                        _own_wd is not None
-                        and _own_wd
-                        in _closed_weekdays(getattr(must, "opening_hours", None))
+                    if _own_wd is not None and _own_wd in _closed_weekdays(
+                        getattr(must, "opening_hours", None)
                     ):
                         logger.warning(
                             "plan: endpoint must %s closed on day %d weekday; "
@@ -32158,7 +32150,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                         {min(_full, x) for x in (240, 180, 150, 120, 90, 60)} - {_full},
                         reverse=True,
                     )
-                    for _try in (([]) if _own_closed else _ladder):
+                    for _try in ([]) if _own_closed else _ladder:
                         _t3 = deepcopy(plan)
                         _d3 = next((dd for dd in _t3.days if dd.day == day.day), None)
                         _v3 = next(
@@ -32385,9 +32377,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     # 日期/容量点名必去）——「想加回可指定其他天」在无解
                     # 时是反向指引（c89b6e81 案：北京 12-06 只余下午、
                     # 12-07 周一闭馆）。
-                    _blk_zh, _blk_en = _must_removal_blocker(
-                        plan, vcity, cur_must
-                    )
+                    _blk_zh, _blk_en = _must_removal_blocker(plan, vcity, cur_must)
                     _why = (
                         "为重磅景点，端点日不安排大景点时间"
                         if _heavy

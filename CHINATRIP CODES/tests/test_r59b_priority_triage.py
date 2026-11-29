@@ -90,11 +90,26 @@ def _fill_plan(start_date="2026-12-02"):
                 day=1,
                 base_city="北京",
                 items=[
-                    _v("hm", "出发", day=1, dur=30, category="hotel",
-                       start_time=_t(8, 30), end_time=_t(9, 0)),
-                    _v("dinner", "晚饭", day=1, dur=90, category="food",
-                       start_time=_t(19, 0), end_time=_t(20, 30),
-                       lon=116.44, lat=39.90),
+                    _v(
+                        "hm",
+                        "出发",
+                        day=1,
+                        dur=30,
+                        category="hotel",
+                        start_time=_t(8, 30),
+                        end_time=_t(9, 0),
+                    ),
+                    _v(
+                        "dinner",
+                        "晚饭",
+                        day=1,
+                        dur=90,
+                        category="food",
+                        start_time=_t(19, 0),
+                        end_time=_t(20, 30),
+                        lon=116.44,
+                        lat=39.90,
+                    ),
                 ],
             )
         ],
@@ -171,17 +186,47 @@ def _beijing_plan(start_date, gg_day, *, days, regular_full):
             continue
         if regular_full:
             items = [
-                _v(f"y{d}", "圆明园", day=d, dur=180, must=True, pinned=True,
-                   tier=3, site_rank=40, start_time=_t(9, 0), end_time=_t(12, 0),
-                   lon=116.31, lat=40.00),
-                _v(f"t{d}", "天坛", day=d, dur=150, must=True, pinned=True,
-                   tier=1, site_rank=0, start_time=_t(13, 0), end_time=_t(15, 30),
-                   lon=116.41, lat=39.88),
+                _v(
+                    f"y{d}",
+                    "圆明园",
+                    day=d,
+                    dur=180,
+                    must=True,
+                    pinned=True,
+                    tier=3,
+                    site_rank=40,
+                    start_time=_t(9, 0),
+                    end_time=_t(12, 0),
+                    lon=116.31,
+                    lat=40.00,
+                ),
+                _v(
+                    f"t{d}",
+                    "天坛",
+                    day=d,
+                    dur=150,
+                    must=True,
+                    pinned=True,
+                    tier=1,
+                    site_rank=0,
+                    start_time=_t(13, 0),
+                    end_time=_t(15, 30),
+                    lon=116.41,
+                    lat=39.88,
+                ),
             ]
         else:
             items = [
-                _v(f"light{d}", "什刹海", day=d, dur=60, start_time=_t(14, 30),
-                   end_time=_t(15, 30), lon=116.38, lat=39.94),
+                _v(
+                    f"light{d}",
+                    "什刹海",
+                    day=d,
+                    dur=60,
+                    start_time=_t(14, 30),
+                    end_time=_t(15, 30),
+                    lon=116.38,
+                    lat=39.94,
+                ),
             ]
         days_out.append(DayPlan(day=d, base_city="北京", items=items))
     return ItineraryPlan(
@@ -333,8 +378,14 @@ def _plan_with(name):
                 day=1,
                 base_city="北京",
                 items=[
-                    _v("x", name, day=1, dur=120, start_time=_t(9, 0),
-                       end_time=_t(11, 0)),
+                    _v(
+                        "x",
+                        name,
+                        day=1,
+                        dur=120,
+                        start_time=_t(9, 0),
+                        end_time=_t(11, 0),
+                    ),
                 ],
             )
         ],
@@ -383,8 +434,6 @@ def test_seam_disclosure_wiring_present():
     import os
 
     root = os.environ.get("R59B_REPO", r"D:\chinatrip\CHINATRIP CODES")
-    src = io.open(
-        os.path.join(root, "app", "api", "plan.py"), encoding="utf-8"
-    ).read()
+    src = io.open(os.path.join(root, "app", "api", "plan.py"), encoding="utf-8").read()
     assert src.count("seam_attempted_local") >= 2, "缝尝试标记接线"
     assert "求解引擎未能承接本次生成" in src, "未承接必须披露"
