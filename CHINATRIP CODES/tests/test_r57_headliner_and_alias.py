@@ -12,7 +12,6 @@
    fill 候选时原位升格、不造双候选）；coverage 字典序第一层保证排得下必
    在场；1 日窗不提升；宽度不足零扰动。
 """
-
 from types import SimpleNamespace
 
 from test_poi_details import _store_with_rows
@@ -97,7 +96,9 @@ class _AliasSession:
 def test_candidate_by_name_binds_alias_short_form():
     """口语短名（大熊猫基地）经别名等值落到真实 POI——落地链不再依赖图商检索。"""
     shared = {"poi_calls": 0}
-    store = PoiDetailStore(session_factory=lambda: _AliasSession([_poi_row()], shared))
+    store = PoiDetailStore(
+        session_factory=lambda: _AliasSession([_poi_row()], shared)
+    )
     row = store.candidate_by_name("成都", "大熊猫基地")
     assert row is not None
     assert row["name"] == "成都大熊猫繁育研究基地"
@@ -153,7 +154,9 @@ def _pool_store(rows):
 
         def top_pois_in_city(self, city, limit=30, *, exclude_food=True):
             return [
-                dict(r) for r in self._src_rows if (r.get("city") or "成都") == city
+                dict(r)
+                for r in self._src_rows
+                if (r.get("city") or "成都") == city
             ][:limit]
 
     return _PoolStore(rows)
@@ -203,7 +206,11 @@ def test_headliner_promoted_as_wish_on_multi_day_city():
     wish = snap.request.wishes[0]
     assert wish.name == "成都大熊猫繁育研究基地"
     assert wish.kind == "wish"
-    hits = [c for c in snap.candidates if c.name == "成都大熊猫繁育研究基地"]
+    hits = [
+        c
+        for c in snap.candidates
+        if c.name == "成都大熊猫繁育研究基地"
+    ]
     assert len(hits) == 1, "同 POI 不得出现双候选"
     assert hits[0].kind == "requested"
     assert hits[0].rid == wish.rid
@@ -232,3 +239,77 @@ def test_headliner_not_promoted_when_width_weak():
         store=_pool_store(_pool_rows(["5a"])),
     )
     assert snap.request.wishes == ()
+
+
+def test_headliner_promotes_top_two_per_city():
+    """R57b：每城保底从 1 个扩到 2 个——宽度次高的第二头部此前同样被
+    tier2 权衡静默挤掉且无披露。两行合格按（宽度,档,评分）降序都进。"""
+    rows = _pool_rows(["ta", "lp", "viator"])
+    rows.append(
+        {
+            "name": "第二头部景区",
+            "source_poi_id": "t2",
+            "city": "成都",
+            "category": "attraction",
+            "source": "amap",
+            "rating": 4.5,
+            "tags": ["ta", "lp", "curated"],
+            "suggested_duration_min": 120,
+            "opening_hours": "08:00-18:00",
+            "location": (104.10, 30.70),
+        }
+    )
+    snap = snapshot_from_request(
+        cities=["成都"],
+        days=3,
+        start_date="2026-12-05",
+        musts=[],
+        store=_pool_store(rows),
+    )
+    assert len(snap.request.wishes) == 2
+    assert snap.request.wishes[0].name == "成都大熊猫繁育研究基地"
+    assert snap.request.wishes[1].name == "第二头部景区"
+    req_names = [
+        c.name for c in snap.candidates if c.kind == "requested" and c.rid
+    ]
+    assert req_names.count("成都大熊猫繁育研究基地") == 1
+    assert req_names.count("第二头部景区") == 1
+
+
+def test_canonical_falls_back_to_library_text_match():
+    """R57b：candidate_by_name 等值不中时，canonical 落地层用
+    match_text_names 的非模糊唯一命中兜底（零图商）——图商检索挂掉
+    （WAF cooldown 实录）短名不再整条丢弃。"""
+    import asyncio
+
+    from app.services.agent.plan import PlanningAgent
+
+    agent = PlanningAgent.__new__(PlanningAgent)
+    agent._poi_details = SimpleNamespace(
+        candidate_by_name=lambda city, name: None,
+        match_text_names=lambda city, text, limit=8: [
+            {
+                "name": "成都大熊猫繁育研究基地",
+                "city": "成都",
+                "category": "zoo",
+                "name_en": "Chengdu Research Base of Giant Panda Breeding",
+            }
+        ],
+    )
+    out = asyncio.run(
+        agent._canonical_brief_site("大熊猫基地", "成都", ["成都"])
+    )
+    assert out is not None
+    assert out[0] == "成都大熊猫繁育研究基地"
+
+
+def test_unplaced_reason_hw_headliner_prefixed():
+    """R57b：头部地标 wish（rid=hw*）落选时 reason 前置人话披露；
+    非 hw rid 不加前缀。"""
+    from app.services.trip_solver.model.certificate import unplaced_reasons
+
+    enriched = SimpleNamespace(snapshot=SimpleNamespace(candidates=()))
+    out = unplaced_reasons(enriched, [{"rid": "hw1", "name": "某头部地标"}])
+    assert "多站背书头部地标" in out[0]["reason"]
+    out2 = unplaced_reasons(enriched, [{"rid": "r1", "name": "普通必去"}])
+    assert "多站背书头部地标" not in out2[0]["reason"]

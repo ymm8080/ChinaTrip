@@ -43,7 +43,7 @@ from app.services.agent.hotel_stays import (
     reanchor_hotel_nights,
     sync_stay_cities,
 )
-from app.services.amap_client import AmapQuotaExhaustedError
+from app.services.amap_client import AmapPunishedError, AmapQuotaExhaustedError
 from app.services.city_fallback import is_city_fallback_point
 from app.services.ctrip_hours import CtripHoursReader
 from app.services.flights import (
@@ -21491,6 +21491,15 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     "plan: %s search quota exhausted, falling to next vendor", vendor
                 )
                 continue
+            except AmapPunishedError:
+                # R57b：WAF 风控冷却页（HTTP 200 非 JSON deny page，实录
+                # 「bixi punish — /place/text cooldown」）与配额死同款 latch
+                # ——风控窗口内不再连发该 vendor（下一请求照常轮询自愈）。
+                self._search_quota_dead.add(vendor)
+                logger.warning(
+                    "plan: %s search WAF cooldown, falling to next vendor", vendor
+                )
+                continue
             except Exception:
                 logger.warning(
                     "plan: %s search failed for %s", vendor, keywords, exc_info=True
@@ -22370,6 +22379,27 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     row.get("category"),
                     row.get("name_en"),
                 )
+            # R57b：底库文本严格命中兜底（零图商）——等值（含别名）不中时，
+            # 用 match_text_names 的非模糊唯一命中落真实 POI（place_core 内核
+            # 口径与文本读点同源）；多义不选边（宁缺勿错），仍不中才走图商
+            # 检索。实录修复目标：「amap search failed（WAF cooldown）」时
+            # 短名不再整条丢弃。
+            if row is None and self._poi_details is not None:
+                try:
+                    _hits = await asyncio.to_thread(
+                        self._poi_details.match_text_names, candidate_city, probe
+                    )
+                except Exception:
+                    _hits = []
+                _strict = [h for h in (_hits or []) if not h.get("fuzzy_word")]
+                if len(_strict) == 1 and (_strict[0].get("name") or "").strip():
+                    hit = _strict[0]
+                    return (
+                        str(hit.get("name")).strip(),
+                        str(hit.get("city") or candidate_city),
+                        hit.get("category"),
+                        hit.get("name_en"),
+                    )
             poi = await self._lookup_poi(probe, candidate_city)
             if poi and (poi.get("name") or "").strip():
                 poi_city = str(poi.get("city") or candidate_city)
