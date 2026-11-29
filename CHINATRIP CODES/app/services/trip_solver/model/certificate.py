@@ -252,9 +252,8 @@ def unplaced_reasons(enriched: "EnrichedSnapshot", unplaced: list[dict]) -> list
         if rid.startswith("hw"):
             # R57b：头部地标 wish 保底落选的定制披露——通用 F-26 文案不点明
             # 「这是多站背书头部行」；前置一句人话，codes 照旧留给上游。
-            entry["reason"] = (
-                "多站背书头部地标当天时间窗排不下"
-                + ("；" + entry["reason"] if entry["reason"] else "")
+            entry["reason"] = "多站背书头部地标当天时间窗排不下" + (
+                "；" + entry["reason"] if entry["reason"] else ""
             )
     return unplaced
 

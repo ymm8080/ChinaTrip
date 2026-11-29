@@ -22,8 +22,6 @@ so both the legacy 雨 scan and F-13 ``rain`` matching work.
 
 """
 
-
-
 from __future__ import annotations
 
 import datetime
@@ -43,7 +41,6 @@ from .types import (
 logger = logging.getLogger(__name__)
 
 
-
 POOL_LIMIT_PER_CITY = 30
 
 WEATHER_MARKS_RAIN = "雨"
@@ -51,19 +48,13 @@ WEATHER_MARKS_RAIN = "雨"
 WEATHER_MARK_HEAVY = ("大", "暴")
 
 
-
-
-
 def bilingual_weather(text: Optional[str]) -> Optional[str]:
-
     """legacy zh weather text → bilingual so F-13 ``rain`` also matches."""
 
     if not text:
-
         return None
 
     if WEATHER_MARKS_RAIN not in text and "rain" not in text.lower():
-
         return text
 
     heavy = any(mark in text for mark in WEATHER_MARK_HEAVY) or "heavy" in text.lower()
@@ -73,27 +64,18 @@ def bilingual_weather(text: Optional[str]) -> Optional[str]:
     return text + tag
 
 
-
-
-
 def _row_location(row: dict[str, Any]):
 
     loc = row.get("location")
 
     if isinstance(loc, (tuple, list)) and len(loc) == 2:
-
         try:
-
             return float(loc[0]), float(loc[1])
 
         except (TypeError, ValueError):
-
             return None, None
 
     return None, None
-
-
-
 
 
 _HERITAGE_TAGS = frozenset({"5a", "unesco", "国家一级博物馆"})
@@ -101,11 +83,7 @@ _HERITAGE_TAGS = frozenset({"5a", "unesco", "国家一级博物馆"})
 _HERITAGE_SOURCES = frozenset({"museum1", "unesco"})
 
 
-
-
-
 def _data_priority_score(row) -> int:
-
     """R12-H10b 库内数据优先级分（重要性真值：名录+评分）。
 
     时长不进删点序（2026-11-20 用户纠正「天坛 4.7/150 < 颐和园 4.7/240
@@ -119,43 +97,28 @@ def _data_priority_score(row) -> int:
     tags = set(row.get("tags") or [])
 
     heritage = (
-
         bool(tags & _HERITAGE_TAGS) or (row.get("source") or "") in _HERITAGE_SOURCES
-
     )
 
     try:
-
         rating = float(row.get("rating") or 0)
 
     except Exception:
-
         rating = 0.0
 
     if rating <= 0 and heritage:
-
         rating = 4.8  # 无评分名录行≈裸 4.8（top_pois 同哲学）
 
     return max(1, int((30 if heritage else 0) + rating * 10))
 
 
-
-
-
 def _row_to_candidate(
-
     cid: str,
-
     row: dict[str, Any],
-
     *,
-
     kind: str = "fill",
-
     rid: Optional[str] = None,
-
     remote: bool = False,
-
 ) -> CandidateItem:
 
     lon, lat = _row_location(row)
@@ -167,8 +130,6 @@ def _row_to_candidate(
     from app.services.poi_names import clean_meal_slot_suffix
 
     from .inputs.cuisine import cuisine_key  # R12-D 菜系键
-
-
 
     # R41（2026-11-25 用户令「附近餐厅都没有被推荐插入到餐卡。除了 RATE,
 
@@ -183,131 +144,71 @@ def _row_to_candidate(
     # 其余类别与语料 float 域行为不变。
 
     if kind == "requested":
-
         quality = _data_priority_score(row)
 
     elif (row.get("category") or "") == "food" and (
-
         row.get("rating") or row.get("tags")
-
     ):
-
         from app.services.meal_geo import quality_score as _food_quality_score
-
-
 
         quality = _food_quality_score(row)
 
     elif row.get("rating") or row.get("tags"):
-
         quality = _data_priority_score(row)
 
     else:
-
         quality = row.get("quality")
 
-
-
     return CandidateItem(
-
         cid=cid,
-
         name=clean_meal_slot_suffix(str(row.get("name") or "")),
-
         # R13（#4 修复）：真库 PoiDetailStore 行的 id 键=source_poi_id
-
         # （SnapshotStore 假库才叫 id）——两个键都认，ts- 会话卡片自 R8
-
         # 起无 poi_id 的根因（pin/换点/详情对餐馆卡受限一并解除）
-
         poi_id=(
-
             str(row["id"])
-
             if row.get("id")
-
             else (str(row["source_poi_id"]) if row.get("source_poi_id") else None)
-
         ),
-
         kind=kind,  # type: ignore[arg-type]
-
         rid=rid,
-
         category=row.get("category"),
-
         tier=row.get("_tier") or row.get("tier"),
-
         # R12-H10（2026-11-20 用户拍板「按库里的数据来排」）：必去
-
         # 绑定把库内数据分（名录 tags/来源 + 真值评分[名录缺评按
-
         # 4.8 地板——池排序同哲学] + 时长档）落到 quality——覆盖
-
         # 层据此定删点序。
-
         # R12-H10c（2026-11-22 用户令「legacy 与 cp-sat 同一套选点
-
         # 排序逻辑」）：填充候选此前 quality 恒 0（库行无 quality
-
         # 键）——引擎填充选择只有 flat FILL_REWARD，完全不吃评分/
-
         # 名录档，与 legacy 确定性选点「①选点=tier 梯子序、同档
-
         # 评分降序 tie-break」脱钩。填充同吃库内数据分（有界奖励
-
         # 见 objectives.FILL_QUALITY_REWARD_CAP），选点序与 legacy
-
         # 同源；无评分/无标签行保持 0（旧快照行为不变）。
-
         quality=quality,
-
         lon=lon,
-
         lat=lat,
-
         opening_hours=row.get("opening_hours"),
-
         best_visit_time=row.get("best_visit_time"),
-
         indoor=row.get("indoor"),
-
         rain_ok=row.get("rain_ok"),
-
         suggested_duration_min=row.get("suggested_duration_min"),
-
         remote=remote,
-
         city=row.get("city"),
-
         # R12-D 菜系键（同菜系不重样罚项的信号；识别不出=None）
-
         cuisine=(cuisine_key(row) if (row.get("category") or "") == "food" else None),
-
         # R13o④：预约/购票显示链字段随候选（legacy _reservation_hint 同源，
-
         # poi 行 reservation_required/advance + 名单/09 表守卫匹配）。
-
         booking_url=(str(row["booking_url"]) if row.get("booking_url") else None),
-
         website=(str(row["website"]) if row.get("website") else None),
-
         reservation_hint=_reservation_hint_for_row(row),
-
         # R28：地址随候选（卡面 📍 行的数据源；不进 snapshot_hash）。
-
         address=row.get("address"),
-
         address_en=row.get("address_en"),
-
     )
 
 
-
-
-
 def _reservation_hint_for_row(row: dict[str, Any]) -> Optional[str]:
-
     """R13o④：poi 行 → 预约提示串（legacy agent._reservation_hint 同源：
 
     行列优先，名单 v0 兜底，再退 09 号表守卫匹配）。餐/住类按 legacy
@@ -315,33 +216,21 @@ def _reservation_hint_for_row(row: dict[str, Any]) -> Optional[str]:
     口径返回 None（订座走餐位道）。懒 import：agent.plan 是重模块。"""
 
     try:
-
         from app.services.agent.plan import _reservation_hint
-
-
 
         return _reservation_hint(str(row.get("name") or ""), row)
 
     except Exception:  # noqa: BLE001 - 提示是显示糖：链路任何失败退 None
-
         return None
 
 
-
-
-
 def _name_hits(name: str, other: str) -> bool:
-
     """Exact or containment both ways (the legacy _name_dup family spirit)."""
 
     if not name or not other:
-
         return False
 
     return name == other or name in other or other in name
-
-
-
 
 
 #: 流水发车但只给首末班时的默认发车间隔——与
@@ -349,7 +238,6 @@ def _name_hits(name: str, other: str) -> bool:
 #: app.services.access_services.DEFAULT_HEADWAY_MINUTES 同口径（景区专线常见 15 分档）。
 
 DEFAULT_HEADWAY_MINUTES = 15
-
 
 
 #: 2026-11-23 用户拍板「any bus should be replaced by taxi」：常规公交
@@ -365,11 +253,7 @@ DEFAULT_HEADWAY_MINUTES = 15
 BUS_MODES = frozenset({"bus", "city_bus", "public_bus"})
 
 
-
-
-
 def _row_hhmm(v) -> Optional[str]:
-
     """班次值归一成 HH:MM（两种真库形态：int 分钟 / '07:30' 字符串）。
 
 
@@ -381,7 +265,6 @@ def _row_hhmm(v) -> Optional[str]:
     """
 
     if isinstance(v, int):
-
         return "%02d:%02d" % (v // 60, v % 60)
 
     s = str(v or "").strip()
@@ -389,33 +272,23 @@ def _row_hhmm(v) -> Optional[str]:
     return s if ":" in s else None
 
 
-
-
-
 def _hhmm_to_min(text) -> Optional[int]:
 
     try:
-
         hh, mm = str(text).split(":", 1)
 
         h, m = int(hh), int(mm)
 
     except (TypeError, ValueError):
-
         return None
 
     if not (0 <= h <= 24 and 0 <= m < 60):
-
         return None
 
     return h * 60 + m
 
 
-
-
-
 def _expand_hhmm_window(times, first, last, freq) -> list[str]:
-
     """去程/返程班次派生（引擎侧单一真源）。
 
 
@@ -441,7 +314,6 @@ def _expand_hhmm_window(times, first, last, freq) -> list[str]:
     explicit = [d for d in (_row_hhmm(v) for v in (times or [])) if d]
 
     if explicit:
-
         return explicit
 
     f = _row_hhmm(first)
@@ -449,13 +321,11 @@ def _expand_hhmm_window(times, first, last, freq) -> list[str]:
     lst = _row_hhmm(last)
 
     if not f or not lst:
-
         return []
 
     fm, lm = _hhmm_to_min(f), _hhmm_to_min(lst)
 
     if fm is None or lm is None or lm < fm:
-
         return []
 
     step = max(5, int(freq or DEFAULT_HEADWAY_MINUTES))
@@ -465,7 +335,6 @@ def _expand_hhmm_window(times, first, last, freq) -> list[str]:
     cur = fm
 
     while cur <= lm:
-
         out.append("%02d:%02d" % (cur // 60, cur % 60))
 
         cur += step
@@ -473,15 +342,9 @@ def _expand_hhmm_window(times, first, last, freq) -> list[str]:
     return out
 
 
-
-
-
 def _access_profiles_for(
-
     pool: list[dict], service_rows: list[dict]
-
 ) -> list[AccessProfile]:
-
     """F-14: AccessServiceStore rows → AccessProfile bound to pool poi ids."""
 
     by_name = {str(r.get("name") or ""): r for r in pool}
@@ -489,7 +352,6 @@ def _access_profiles_for(
     out: list[AccessProfile] = []
 
     for row in service_rows:
-
         # 2026-11-23 用户拍板「any bus should be replaced by taxi」：常规公交
 
         # 不进引擎档案——该点若无 shuttle/train/ferry，本函数返回空列表，
@@ -497,13 +359,11 @@ def _access_profiles_for(
         # 接驳卡不物化，腿链回落打车直连（绝不把公交当备选）。
 
         if str(row.get("mode") or "").strip().lower() in BUS_MODES:
-
             continue
 
         poi_name = str(row.get("poi_name") or "")
 
         if poi_name and poi_name in by_name:
-
             # R28：班次行优先绑精确同名池行——互含命中会让「慕田峪长城」
 
             # 班次错绑「八达岭慕田峪长城旅游区」（坐标相距 50km 的错档档案，
@@ -515,11 +375,8 @@ def _access_profiles_for(
             target = by_name[poi_name]
 
         else:
-
             target = next(
-
                 (r for n, r in by_name.items() if n and _name_hits(poi_name, n)), None
-
             )
 
         # R13c（2026-11-19）：真库 PoiDetailStore 行的 id 键=source_poi_id
@@ -529,13 +386,9 @@ def _access_profiles_for(
         # 班次约束空转、引擎去程/回城卡永不渲染，live 回城卡全靠响应层）。
 
         if target is None or not (target.get("id") or target.get("source_poi_id")):
-
             continue
 
-
-
         try:
-
             # R20④（2026-11-23）：班次派生改用窗展开——显式 outbound_times/
 
             # return_times 优先，缺则按首末班 + 间隔展开（与 legacy
@@ -551,52 +404,35 @@ def _access_profiles_for(
             # 去程卡不物化、回退打车直连。
 
             departures = _expand_hhmm_window(
-
                 row.get("outbound_times"),
-
                 row.get("outbound_first"),
-
                 row.get("outbound_last"),
-
                 row.get("outbound_frequency_minutes"),
-
             )
 
             returns = _expand_hhmm_window(
-
                 row.get("return_times"),
-
                 row.get("return_first"),
-
                 row.get("return_last"),
-
                 row.get("return_frequency_minutes"),
-
             )
 
             ride = int(row.get("ride_minutes") or 0)
 
             if ride <= 0 or not departures:
-
                 continue
 
             fare = row.get("fare_cny")
-
-
 
             def _lonlat(key):
 
                 raw = row.get(key)
 
                 try:
-
                     return float(raw) if raw not in (None, "") else None
 
                 except (TypeError, ValueError):
-
                     return None
-
-
 
             # R13m：显示链字段随档案进快照——mode/乘车点坐标/线路名/
 
@@ -605,91 +441,55 @@ def _access_profiles_for(
             # 给卡盖真实 mode，引擎计划班次显示全盲）。
 
             out.append(
-
                 AccessProfile(
-
                     gateway=str(row.get("boarding_stop") or "乘车点"),
-
                     to_poi=str(target.get("id") or target["source_poi_id"]),
-
                     ride_minutes=ride,
-
                     wait_minutes=int(row.get("outbound_frequency_minutes") or 0),
-
                     last_mile_minutes=int(row.get("last_mile_minutes") or 0),
-
                     departures=tuple(departures),
-
                     returns=tuple(returns),
-
                     fare_text=(
-
                         ("¥%s" % fare)
-
                         if fare not in (None, "")
-
                         else row.get("fare_note")
-
                     ),
-
                     operator=row.get("operator"),
-
                     mode=str(row.get("mode") or "shuttle"),
-
                     service_name=str(row.get("service_name") or "") or None,
-
                     boarding_lon=_lonlat("boarding_lon"),
-
                     boarding_lat=_lonlat("boarding_lat"),
-
                     ticket_url=row.get("ticket_url") or None,
-
                     official_url=row.get("official_url") or None,
-
                 )
-
             )
 
         except (TypeError, ValueError):
-
             continue  # malformed timetable row: skip, never crash the seam
 
     return out
 
 
-
-
-
 def _mode_from_no(no: Optional[str]) -> Optional[str]:
-
     """车次/航班号 → 交通模式（G/D/C/K/T/Z+数字=火车；航司码+数字=飞机）。"""
 
     import re
 
-
-
     text = (no or "").strip().upper()
 
     if not text:
-
         return None
 
     if re.match(r"^[GDKTCZYL]\d", text):
-
         return "train"
 
     if re.match(r"^[A-Z]{2}\d{3,4}$", text) or re.match(r"^\d{4,5}$", text):
-
         return "flight"
 
     return None
 
 
-
-
-
 def _explicit_mode(intercity_mode):
-
     """用户指定城际方式（train/flight）→ 全程模式口径；auto/None=legacy
 
     距离闸语义，引擎侧不强制（缺省）。班次号推出的模式更具体，优先于
@@ -699,59 +499,31 @@ def _explicit_mode(intercity_mode):
     return intercity_mode if intercity_mode in ("train", "flight") else None
 
 
-
-
-
 def snapshot_from_request(
-
     *,
-
     cities: list[str],
-
     must_days: dict[str, int] | None = None,
-
     days: int,
-
     start_date: Optional[str],
-
     musts: list[str],
-
     store,
-
     arrival_time: Optional[str] = None,
-
     departure_time: Optional[str] = None,
-
     arrival_no: Optional[str] = None,
-
     departure_no: Optional[str] = None,
-
     intercity_mode: Optional[str] = None,
-
     avoid: Optional[list[str]] = None,
-
     weather_lookup: Optional[Callable[[str, str], Any]] = None,
-
     service_rows: Optional[list[dict]] = None,
-
     preferences: str = "",
-
     city_days: Optional[dict] = None,
-
     origin_days: int = 0,
-
     day1_start: Optional[str] = None,
-
     arrival_day: Optional[int] = None,
-
     departure_day: Optional[int] = None,
-
     pool_limit: int = POOL_LIMIT_PER_CITY,
-
     food_rows: Optional[list[dict]] = None,
-
 ) -> FactSnapshot:
-
     """Build a schema-v2 FactSnapshot from request fields + live stores."""
 
     avoid = [a for a in (avoid or []) if a]
@@ -765,13 +537,9 @@ def snapshot_from_request(
     # R25：keep 选边的文字日程天钉（site_days）→ RequestedItem.day_hint；C-25 消费
 
     _day_of: dict[str, int] = {
-
         str(k): int(v)
-
         for k, v in (must_days or {}).items()
-
         if isinstance(v, int) and v > 0
-
     }
 
     must_rows: list[dict] = []
@@ -786,104 +554,66 @@ def snapshot_from_request(
 
     bound_poi_keys: set[str] = set()
 
-
-
     for i, name in enumerate(musts, start=1):
-
         rid = "r%d" % i
 
         row = None
 
         for city in cities:
-
             row = store.candidate_by_name(city, name)
 
             if row:
-
                 break
 
         if row is None:
-
             # text-match fallback (exact-name miss: 别名/简称)
 
             for city in cities:
-
                 hits = store.match_text_names(city, name, limit=1)
 
                 if hits:
-
                     row = hits[0]
 
                     break
 
         if row is not None:
-
             _poi_key = str(
-
                 row.get("id") or row.get("source_poi_id") or row.get("name") or ""
-
             )
 
             if _poi_key and _poi_key in bound_poi_keys:
-
                 # 同点异名：并进先到 rid，不再造第二张候选
 
                 continue
 
             if _poi_key:
-
                 bound_poi_keys.add(_poi_key)
 
             request_musts.append(
-
                 RequestedItem(
-
                     rid=rid,
-
                     name=str(row.get("name") or name),
-
                     # R13o⑦a：双键口径（同 R13-#4/_row_to_candidate）
-
                     # ——真库行键=source_poi_id；此前只认 id，别名兜底命中
-
                     # 的必去 poi 恒空（长安十二时辰主题街区案：卡有名无
-
                     # poi，pin/换点/详情全断）。
-
                     poi_id=(
-
                         str(row["id"])
-
                         if row.get("id")
-
                         else (
-
                             str(row["source_poi_id"])
-
                             if row.get("source_poi_id")
-
                             else None
-
                         )
-
                     ),
-
                     kind="must",
-
                     importance=3,
-
                     day_hint=(
-
                         _day_of.get(str(name))
-
                         or _day_of.get(str(row.get("name") or ""))
-
                         or None
-
                     ),
-
                 )
-
             )
 
             must_rows.append(row)
@@ -891,7 +621,6 @@ def snapshot_from_request(
             bound_cand = _row_to_candidate("c%d" % i, row, kind="requested", rid=rid)
 
             if bound_cand.category == "food":
-
                 # R8-S2b 餐类必去：真餐厅 any-槽（模型自选午/晚、顶餐卡）
 
                 bound_cand = replace(bound_cand, meal_slot="any")
@@ -901,7 +630,6 @@ def snapshot_from_request(
             must_names_bound.add(str(row.get("name") or ""))
 
         else:
-
             # unbindable must: skeleton requested candidate — the coverage
 
             # tier surfaces it honestly (timed anywhere legal or unplaced),
@@ -909,32 +637,20 @@ def snapshot_from_request(
             # never a silent drop (B-01).
 
             request_musts.append(
-
                 RequestedItem(
-
                     rid=rid,
-
                     name=name,
-
                     kind="must",
-
                     importance=3,
-
                     day_hint=_day_of.get(str(name)) or None,
-
                 )
-
             )
 
             candidates.append(
-
                 CandidateItem(cid="c%d" % i, name=name, kind="requested", rid=rid)
-
             )
 
             must_names_bound.add(name)
-
-
 
     # R8 偏好池 boost（同源 _preference_tokens/_pref_category_hit）：偏好
 
@@ -949,19 +665,14 @@ def snapshot_from_request(
     pref_show = False
 
     if (preferences or "").strip():
-
         try:
-
             from app.services.trip_orchestrator.nlu import (
                 _preference_tokens as _ptoks,
             )
 
-
-
             pref_tokens, pref_show = _ptoks(preferences)
 
         except Exception:
-
             pref_tokens = ()
 
     pool: list[dict] = []
@@ -985,32 +696,22 @@ def snapshot_from_request(
     from .model.c17_city_days import _norm as _city_norm
     from .model.c17_city_days import city_day_windows
 
-
-
     city_list = [c for c in cities if c]
 
     total_target = max(12, int(days or 1) * 7)
 
     if city_days or (int(origin_days or 0) >= 1 and len(city_list) > 1):
-
         windows = city_day_windows(
-
             city_list, days, dict(city_days or {}), origin_days=origin_days
-
         )
 
         share = {
-
             c: windows[_city_norm(c)][1] - windows[_city_norm(c)][0] + 1
-
             for c in city_list
-
             if _city_norm(c) in windows
-
         }
 
     else:
-
         n_cities = max(1, len(city_list))
 
         share = {c: (int(days or 1) / n_cities) for c in city_list}
@@ -1018,62 +719,43 @@ def snapshot_from_request(
     total_w = sum(share.values()) or 1.0
 
     limits = {
-
         c: min(int(pool_limit), max(6, int(round(total_target * w / total_w))))
-
         for c, w in share.items()
-
     }
 
     for city, limit_city in limits.items():
-
         rows = list(
-
             store.top_pois_in_city(
-
                 city, limit=limit_city * 2 if pref_tokens else limit_city
-
             )
-
         )
 
         if pref_tokens and rows:
-
             try:
-
                 from app.services.trip_orchestrator.nlu import (
                     _pref_category_hit as _phit,
                 )
 
-
-
                 rows.sort(key=lambda r: 0 if _phit(r, pref_tokens, pref_show) else 1)
 
             except Exception:
-
                 pass
 
         for row in rows[:limit_city]:
-
             name = str(row.get("name") or "")
 
             if not name or name in seen_names:
-
                 continue
 
             if any(_name_hits(name, a) for a in avoid):
-
                 continue
 
             if any(_name_hits(name, m) for m in must_names_bound):
-
                 continue
 
             seen_names.add(name)
 
             pool.append(row)
-
-
 
     # R29（2026-11-24 用户令「WHY RESTAURANTS ARE NOT PROPOSED BY RATING AND
 
@@ -1090,55 +772,34 @@ def snapshot_from_request(
     geo_food_rows: list[dict] = []
 
     try:
-
         from app.services.meal_geo import select_geo_rated
-
-
 
         _rows_fn = getattr(store, "restaurant_rows_in_city", None)
 
         if callable(_rows_fn):
-
             _raw: list[dict] = []
 
             for _city in city_list:
-
                 _raw.extend(_rows_fn(_city) or [])
 
             geo_food_rows = select_geo_rated(
-
                 _raw,
-
                 [
-
                     (row["location"][0], row["location"][1])
-
                     for row in (must_rows + pool)
-
                     if isinstance(row.get("location"), (tuple, list))
-
                     and len(row["location"]) >= 2
-
                     # R41：锚=景点。池里的餐厅行不当锚——否则「餐厅旁边的
-
                     # 餐厅」白白吃掉一整个簇的配额（实测御仙都/白家大院两条
-
                     # 池内餐行各占 2 个名额，而它们当天并不在盘面上）。
-
                     and (row.get("category") or "") != "food"
-
                 ],
-
                 # R41：名额随行程天数（午/晚双槽），不再全程 4 家按锚点下标
-
                 # 截断——旧口径下名额全被市中心簇吃光，后面的天零候选。
-
                 limit=max(4, min(10, 2 * int(days or 1))),
-
             )
 
     except Exception:  # noqa: BLE001 - 加料失败零影响（旧池原样）
-
         logger.warning("trip_solver: geo rated food pool failed", exc_info=True)
 
         geo_food_rows = []
@@ -1160,59 +821,43 @@ def snapshot_from_request(
     # 用户 avoid 仍保持包含语义（avoid「麦当劳」应挡掉所有分店）。
 
     must_food_names = {
-
         str(r.get("name") or "")
-
         for r in must_rows
-
         if (r.get("category") or "") == "food"
-
     }
 
     for row in list(food_rows or []) + geo_food_rows:
-
         name = str(row.get("name") or "")
 
         if not name or name in seen_names:
-
             continue
 
         if any(_name_hits(name, a) for a in avoid):
-
             continue
 
         if any(_name_hits(name, m) for m in must_food_names):
-
             continue
 
         seen_names.add(name)
 
         pool.append(row)
 
-
-
     profiles = _access_profiles_for(must_rows + pool, service_rows or [])
 
     profiled_ids = {p.to_poi for p in profiles}
 
     for k, cand in enumerate(candidates):
-
         if cand.kind == "requested" and cand.poi_id in profiled_ids:
-
             candidates[k] = replace(cand, remote=True)
 
     for j, row in enumerate(pool, start=1):
-
         poi_id = str(row["id"]) if row.get("id") else None
 
         pool_cand = _row_to_candidate(
-
             "f%d" % j, row, remote=bool(poi_id and poi_id in profiled_ids)
-
         )
 
         if pool_cand.category == "food":
-
             # R12-M 餐厅进餐卡（2026-11-19 用户拍板「烤鸭店进餐卡」重修）：
 
             # top_pois 荐点豁免入池的知名餐厅（2026-11-07 指令）此前无
@@ -1230,8 +875,6 @@ def snapshot_from_request(
             pool_cand = replace(pool_cand, meal_slot="any")
 
         candidates.append(pool_cand)
-
-
 
     # R57 头部地标保底（2026-11-29 用户「成都三日游，熊猫基地没排进」案）：
 
@@ -1256,59 +899,40 @@ def snapshot_from_request(
     cruise_wishes: list[RequestedItem] = []
 
     try:
-
         if city_list and int(days or 1) >= 2:
-
             from app.services.poi_details import apply_tier_tag as _hatt
             from app.services.source_tier import named_site_count as _hnsc
 
             from .model.c17_city_days import _norm as _hnorm
             from .model.c17_city_days import city_day_windows as _hdw
 
-
-
             if city_days or (int(origin_days or 0) >= 1 and len(city_list) > 1):
-
                 _wins = _hdw(
-
                     city_list, days, dict(city_days or {}), origin_days=origin_days
-
                 )
 
                 _span = {
-
                     c: _wins[_hnorm(c)][1] - _wins[_hnorm(c)][0] + 1
-
                     for c in city_list
-
                     if _hnorm(c) in _wins
-
                 }
 
             else:
-
                 _n_cities = max(1, len(city_list))
 
                 _span = {
-
                     c: max(1, round(float(int(days or 1)) / _n_cities))
-
                     for c in city_list
-
                 }
 
             try:
-
                 _heritage = store._heritage_names()
 
             except Exception:
-
                 _heritage = []
 
             for city in city_list:
-
                 if _span.get(city, 0) < 2:
-
                     continue
 
                 _c_norm = str(city).strip().removesuffix("市")
@@ -1316,39 +940,30 @@ def snapshot_from_request(
                 _cands: list = []
 
                 for row in pool:
-
                     if str(row.get("city") or "").strip().removesuffix("市") != _c_norm:
-
                         continue
 
                     if (row.get("category") or "") == "food":
-
                         continue
 
                     _width = _hnsc(row.get("source"), row.get("tags"))
 
                     if _width < 3:
-
                         continue
 
                     _tier = row.get("_tier")
 
                     if _tier is None:
-
                         _tier = _hatt(row, _heritage)
 
                     if _tier is None or int(_tier) > 2:
-
                         continue
 
                     _cands.append(
-
                         ((_width, -int(_tier), float(row.get("rating") or 0.0)), row)
-
                     )
 
                 if not _cands:
-
                     continue
 
                 # R57b（2026-11-29 用户「还会有类似的高优先级景点失败吗」）：
@@ -1393,9 +1008,7 @@ def snapshot_from_request(
                                 best_row,
                                 kind="requested",
                                 rid=_rid,
-                                remote=bool(
-                                    _poi_id and _poi_id in profiled_ids
-                                ),
+                                remote=bool(_poi_id and _poi_id in profiled_ids),
                             )
                         )
                     headliner_wishes.append(
@@ -1429,19 +1042,12 @@ def snapshot_from_request(
             # solver.is_night_cruise_item 三处同口径，不点名任何 POI。
 
             _NC_NAME_MARKS = (
-
                 "游船",
-
                 "游轮",
-
                 "游艇",
-
                 "夜游",
-
                 "浦江游览",
-
                 "黄浦江游",
-
             )
 
             _NC_HOURS_MARKS = ("夜游", "夜航", "夜场", "夜班船")
@@ -1449,9 +1055,7 @@ def snapshot_from_request(
             _NC_EVENING_TIME_MARKS = ("18:", "19:", "20:", "21:", "22:", "23:")
 
             for city in city_list:
-
                 if _span.get(city, 0) < 2:
-
                     continue
 
                 _c_norm = str(city).strip().removesuffix("市")
@@ -1463,19 +1067,15 @@ def snapshot_from_request(
                 nc_key = None
 
                 for row in pool:
-
                     if str(row.get("city") or "").strip().removesuffix("市") != _c_norm:
-
                         continue
 
                     if (row.get("category") or "") == "food":
-
                         continue
 
                     nm = str(row.get("name") or "")
 
                     if not any(m in nm for m in _NC_NAME_MARKS):
-
                         continue
 
                     hours = str(row.get("opening_hours") or "")
@@ -1483,25 +1083,17 @@ def snapshot_from_request(
                     bvt = str(row.get("best_visit_time") or "").strip().lower()
 
                     if "夜游" not in nm and not any(
-
                         m in hours for m in _NC_HOURS_MARKS
-
                     ):
-
                         if bvt not in ("evening", "night"):
-
                             continue
 
                         if hours and not any(
-
                             t in hours for t in _NC_EVENING_TIME_MARKS
-
                         ):
-
                             continue
 
                     if nm in _promoted:
-
                         continue
 
                     _t = row.get("_tier")
@@ -1511,158 +1103,103 @@ def snapshot_from_request(
                     _key = (float(row.get("rating") or 0.0), -_t)
 
                     if nc_key is None or _key > nc_key:
-
                         nc_key = _key
 
                         nc_row = row
 
                 if nc_row is None:
-
                     continue
 
                 _rid = "nc%d" % (len(cruise_wishes) + 1)
 
                 _poi_id = (
-
                     str(nc_row["id"])
-
                     if nc_row.get("id")
-
                     else (
-
                         str(nc_row["source_poi_id"])
-
                         if nc_row.get("source_poi_id")
-
                         else None
-
                     )
-
                 )
 
                 _hit = None
 
                 for _k, _c in enumerate(candidates):
-
                     if _c.kind != "fill":
-
                         continue
 
                     if _poi_id and _c.poi_id and str(_c.poi_id) == _poi_id:
-
                         _hit = _k
 
                         break
 
                     if _c.name == str(nc_row.get("name") or ""):
-
                         _hit = _k
 
                         break
 
                 if _hit is not None:
-
                     candidates[_hit] = replace(
-
                         candidates[_hit],
-
                         kind="requested",
-
                         rid=_rid,
-
                         best_visit_time="evening",
-
                     )
 
                 else:
-
                     candidates.append(
-
                         replace(
-
                             _row_to_candidate(
-
                                 "n%d" % len(cruise_wishes),
-
                                 nc_row,
-
                                 kind="requested",
-
                                 rid=_rid,
-
                                 remote=bool(_poi_id and _poi_id in profiled_ids),
-
                             ),
-
                             best_visit_time="evening",
-
                         )
-
                     )
 
                 cruise_wishes.append(
-
                     RequestedItem(
-
                         rid=_rid,
-
                         name=str(nc_row.get("name") or ""),
-
                         poi_id=_poi_id,
-
                         kind="wish",
-
                         importance=1,
-
                     )
-
                 )
 
     except Exception:
-
         logger.warning("trip_solver: headliner wish promotion skipped", exc_info=True)
-
-
 
     weather: list[tuple] = []
 
     if weather_lookup is not None and start_date:
-
         base = datetime.date.fromisoformat(start_date)
 
         poi_city = {c.poi_id: c.city for c in candidates if c.poi_id and c.city}
 
         for day in range(1, max(1, days) + 1):
-
             iso = (base + datetime.timedelta(days=day - 1)).isoformat()
 
             for city in cities:
-
                 try:
-
                     windows = weather_lookup(city, iso)
 
                 except Exception:
-
                     windows = None
 
                 text = bilingual_weather(
-
                     windows[0] if isinstance(windows, tuple) else windows
-
                 )
 
                 if not text:
-
                     continue
 
                 for poi_id, pc in poi_city.items():
-
                     if pc == city:
-
                         weather.append((poi_id, iso, text))
-
-
 
     # 起始城真实首站（2026-11-22）：到达端点随去程腿右移——origin_days≥1
 
@@ -1672,82 +1209,44 @@ def snapshot_from_request(
 
     from .model.c17_city_days import origin_shift
 
-
-
     _shift = origin_shift(city_list, days, origin_days)
 
     if arrival_day is None and _shift >= 1:
-
         arrival_day = _shift + 1
 
-
-
     return FactSnapshot(
-
         schema_version=2,
-
         request=TripRequest(
-
             days=max(1, days),
-
             cities=tuple(cities),
-
             start_date=start_date,
-
             musts=tuple(request_musts),
-
             wishes=tuple(headliner_wishes) + tuple(cruise_wishes),
-
             arrival_time=arrival_time,
-
             departure_time=departure_time,
-
             arrival_no=arrival_no,
-
             departure_no=departure_no,
-
             arrival_mode=_mode_from_no(arrival_no) or _explicit_mode(intercity_mode),
-
             departure_mode=_mode_from_no(departure_no)
-
             or _explicit_mode(intercity_mode),
-
             preferences=preferences or "",
-
             city_days=tuple(
-
                 sorted((str(k), int(v)) for k, v in dict(city_days or {}).items())
-
             ),
-
             origin_days=int(origin_days or 0),
-
             day1_start=day1_start,
-
             arrival_day=arrival_day,
-
             departure_day=departure_day,
-
         ),
-
         candidates=tuple(candidates),
-
         access_profiles=tuple(profiles),
-
         weather=tuple(weather),
-
         library_version="live",
-
         source="live-request",
-
     )
 
 
-
-
-
 def _degenerate_plan(plan) -> bool:
-
     """退化计划判定（R8b-2，2026-11-18 成都空天事故）：任何一天的卡片
 
     全空、或全程观光卡为零 = 引擎在本请求上不可信（瞬态坏池/求解退化）
@@ -1763,45 +1262,30 @@ def _degenerate_plan(plan) -> bool:
     兜底，与写入侧修复互不替代。"""
 
     if plan is None:
-
         return True
 
     days = list(getattr(plan, "days", None) or [])
 
     if not days:
-
         return True
 
     if any(not list(getattr(day, "items", None) or []) for day in days):
-
         return True
 
     from app.services.itinerary.models import VisitItem
 
-
-
     sights = sum(
-
         1
-
         for day in days
-
         for item in day.items
-
         if isinstance(item, VisitItem)
-
         and (item.category or "") not in ("food", "hotel", "transport", "transfer")
-
     )
 
     return sights == 0
 
 
-
-
-
 def _musts_all_placed(outcome, snapshot) -> bool:
-
     """R24：引擎盘全部必去在场（rid 键；无候选的必去不参与判定）。
 
 
@@ -1817,37 +1301,28 @@ def _musts_all_placed(outcome, snapshot) -> bool:
     by_rid: dict[str, set[str]] = {}
 
     for cand in getattr(snapshot, "candidates", ()) or ():
-
         rid = getattr(cand, "rid", None)
 
         if rid:
-
             by_rid.setdefault(str(rid), set()).add(cand.cid)
 
     resolved = 0
 
     for req in getattr(getattr(snapshot, "request", None), "musts", ()) or ():
-
         cids = by_rid.get(str(getattr(req, "rid", "") or ""))
 
         if not cids:
-
             continue
 
         resolved += 1
 
         if not (cids & placed):
-
             return False
 
     return resolved > 0
 
 
-
-
-
 def _uncovered_must_count(outcome, snapshot) -> int:
-
     """R32: bound must-visits missing from the solved plan (rid-keyed).
 
 
@@ -1863,7 +1338,6 @@ def _uncovered_must_count(outcome, snapshot) -> int:
     solution = getattr(outcome, "solution", None)
 
     if solution is None:
-
         return -1
 
     placed = {i.cid for i in (getattr(solution, "items", None) or ())}
@@ -1871,57 +1345,40 @@ def _uncovered_must_count(outcome, snapshot) -> int:
     by_rid: dict[str, set[str]] = {}
 
     for cand in getattr(snapshot, "candidates", ()) or ():
-
         rid = getattr(cand, "rid", None)
 
         if rid:
-
             by_rid.setdefault(str(rid), set()).add(cand.cid)
 
     missing = 0
 
     for req in getattr(getattr(snapshot, "request", None), "musts", ()) or ():
-
         cids = by_rid.get(str(getattr(req, "rid", "") or ""))
 
         if not cids:
-
             continue
 
         if not (cids & placed):
-
             missing += 1
 
     return missing
 
 
-
-
-
 def _expected_days(snapshot) -> int:
-
     """R25：请求天数（0/缺失时跳过缩天体检）。"""
 
     return int(getattr(getattr(snapshot, "request", None), "days", 0) or 0)
 
 
-
-
-
 def _plan_shrunk(plan, snapshot) -> bool:
-
     """R25：缩天盘判定（请求 N 天只回 <N 天=残缺不可交付）。"""
 
     expected = _expected_days(snapshot)
 
     if not expected or plan is None:
-
         return False
 
     return len(getattr(plan, "days", None) or []) < expected
-
-
-
 
 
 #: R40（2026-11-25 用户「鸟巢排到 20:30 FIX / 最早班次是 8:30」）：当天末尾
@@ -1937,11 +1394,7 @@ def _plan_shrunk(plan, snapshot) -> bool:
 TAIL_LATE_START_MINUTES = 20 * 60
 
 
-
-
-
 def _latest_must_start(outcome, snapshot) -> tuple[int, int] | None:
-
     """(day, latest must start_min) of any must-visit in the delivered plan.
 
 
@@ -1965,51 +1418,36 @@ def _latest_must_start(outcome, snapshot) -> tuple[int, int] | None:
     plan = getattr(outcome, "plan", None)
 
     must_names = {
-
         str(getattr(m, "name", "") or "")
-
         for m in (getattr(getattr(snapshot, "request", None), "musts", ()) or ())
-
     }
 
     latest: tuple[int, int] | None = None
 
     for day in getattr(plan, "days", ()) or ():
-
         for item in getattr(day, "items", ()) or ():
-
             if (getattr(item, "category", None) or "") in (
-
                 "food",
-
                 "hotel",
-
                 "transport",
-
                 "transfer",
-
             ):
-
                 continue
 
             if str(getattr(item, "name", "") or "") not in must_names:
-
                 continue
 
             st = getattr(item, "start_time", None)
 
             if st is None:
-
                 continue
 
             minute = int(st.hour) * 60 + int(st.minute)
 
             if latest is None or minute > latest[1]:
-
                 latest = (int(getattr(day, "day", 1)), minute)
 
     if latest is not None:
-
         return latest
 
     # fallback: raw solution items (fake fixtures / plan without timed cards)
@@ -2017,63 +1455,45 @@ def _latest_must_start(outcome, snapshot) -> tuple[int, int] | None:
     solution = getattr(outcome, "solution", None)
 
     if solution is None:
-
         return None
 
     by_rid: dict[str, set[str]] = {}
 
     for cand in getattr(snapshot, "candidates", ()) or ():
-
         if getattr(cand, "rid", None):
-
             by_rid.setdefault(str(cand.rid), set()).add(cand.cid)
 
     must_cids: set[str] = set()
 
     for req in getattr(getattr(snapshot, "request", None), "musts", ()) or ():
-
         must_cids |= by_rid.get(str(getattr(req, "rid", "") or ""), set())
 
     for item in getattr(solution, "items", ()) or ():
-
         if item.cid not in must_cids:
-
             continue
 
         cand = next((c for c in snapshot.candidates if c.cid == item.cid), None)
 
         if cand is not None and (getattr(cand, "category", None) or "") in (
-
             "food",
-
             "hotel",
-
             "transport",
-
             "transfer",
-
         ):
-
             continue
 
         start_min = getattr(item, "start_min", None)
 
         if start_min is None:
-
             continue
 
         if latest is None or start_min > latest[1]:
-
             latest = (int(getattr(item, "day", 1)), int(start_min))
 
     return latest
 
 
-
-
-
 def _earliest_shuttle_snapshot(snapshot, day: int, plan) -> tuple | None:
-
     """R40: re-cast snapshot with the day's remote first shuttle pinned to its
 
     earliest departable bus (08:30-class), when that remote is actually placed
@@ -2096,38 +1516,29 @@ def _earliest_shuttle_snapshot(snapshot, day: int, plan) -> tuple | None:
 
     from .model.c05_c08 import DEFAULT_FIRST_SHUTTLE_MIN
 
-
-
     profiles_by_poi: dict[str, object] = {}
 
     for prof in getattr(snapshot, "access_profiles", ()) or ():
-
         profiles_by_poi[str(getattr(prof, "to_poi", "") or "")] = prof
 
     if not profiles_by_poi:
-
         return None
 
     day_plan = next((d for d in getattr(plan, "days", ()) or () if d.day == day), None)
 
     if day_plan is None:
-
         return None
 
     from app.services.itinerary.models import VisitItem
-
-
 
     out = []
 
     changed = False
 
     for cand in snapshot.candidates:
-
         dep = getattr(cand, "chosen_depart", None)
 
         if dep:  # user-picked shuttle is explicit authority — never override
-
             out.append(cand)
 
             continue
@@ -2137,7 +1548,6 @@ def _earliest_shuttle_snapshot(snapshot, day: int, plan) -> tuple | None:
         prof = profiles_by_poi.get(key)
 
         if prof is None or not getattr(prof, "departures", ()):
-
             out.append(cand)
 
             continue
@@ -2145,25 +1555,16 @@ def _earliest_shuttle_snapshot(snapshot, day: int, plan) -> tuple | None:
         # earliest bus at/after the R12-H4 default floor (07:30 excluded)
 
         earliest = next(
-
             (
-
                 d
-
                 for d in sorted(getattr(prof, "departures"))
-
                 if int(d.split(":")[0]) * 60 + int(d.split(":")[1])
-
                 >= DEFAULT_FIRST_SHUTTLE_MIN
-
             ),
-
             None,
-
         )
 
         if earliest is None:
-
             out.append(cand)
 
             continue
@@ -2171,15 +1572,11 @@ def _earliest_shuttle_snapshot(snapshot, day: int, plan) -> tuple | None:
         # only pin remotes actually placed on the reported day
 
         placed = any(
-
             isinstance(it, VisitItem) and it.poi_id == getattr(cand, "poi_id", None)
-
             for it in day_plan.items
-
         )
 
         if not placed:
-
             out.append(cand)
 
             continue
@@ -2191,11 +1588,7 @@ def _earliest_shuttle_snapshot(snapshot, day: int, plan) -> tuple | None:
     return replace(snapshot, candidates=tuple(out)) if changed else None
 
 
-
-
-
 def _recover_outcome(snapshot, outcome, budget_s):
-
     """R24/R25 引擎原生恢复：回落 legacy 前先给引擎一次翻盘机会。
 
 
@@ -2222,8 +1615,6 @@ def _recover_outcome(snapshot, outcome, budget_s):
 
     from .entry import ENGINE_CPSAT, solve_trip
 
-
-
     plan = getattr(outcome, "plan", None)
 
     shrunk = _plan_shrunk(plan, snapshot)
@@ -2237,15 +1628,10 @@ def _recover_outcome(snapshot, outcome, budget_s):
     missing = _uncovered_must_count(outcome, snapshot)
 
     coverage_retry = (
-
         outcome.engine == ENGINE_CPSAT
-
         and plan is not None
-
         and not shrunk
-
         and missing > 0
-
     )
 
     # R40: healthy plan but the day's tail must starts too late → retry with
@@ -2255,75 +1641,46 @@ def _recover_outcome(snapshot, outcome, budget_s):
     late = _latest_must_start(outcome, snapshot)
 
     tail_retry = (
-
         outcome.engine == ENGINE_CPSAT
-
         and plan is not None
-
         and not shrunk
-
         and not coverage_retry
-
         and missing == 0
-
         and late is not None
-
         and late[1] >= TAIL_LATE_START_MINUTES
-
     )
 
     if not tail_retry:
-
         early_snapshot = None
 
     else:
-
         early_snapshot = _earliest_shuttle_snapshot(snapshot, late[0], plan)
 
         if early_snapshot is None or early_snapshot is snapshot:
-
             tail_retry = False
 
     if late is not None and late[1] >= TAIL_LATE_START_MINUTES:
-
         logger.info(
-
             "R40 tail-late detected: day=%d start=%d trigger=%s early_snapshot=%s",
-
             late[0],
-
             late[1],
-
             tail_retry,
-
             early_snapshot is not None,
-
         )
 
     if (
-
         outcome.engine == ENGINE_CPSAT
-
         and plan is not None
-
         and not shrunk
-
         and not coverage_retry
-
         and not tail_retry
-
     ):
-
         return outcome
 
     retry_budget = (
-
         max(float(budget_s or 3.0) * 3.0, 12.0)
-
         if coverage_retry
-
         else max(float(budget_s or 20.0), 20.0) * 2.0
-
     )
 
     # R34: warm-start the coverage retry with the first (suboptimal) solution.
@@ -2347,39 +1704,28 @@ def _recover_outcome(snapshot, outcome, budget_s):
     solve_snapshot_in = early_snapshot if tail_retry else snapshot
 
     try:
-
         retry = solve_trip(
-
             solve_snapshot_in,
-
             flag=ENGINE_CPSAT,
-
             budget_s=retry_budget,
-
             hint=retry_hint,
-
         )
 
     except Exception:
-
         return outcome
 
     if getattr(retry, "plan", None) is None and plan is not None:
-
         return outcome
 
     if coverage_retry:
-
         retry_missing = _uncovered_must_count(retry, snapshot)
 
         # 重试没把覆盖率救回来（或更差）就保留原盘，绝不倒退。
 
         if retry_missing >= 0 and retry_missing >= missing:
-
             return outcome
 
     if tail_retry:
-
         retry_late = _latest_must_start(retry, solve_snapshot_in)
 
         retry_missing = _uncovered_must_count(retry, snapshot)
@@ -2389,41 +1735,26 @@ def _recover_outcome(snapshot, outcome, budget_s):
         # 否则保留原盘。两个条件缺一不可，绝不倒退。
 
         improved = (
-
             retry_late is not None and late is not None and retry_late[1] < late[1]
-
         )
 
         if (retry_missing >= 0 and retry_missing > 0) or not improved:
-
             return outcome
 
         retry.disclosures = list(getattr(retry, "disclosures", None) or []) + [
-
             {
-
                 "zh": "当天末尾必去开场过晚，已将首个景点去程班次提前至最早可排班车，"
-
                 "整段行程相应前移",
-
                 "en": "The day's last must-visit started too late — moved the "
-
                 "first site's outbound shuttle to the earliest available "
-
                 "departure and pulled the whole day earlier.",
-
             }
-
         ]
 
     return retry
 
 
-
-
-
 def _engine_declines(outcome, snapshot) -> bool:
-
     """R24/R25：是否仍需回落 legacy——非引擎/盘缺失/缩天盘/退化盘且必去不全在场。
 
 
@@ -2438,86 +1769,49 @@ def _engine_declines(outcome, snapshot) -> bool:
 
     from .entry import ENGINE_CPSAT
 
-
-
     if outcome.engine != ENGINE_CPSAT:
-
         return True
 
     plan = getattr(outcome, "plan", None)
 
     if plan is None:
-
         return True
 
     if _plan_shrunk(plan, snapshot):
-
         return True
 
     return bool(_degenerate_plan(plan)) and not _musts_all_placed(outcome, snapshot)
 
 
-
-
-
 def generate_session_via_trip_solver(
-
     *,
-
     device_id: str,
-
     cities: list[str],
-
     days: int,
-
     start_date: Optional[str],
-
     musts: list[str],
-
     store,
-
     arrival_no: Optional[str] = None,
-
     departure_no: Optional[str] = None,
-
     intercity_mode: Optional[str] = None,
-
     city_days: Optional[dict] = None,
-
     origin_days: int = 0,
-
     preferences: str = "",
-
     arrival_time: Optional[str] = None,
-
     departure_time: Optional[str] = None,
-
     lang: Optional[str] = None,
-
     arrival_day: Optional[int] = None,
-
     departure_day: Optional[int] = None,
-
     # R13p（2026-11-22 审计修复）：原始行前日期串——首屏只需日序
-
     # arrival_day/departure_day，但重排 _session_snapshot 是从会话的
-
     # arrival_date/departure_date 用 _intake_day_no 重算日序；不落地原始串，
-
     # 同会话重排时中途转移日静默丢失。
-
     arrival_date: Optional[str] = None,
-
     departure_date: Optional[str] = None,
-
     weather_lookup: Optional[Callable[[str, str], Any]] = None,
-
     budget_s: float = 3.0,
-
     food_rows: Optional[list[dict]] = None,
-
 ) -> tuple:
-
     """Flag-gated seam core (sync — the api wraps in ``asyncio.to_thread``).
 
 
@@ -2535,43 +1829,29 @@ def generate_session_via_trip_solver(
     from .entry import ENGINE_CPSAT, engine_flag, serving_ready, solve_trip
     from .types import validate_snapshot
 
-
-
     flag = engine_flag()
 
     if flag != ENGINE_CPSAT:
-
         return None, None  # legacy 模式：agent.start 是正常路径，无需披露
 
     if not serving_ready()[0]:
-
         return None, _disclosed_fallback()
-
-
 
     def _weather(city: str, iso: str):
 
         if weather_lookup is None:
-
             return None
 
         try:
-
             return weather_lookup(city, iso)
 
         except Exception:
-
             return None
-
-
 
     service_rows: list[dict] = []
 
     try:
-
         from app.services.access_service_store import AccessServiceStore
-
-
 
         # R13e：真会话工厂（store._factory，同 plan.py 显式注入口径）——
 
@@ -2582,18 +1862,13 @@ def generate_session_via_trip_solver(
         # 最后一洞；键名/班次形态修复 R13c/c2 之上）。
 
         services = AccessServiceStore(getattr(store, "_factory", None)).access_services(
-
             list(cities)
-
         )
 
         service_rows = list(services or [])
 
     except Exception:
-
         service_rows = []
-
-
 
     # R13f（2026-11-19 用户令「fix all」收口实测）：start 缝的
 
@@ -2612,28 +1887,19 @@ def generate_session_via_trip_solver(
     # 点、B-01）；与显式 musts 同名去重。
 
     try:
-
         from app.services.trip_orchestrator.nlu import _restart_named_musts
-
-
 
         _named = _restart_named_musts(preferences or "", store=store, cities=cities)
 
         if _named:
-
             _have = {str(m or "").strip() for m in (musts or [])}
 
             musts = list(musts or []) + [
-
                 p for p in _named if str(p or "").strip() not in _have
-
             ]
 
     except Exception:
-
         pass  # 收取失败退回纯偏好语义（现状），绝不拦生成
-
-
 
     # R13p（2026-11-22 审计修复）：首日出发时刻（"LEAVE HOTEL ON 11AM"）。
 
@@ -2648,84 +1914,50 @@ def generate_session_via_trip_solver(
     day1_start: Optional[str] = None
 
     try:
-
         if (preferences or "").strip():
-
             from app.services.trip_orchestrator.nlu import _parse_text_day_start
-
-
 
             day1_start = _parse_text_day_start(preferences)
 
     except Exception:
-
         day1_start = None  # 解析失败退回无首日约束，绝不拦生成
 
-
-
     snapshot = snapshot_from_request(
-
         cities=cities,
-
         days=days,
-
         start_date=start_date,
-
         musts=musts,
-
         store=store,
-
         arrival_time=arrival_time,
-
         departure_time=departure_time,
-
         arrival_no=arrival_no,
-
         departure_no=departure_no,
-
         intercity_mode=intercity_mode,
-
         city_days=city_days,
-
         origin_days=origin_days,
-
         avoid=[],
-
         weather_lookup=_weather,
-
         service_rows=service_rows,
-
         preferences=preferences or "",
-
         day1_start=day1_start,
-
         arrival_day=arrival_day,
-
         departure_day=departure_day,
-
         food_rows=food_rows,
-
     )
 
     errors = validate_snapshot(snapshot)
 
     if errors:
-
         return None, _disclosed_fallback()
-
-
 
     outcome = solve_trip(snapshot, flag=ENGINE_CPSAT, budget_s=budget_s)
 
     outcome = _recover_outcome(snapshot, outcome, budget_s)
 
     if _engine_declines(outcome, snapshot):
-
         # R24：只有引擎真解不出/必去不全时才回落（安全网；F-35 披露语义不变）。
 
         from .entry import FALLBACK_DISCLOSURE
-
-
 
         outcome.fallback = True
 
@@ -2734,61 +1966,34 @@ def generate_session_via_trip_solver(
         return None, outcome
 
     if _degenerate_plan(getattr(outcome, "plan", None)):
-
         # R24 放行形态（必去全在场）：空日引擎盘优于 legacy 丢必去（R19 (1)）。
 
         outcome.plan.assumptions = list(
-
             getattr(outcome.plan, "assumptions", []) or []
-
         ) + ["部分日期未排满（必去已全部排入，可继续补点）"]
 
-
-
     session = PlanSession(
-
         session_id="ts-%s" % datetime.datetime.now().strftime("%Y%m%d%H%M%S%f"),
-
         device_id=device_id,
-
         cities=list(cities),
-
         days=max(1, days),
-
         start_date=start_date,
-
         must_visits=list(musts),
-
         arrival_time=arrival_time,
-
         departure_time=departure_time,
-
         # R13p（2026-11-22 审计修复）：首屏约束落地——legacy start_nlu.start
-
         # 全会存，引擎缝此前只存到达/离开时刻。不落地则同会话「重排」时
-
         # _session_snapshot 读空，班次/分城/中途转移日/首日出发静默丢失。
-
         arrival_no=arrival_no,
-
         departure_no=departure_no,
-
         arrival_date=arrival_date,
-
         departure_date=departure_date,
-
         intercity_mode=intercity_mode or "auto",
-
         city_days=dict(city_days or {}),
-
         origin_days=int(origin_days or 0),
-
         comment_day_start=day1_start,
-
         preferences=preferences or "",
-
         lang=lang,
-
     )
 
     session.plan = outcome.plan
@@ -2804,27 +2009,15 @@ def generate_session_via_trip_solver(
     return session, outcome
 
 
-
-
-
 def replan_session_via_trip_solver(
-
     session,
-
     *,
-
     store,
-
     extra_assumptions=None,
-
     budget_s: float = 3.0,
-
     weather_lookup=None,
-
     food_rows: Optional[list[dict]] = None,
-
 ):
-
     """F-35 二期会话级重解（2026-11-18 拍板「偏好重排也要换 CP-SAT」）。
 
 
@@ -2852,31 +2045,20 @@ def replan_session_via_trip_solver(
     )
     from .types import validate_snapshot
 
-
-
     flag = engine_flag()
 
     if flag != ENGINE_CPSAT:
-
         return None  # legacy 模式：legacy 管线是正常路径
 
     if not serving_ready()[0]:
-
         return _disclosed_fallback()
 
-
-
     snapshot = _session_snapshot(
-
         session, store, weather_lookup=weather_lookup, food_rows=food_rows
-
     )
 
     if snapshot is None:
-
         return _disclosed_fallback()
-
-
 
     # R8b 钉位保全（铁律 19 全保位）：用户钉住的卡按 C-04 FixedPin 钉死
 
@@ -2889,84 +2071,51 @@ def replan_session_via_trip_solver(
     pinned_cards = _pinned_cards(session)
 
     if pinned_cards:
-
         pins = list(getattr(snapshot.request, "pins", ()) or [])
 
         for card in pinned_cards:
-
             cand = next(
-
                 (c for c in snapshot.candidates if c.name == card["name"]),
-
                 None,
-
             )
 
             if cand is None:
-
                 cand = next(
-
                     (
-
                         c
-
                         for c in snapshot.candidates
-
                         if _name_hits(card["name"], c.name)
-
                     ),
-
                     None,
-
                 )
 
             if cand is not None:
-
                 pins.append(
-
                     FixedPin(
-
                         rid="",
-
                         day=card["day"],
-
                         start_min=card["start_min"],
-
                         cid=cand.cid,
-
                     )
-
                 )
 
         if pins:
-
             snapshot = replace(
-
                 snapshot,
-
                 request=replace(snapshot.request, pins=tuple(pins)),
-
             )
 
-
-
     if validate_snapshot(snapshot):
-
         return None
-
-
 
     outcome = solve_trip(snapshot, flag=ENGINE_CPSAT, budget_s=budget_s)
 
     outcome = _recover_outcome(snapshot, outcome, budget_s)
 
     if _engine_declines(outcome, snapshot):
-
         # R24：只有引擎真解不出/必去不全时才回落（安全网；F-35 披露语义不变）。
 
         from .entry import FALLBACK_DISCLOSURE
-
-
 
         outcome.fallback = True
 
@@ -2975,23 +2124,16 @@ def replan_session_via_trip_solver(
         return outcome
 
     if _degenerate_plan(getattr(outcome, "plan", None)):
-
         # R24 放行形态（必去全在场）：空日引擎盘优于 legacy 丢必去（R19 (1)）。
 
         outcome.plan.assumptions = list(
-
             getattr(outcome.plan, "assumptions", []) or []
-
         ) + ["部分日期未排满（必去已全部排入，可继续补点）"]
-
-
 
     session.plan = outcome.plan
 
     session.assumptions = list(getattr(outcome.plan, "assumptions", []) or []) + list(
-
         extra_assumptions or []
-
     )
 
     session.state = "ready"
@@ -3005,11 +2147,7 @@ def replan_session_via_trip_solver(
     return outcome
 
 
-
-
-
 def _fill_detail_from_store(plan, store) -> int:
-
     """引擎卡读库补地址/营业时间（2026-11-23 修「表里有地址，卡片不显示」）。
 
 
@@ -3035,21 +2173,17 @@ def _fill_detail_from_store(plan, store) -> int:
     """
 
     if plan is None or store is None:
-
         return 0
 
     filled = 0
 
     for day in getattr(plan, "days", ()) or ():
-
         for item in getattr(day, "items", ()) or ():
-
             need_addr = not getattr(item, "address", None)
 
             need_hours = not getattr(item, "opening_hours", None)
 
             if not need_addr and not need_hours:
-
                 continue
 
             # 腿/占位卡没有 poi_id，且名字是「🚕 乘车前往下一站」这类
@@ -3057,7 +2191,6 @@ def _fill_detail_from_store(plan, store) -> int:
             # 合成串——按名回查只会白跑一趟
 
             if getattr(item, "from_city", None) or getattr(item, "to_city", None):
-
                 continue
 
             detail = None
@@ -3065,107 +2198,77 @@ def _fill_detail_from_store(plan, store) -> int:
             poi_id = getattr(item, "poi_id", None)
 
             if poi_id:
-
                 try:
-
                     detail = store.get(str(poi_id))
 
                 except Exception:  # noqa: BLE001 - 补链是显示糖，失败不挡交付
-
                     detail = None
 
             if detail is None:
-
                 city = getattr(item, "city", None)
 
                 name = getattr(item, "name", None)
 
                 if city and name:
-
                     try:
-
                         detail = store.get_by_name(city, name)
 
                     except Exception:  # noqa: BLE001
-
                         detail = None
 
             if not detail:
-
                 continue
 
             hit = False
 
             if need_addr and detail.get("address"):
-
                 item.address = detail["address"]
 
                 hit = True
 
             if not getattr(item, "address_en", None) and detail.get("address_en"):
-
                 item.address_en = detail["address_en"]
 
             if need_hours and detail.get("opening_hours"):
-
                 item.opening_hours = detail["opening_hours"]
 
                 hit = True
 
             if not getattr(item, "opening_hours_en", None) and detail.get(
-
                 "opening_hours_en"
-
             ):
-
                 item.opening_hours_en = detail["opening_hours_en"]
 
             if hit:
-
                 filled += 1
 
     return filled
 
 
-
-
-
 def _pinned_names(session) -> list:
-
     """用户钉住的卡折进必去（在场保证；槽位由 _pinned_cards→C-04 钉死）。"""
 
     from app.services.itinerary.models import VisitItem
 
-
-
     plan = getattr(session, "plan", None)
 
     if plan is None:
-
         return []
 
     out = []
 
     for day in plan.days:
-
         for item in day.items:
-
             if isinstance(item, VisitItem) and getattr(item, "pinned", False):
-
                 name = str(item.name or "").strip()
 
                 if name:
-
                     out.append(name)
 
     return out
 
 
-
-
-
 def _pinned_cards(session) -> list:
-
     """带时刻的钉卡 → [{name, day, start_min}]（C-04 全保位素材）。
 
 
@@ -3176,60 +2279,37 @@ def _pinned_cards(session) -> list:
 
     from app.services.itinerary.models import VisitItem
 
-
-
     plan = getattr(session, "plan", None)
 
     if plan is None:
-
         return []
 
     out = []
 
     for day in plan.days:
-
         for item in day.items:
-
             if (
-
                 isinstance(item, VisitItem)
-
                 and getattr(item, "pinned", False)
-
                 and item.start_time is not None
-
                 and item.day
-
             ):
-
                 name = str(item.name or "").strip()
 
                 if name:
-
                     out.append(
-
                         {
-
                             "name": name,
-
                             "day": int(item.day),
-
                             "start_min": item.start_time.hour * 60
-
                             + item.start_time.minute,
-
                         }
-
                     )
 
     return out
 
 
-
-
-
 def _intake_day_no(date_iso, start_date, days: int, default_day: int) -> Optional[int]:
-
     """行前日期 → 行程天序（legacy _intake_target_day 同口径）：读不出/
 
     越界回默认（1=首日/末日）；端点日返回 None（=引擎默认形状，不显式
@@ -3238,13 +2318,9 @@ def _intake_day_no(date_iso, start_date, days: int, default_day: int) -> Optiona
 
     import datetime as _dt
 
-
-
     total = max(1, int(days or 1))
 
     is_arrival = int(default_day) == 1
-
-
 
     def _role_endpoint(d: int) -> Optional[int]:
 
@@ -3257,25 +2333,19 @@ def _intake_day_no(date_iso, start_date, days: int, default_day: int) -> Optiona
         # 实锤：day2 地板蒸发）。
 
         if is_arrival:
-
             return None if d == 1 else d
 
         return None if d == total else d
 
-
-
     if not date_iso or not start_date:
-
         return _role_endpoint(max(1, min(int(default_day), total)))
 
     try:
-
         target = _dt.date.fromisoformat(str(date_iso)[:10])
 
         base = _dt.date.fromisoformat(str(start_date)[:10])
 
     except ValueError:
-
         return _role_endpoint(max(1, min(int(default_day), total)))
 
     day = (target - base).days + 1
@@ -3285,11 +2355,7 @@ def _intake_day_no(date_iso, start_date, days: int, default_day: int) -> Optiona
     return _role_endpoint(day)
 
 
-
-
-
 def _overlay_chosen_departures(snapshot, session):
-
     """R19: carry user-selected shuttle times into the snapshot.
 
 
@@ -3310,12 +2376,9 @@ def _overlay_chosen_departures(snapshot, session):
 
     from app.services.itinerary.models import VisitItem
 
-
-
     plan = getattr(session, "plan", None)
 
     if plan is None:
-
         return snapshot
 
     by_poi: dict[str, dict[str, str]] = {}
@@ -3323,11 +2386,8 @@ def _overlay_chosen_departures(snapshot, session):
     by_name: dict[str, dict[str, str]] = {}
 
     for day in plan.days:
-
         for item in day.items:
-
             if not isinstance(item, VisitItem):
-
                 continue
 
             dep = getattr(item, "access_chosen_depart", None)
@@ -3335,27 +2395,20 @@ def _overlay_chosen_departures(snapshot, session):
             ret = getattr(item, "access_chosen_return", None)
 
             if not dep and not ret:
-
                 continue
 
             slot = {
-
                 "depart": str(dep) if dep else "",
-
                 "return": str(ret) if ret else "",
-
             }
 
             if item.poi_id:
-
                 by_poi.setdefault(str(item.poi_id), slot)
 
             if item.name:
-
                 by_name.setdefault(str(item.name), slot)
 
     if not by_poi and not by_name:
-
         return snapshot
 
     out = []
@@ -3363,15 +2416,12 @@ def _overlay_chosen_departures(snapshot, session):
     changed = False
 
     for cand in snapshot.candidates:
-
         hit = by_poi.get(str(cand.poi_id)) if cand.poi_id else None
 
         if hit is None:
-
             hit = by_name.get(str(cand.name))
 
         if hit is None:
-
             out.append(cand)
 
             continue
@@ -3379,59 +2429,37 @@ def _overlay_chosen_departures(snapshot, session):
         changed = True
 
         out.append(
-
             _replace(
-
                 cand,
-
                 chosen_depart=hit.get("depart") or None,
-
                 chosen_return=hit.get("return") or None,
-
             )
-
         )
 
     if not changed:
-
         return snapshot
 
     return _replace(snapshot, candidates=tuple(out))
 
 
-
-
-
 def _sequence_must_days(session) -> dict[str, int] | None:
-
     """R25：keep 选边时把文字日程的「第N天」带进快照（C-25 硬钉）。"""
 
     if str(getattr(session, "sequence_choice", "") or "") not in ("keep", "both"):
-
         return None
 
     out = {
-
         str(n): int(d)
-
         for n, d in (getattr(session, "site_days", None) or {}).items()
-
         if isinstance(d, int) and d > 0
-
     }
 
     return out or None
 
 
-
-
-
 def _session_snapshot(
-
     session, store, extra_musts=None, weather_lookup=None, food_rows=None
-
 ):
-
     """R10：会话 → 快照重建（replan/edit 共用）——musts=必去+钉卡+自造点，
 
     班次/分城/中途日/偏好/首日出发全参数随缝；None=引擎不可载。
@@ -3442,122 +2470,70 @@ def _session_snapshot(
 
     from .types import validate_snapshot
 
-
-
     musts = list(
-
         dict.fromkeys(
-
             [
-
                 *(getattr(session, "must_visits", None) or []),
-
                 *_pinned_names(session),
-
                 *(getattr(session, "created_sites", None) or []),
-
             ]
-
         )
-
     )
 
     for _extra in extra_musts or []:
-
         _name = str(_extra or "").strip()
 
         if _name and _name not in musts:
-
             musts.append(_name)
 
     service_rows: list = []
 
     try:
-
         from app.services.access_service_store import AccessServiceStore
 
-
-
         services = AccessServiceStore(getattr(store, "_factory", None)).access_services(
-
             list(session.cities or [])
-
         )
 
         service_rows = list(services or [])
 
     except Exception:
-
         service_rows = []
 
     snapshot = snapshot_from_request(
-
         cities=list(session.cities or []),
-
         days=max(1, int(getattr(session, "days", 1) or 1)),
-
         start_date=getattr(session, "start_date", None),
-
         musts=musts,
-
         must_days=_sequence_must_days(session),
-
         store=store,
-
         weather_lookup=weather_lookup,
-
         arrival_time=getattr(session, "arrival_time", None),
-
         departure_time=getattr(session, "departure_time", None),
-
         arrival_no=getattr(session, "arrival_no", None),
-
         departure_no=getattr(session, "departure_no", None),
-
         # R13p（2026-11-22 审计修复）：会话的城际方式也要随缝——此前只传
-
         # 班次号，intercity_mode 存了也读不到（无班次号的 train/flight 选择丢）
-
         intercity_mode=getattr(session, "intercity_mode", None),
-
         avoid=list(getattr(session, "avoid_sites", None) or []),
-
         preferences=(getattr(session, "preferences", "") or ""),
-
         city_days=dict(getattr(session, "city_days", None) or {}),
-
         origin_days=int(getattr(session, "origin_days", 0) or 0),
-
         service_rows=service_rows,
-
         day1_start=getattr(session, "comment_day_start", None),
-
         arrival_day=_intake_day_no(
-
             getattr(session, "arrival_date", None),
-
             getattr(session, "start_date", None),
-
             int(getattr(session, "days", 1) or 1),
-
             1,
-
         ),
-
         departure_day=_intake_day_no(
-
             getattr(session, "departure_date", None),
-
             getattr(session, "start_date", None),
-
             int(getattr(session, "days", 1) or 1),
-
             int(getattr(session, "days", 1) or 1),
-
         ),
-
         food_rows=food_rows,
-
     )
 
     # R19: chosen-shuttle overlay before validation; a no-chosen
@@ -3567,33 +2543,20 @@ def _session_snapshot(
     snapshot = _overlay_chosen_departures(snapshot, session)
 
     if validate_snapshot(snapshot):
-
         return None
 
     return snapshot
 
 
-
-
-
 def edit_session_via_trip_solver(
-
     session,
-
     *,
-
     store,
-
     ops,
-
     extra_assumptions=None,
-
     budget_s: float = 3.0,
-
     weather_lookup=None,
-
 ):
-
     """R10（2026-11-19 拍板「anywhere legacy exists, switch to cp-sat」）：
 
     消息 diff 道的引擎编辑重解——F-50 edit_resolve；ops=agent 侧 dict op
@@ -3612,8 +2575,6 @@ def edit_session_via_trip_solver(
     from .edit import edit_resolve
     from .entry import ENGINE_CPSAT, engine_flag, serving_ready
 
-
-
     flag = engine_flag()
 
     # R13h（2026-11-20 深挖）：与 generate/replan 同口径——cpsat 旗下
@@ -3625,11 +2586,9 @@ def edit_session_via_trip_solver(
     # （编辑缝是 R12 救援契约四缝之一，调用方原从不读 outcome）。
 
     if flag != ENGINE_CPSAT:
-
         return None, None  # legacy 模式：卡片修复是正常路径
 
     if not serving_ready()[0]:
-
         return None, _disclosed_fallback()
 
     # R13-#2：add 类 op（{kind:"add", name, poi_id}）不走 DiffOp——名字
@@ -3643,7 +2602,6 @@ def edit_session_via_trip_solver(
     ops = list(ops or [])
 
     if not ops:
-
         return None, None
 
     add_ops = [op for op in ops if (op.get("kind") or "") == "add"]
@@ -3653,38 +2611,27 @@ def edit_session_via_trip_solver(
     add_names = []
 
     for op in add_ops:
-
         _name = str(op.get("name") or "").strip()
 
         if not _name:
-
             return None, None
 
         add_names.append(_name)
 
     snapshot = _session_snapshot(
-
         session,
-
         store,
-
         extra_musts=add_names or None,
-
         weather_lookup=weather_lookup,
-
     )
 
     if snapshot is None:
-
         return None, _disclosed_fallback()
 
     engine_ops = _dict_ops_to_diffops(snapshot, edit_ops) if edit_ops else []
 
     if engine_ops is None:
-
         return None, None
-
-
 
     # keep 钉（day 不动、时刻自由）：未被动到的已排观光卡——比
 
@@ -3701,16 +2648,12 @@ def edit_session_via_trip_solver(
     keep_ops = []
 
     for card in _seated_cards(session):
-
         cid = by_poi.get(card["poi_id"]) or by_name.get(card["name"])
 
         if not cid or cid in {op.cid for op in engine_ops}:
-
             continue
 
         keep_ops.append(_EditOp(kind="keep", cid=cid, day=card["day"]))
-
-
 
     # R10b keep 去重守卫：同一 cid 可命中多张已排卡（重名卡分布在不同
 
@@ -3725,20 +2668,13 @@ def edit_session_via_trip_solver(
     keep_days: dict = {}
 
     for op in keep_ops:
-
         keep_days.setdefault(op.cid, []).append(op.day)
 
     keep_ops = [
-
         _EditOp(kind="keep", cid=cid, day=day_list[0])
-
         for cid, day_list in keep_days.items()
-
         if len(set(day_list)) == 1
-
     ]
-
-
 
     # R10 修复（P4 遗留）：tier① fill-free 假设投影与「钉 fill presence」
 
@@ -3755,59 +2691,36 @@ def edit_session_via_trip_solver(
     add_cids = set()
 
     for op in add_ops:
-
         _cid = by_poi.get(op.get("poi_id")) or by_name.get(op.get("name"))
 
         if _cid:
-
             add_cids.add(_cid)
 
     touched = {op.cid for op in engine_ops} | {op.cid for op in keep_ops} | add_cids
 
     if any(c.kind == "fill" for c in snapshot.candidates if c.cid in touched):
-
         snapshot = replace(
-
             snapshot,
-
             candidates=tuple(
-
                 (
-
                     replace(
-
                         c,
-
                         kind="requested",
-
                         rid=(c.rid or "edit-%s" % c.cid),
-
                     )
-
                     if (c.cid in touched and c.kind == "fill")
-
                     else c
-
                 )
-
                 for c in snapshot.candidates
-
             ),
-
         )
 
-
-
     try:
-
         outcome = edit_resolve(
-
             snapshot, None, [*engine_ops, *keep_ops], budget_s=budget_s
-
         )
 
     except Exception:
-
         return None, _disclosed_fallback()
 
     solution = getattr(outcome, "solution", None)
@@ -3815,7 +2728,6 @@ def edit_session_via_trip_solver(
     _status = str(getattr(outcome, "status", "") or "")
 
     if (_status == "INFEASIBLE" or solution is None) and keep_ops:
-
         # R12-H（2026-11-20 用户拍板「排不上按规则删」）：编辑重解不可行时
 
         # 填充先让位——非必去（不在 session.musts 名册）的 keep 降级重试
@@ -3827,11 +2739,8 @@ def edit_session_via_trip_solver(
         _roster = {str(n).strip() for n in (getattr(session, "must_visits", ()) or ())}
 
         _roster |= {
-
             str(getattr(m, "name", "") or "").strip()
-
             for m in (getattr(snapshot.request, "musts", ()) or ())
-
         }
 
         _name_of = {c.cid: str(c.name or "").strip() for c in snapshot.candidates}
@@ -3841,15 +2750,10 @@ def edit_session_via_trip_solver(
         _op_days = {op.day for op in engine_ops if getattr(op, "day", None)}
 
         demoted = [
-
             op
-
             for op in keep_ops
-
             if (not _op_days or op.day in _op_days)
-
             and _name_of.get(op.cid, "") not in _roster
-
         ]
 
         demoted_cids = {op.cid for op in demoted}
@@ -3857,26 +2761,18 @@ def edit_session_via_trip_solver(
         kept_ops = [op for op in keep_ops if op.cid not in demoted_cids]
 
         if demoted_cids:
-
             try:
-
                 outcome2 = edit_resolve(
-
                     snapshot, None, [*engine_ops, *kept_ops], budget_s=budget_s
-
                 )
 
             except Exception:
-
                 return None, _disclosed_fallback()
 
             solution2 = getattr(outcome2, "solution", None)
 
             if solution2 is not None and getattr(outcome2, "ops_applied", None):
-
                 from .assembly.materialize import compact_days, materialize_plan
-
-
 
                 plan2 = materialize_plan(solution2, snapshot)
 
@@ -3891,56 +2787,37 @@ def edit_session_via_trip_solver(
                 plan2 = compact_days(plan2, snapshot)
 
                 if not _degenerate_plan(plan2):
-
                     placed2 = {i.cid for i in solution2.items}
 
                     dropped = sorted({op.cid for op in demoted} - placed2)
 
                     if dropped and hasattr(outcome2, "disclosures"):
-
                         _dropped_names = [
-
                             c.name for c in snapshot.candidates if c.cid in set(dropped)
-
                         ]
 
                         outcome2.disclosures = list(
-
                             getattr(outcome2, "disclosures", []) or []
-
                         ) + [
-
                             {
-
                                 "zh": "目标日余量不足，已按规则让位："
-
                                 + "、".join(_dropped_names),
-
                                 "en": "Target day had no room; yielded per "
-
                                 "the rules: " + ", ".join(_dropped_names),
-
                             }
-
                         ]
 
                     if extra_assumptions:
-
                         plan2.assumptions = list(
-
                             getattr(plan2, "assumptions", []) or []
-
                         ) + list(extra_assumptions)
 
                     return plan2, outcome2
 
     if solution is None or not getattr(outcome, "ops_applied", None):
-
         return None, _disclosed_fallback()
 
     from .assembly.materialize import compact_days, materialize_plan
-
-
 
     plan = materialize_plan(solution, snapshot)
 
@@ -3953,25 +2830,17 @@ def edit_session_via_trip_solver(
     plan = compact_days(plan, snapshot)
 
     if _degenerate_plan(plan):
-
         return None, _disclosed_fallback()
 
     if extra_assumptions:
-
         plan.assumptions = list(getattr(plan, "assumptions", []) or []) + list(
-
             extra_assumptions
-
         )
 
     return plan, outcome
 
 
-
-
-
 def _dict_ops_to_diffops(snapshot, ops):
-
     """R10：agent 侧 dict op（{kind,name,poi_id,day}）→ 引擎 DiffOp——
 
     cid 按 poi/name 匹配；同名多行=歧义不进 by_name（只信 poi_id；两道
@@ -3980,134 +2849,90 @@ def _dict_ops_to_diffops(snapshot, ops):
 
     from .edit import DiffOp as _Op
 
-
-
     name_cids: dict = {}
 
     for c in snapshot.candidates:
-
         if c.name:
-
             name_cids.setdefault(c.name, set()).add(c.cid)
 
     by_name = {
-
         name: next(iter(cids)) for name, cids in name_cids.items() if len(cids) == 1
-
     }
 
     by_poi = {}
 
     for c in snapshot.candidates:
-
         if c.poi_id:
-
             by_poi.setdefault(c.poi_id, c.cid)
 
     out = []
 
     for op in ops or []:
-
         cid = by_poi.get(op.get("poi_id")) or by_name.get(op.get("name"))
 
         if not cid:
-
             return None
 
         kind = op.get("kind")
 
         if kind == "move":
-
             day = op.get("day")
 
             if not day:
-
                 return None
 
             out.append(_Op(kind="move", cid=cid, day=int(day)))
 
         elif kind == "delete":
-
             out.append(_Op(kind="delete", cid=cid))
 
         else:
-
             return None
 
     return out or None
 
 
-
-
-
 def _seated_cards(session) -> list:
-
     """R10：已排卡的 (name, poi_id, day, start_min)——编辑保形素材
 
     （全部有时刻的观光/餐卡，不只 pinned）。"""
 
     from app.services.itinerary.models import VisitItem
 
-
-
     plan = getattr(session, "plan", None)
 
     if plan is None:
-
         return []
 
     out = []
 
     for day in plan.days:
-
         for item in day.items:
-
             if (
-
                 isinstance(item, VisitItem)
-
                 and item.start_time is not None
-
                 # R10：只钉观光卡——餐/酒店/接驳是系统合成卡（C-09/C-13
-
                 # 模型侧自管），钉它们会与餐槽/酒店锚约束冲突（live 实锤）
-
                 and (item.category or "")
-
                 not in ("food", "hotel", "transport", "transfer")
-
             ):
-
                 name = str(item.name or "").strip()
 
                 if name:
-
                     out.append(
-
                         {
-
                             "name": name,
-
                             "poi_id": getattr(item, "poi_id", None),
-
                             "day": int(getattr(item, "day", day.day) or day.day),
-
                             "start_min": item.start_time.hour * 60
-
                             + item.start_time.minute,
-
                         }
-
                     )
 
     return out
 
 
-
-
-
 def _disclosed_fallback():
-
     """R13（#1 修复）：cpsat 旗下引擎不可服务（快照验证失败/未就绪）→
 
     返回披露型 fallback outcome——绝不裸 (None, None) 静默落 legacy
@@ -4121,17 +2946,9 @@ def _disclosed_fallback():
         SolveOutcome,
     )
 
-
-
     return SolveOutcome(
-
         engine=ENGINE_LEGACY,
-
         requested=ENGINE_CPSAT,
-
         fallback=True,
-
         disclosures=[dict(FALLBACK_DISCLOSURE)],
-
     )
-
