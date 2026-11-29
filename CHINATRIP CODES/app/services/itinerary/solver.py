@@ -133,6 +133,41 @@ def is_show_banquet_item(item: VisitItem) -> bool:
     return any(m in text for m in BANQUET_SHOW_TEXT_MARKS)
 
 
+#: 夜游/游船体验语素（2026-11-29 上海黄浦江游览案，与 plan._cand_is_night_cruise
+#: 同口径的 VisitItem 形态）：「黄浦江游/浦江游览」承接名里不含「船」字的
+#: 码头行（十六铺/东方明珠码头）。
+_NIGHT_CRUISE_ITEM_NAME_MARKS = (
+    "游船",
+    "游轮",
+    "游艇",
+    "夜游",
+    "浦江游览",
+    "黄浦江游",
+)
+_NIGHT_CRUISE_ITEM_HOURS_MARKS = ("夜游", "夜航", "夜场", "夜班船")
+_NIGHT_CRUISE_ITEM_EVENING_TIME_MARKS = ("18:", "19:", "20:", "21:", "22:", "23:")
+
+
+def is_night_cruise_item(item: VisitItem) -> bool:
+    """夜游/游船体验条目（与 plan._cand_is_night_cruise 同口径）：名含
+    水上/夜游语素且带夜档信号——名含「夜游」/营业文本夜游·夜航段直认；
+    bvt=evening/night 时 hours 空=回填真值直认，hours 在场须有 ≥18 点
+    时刻佐证（日间船不误收）。演出条目不重复命中（_is_show 已有通道）。"""
+    if _is_show(item):
+        return False
+    name = str(item.name or "")
+    if not any(m in name for m in _NIGHT_CRUISE_ITEM_NAME_MARKS):
+        return False
+    text = str(item.opening_hours or "")
+    if "夜游" in name or any(m in text for m in _NIGHT_CRUISE_ITEM_HOURS_MARKS):
+        return True
+    if (item.best_visit_time or "") not in ("evening", "night"):
+        return False
+    if not text:
+        return True
+    return any(t in text for t in _NIGHT_CRUISE_ITEM_EVENING_TIME_MARKS)
+
+
 #: 同址圈（2026-11-12 用户拍板「近距离地址的街区和景点天然相容的...特别
 #: 是餐厅的地址就在街区里」）：≤此半径的一张 food 卡与一张非餐卡=同院/
 #: 同址——food 卡时段可整体嵌进宿主卡窗（街区时间包含餐厅时间），不判
@@ -704,6 +739,11 @@ def generic_entry_cap(item: VisitItem, window: PoiHours | None) -> int | None:
     if (item.category or "") in _EVENING_OK_CATEGORIES:
         return None
     if _hours_evening_only(window):
+        return None
+    if is_night_cruise_item(item):
+        # 夜游/游船体验（2026-11-29）：晚档收尾体验与夜属性点同豁免面——
+        # 班次制营业文本（「日游11:00-17:45，夜游18:00-21:00」）的夜段
+        # 不是封闭景区的日间入场语义，16:30 开场闸会把夜班锁死成日游档。
         return None
     if (item.best_visit_time or "") == "sunrise":
         # R12-H11 镜像（与引擎 hours_caps 同口径）：升旗卡=晨锁带
