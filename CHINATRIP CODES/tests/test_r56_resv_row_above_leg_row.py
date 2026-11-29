@@ -14,7 +14,8 @@ _META = "if (metaParts.length) {"
 _RESV = "if (it.reservation_hint) { blk.appendChild("
 _SHOW = 'else if (it.booking_url || it.category === "entertainment"'
 _FB = "if (!fbRowMerged && fbShow) blk.appendChild("
-_LEG = "if (hasKm && !isBridgeCard && !bridgeFollows && !trivialLeg(it)) {"
+# 页脚交通腿行：条件项会随轮次增删（R55/R57 加过 !isTaxiCard 等），锚用正则
+_LEG_RE = re.compile(r"if \(hasKm[^\n]*!trivialLeg\(it\)\) \{")
 _HOP = "if (hasKm || isSynth) {"
 
 
@@ -34,7 +35,9 @@ def test_resv_row_renders_above_leg_row_and_hop_block() -> None:
     resv = _one(src, _RESV, "🎫 预约行")
     show = _one(src, _SHOW, "🎭 票务行")
     fb = _one(src, _FB, "回退图标行")
-    leg = _one(src, _LEG, "页脚交通腿行")
+    legs = [m.start() for m in _LEG_RE.finditer(src)]
+    assert len(legs) == 1, f"页脚交通腿行出现 {len(legs)} 次（期望 1）"
+    leg = legs[0]
     hop = _one(src, _HOP, "接驳块")
     assert meta < resv, "🎫 行须在 meta 行（地址/时刻）之后（身份信息先行）"
     assert resv < leg, "🎫 行不得排在页脚交通腿行之下（R56）"
