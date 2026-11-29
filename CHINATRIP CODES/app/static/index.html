@@ -2963,7 +2963,10 @@ function mtLaunchMeituan(webUrl) {
 // 美团订流（2026-11-07 用户拍板；2026-11-26 加 App 直唤，跟踪/挂单不变）：
 // ①点击零延迟唤起 App（meishi 搜店页与后端 restaurant_booking_link 同模板，
 // App 容器路径不带联盟参数）；②intent 回包后：App 已接管（页面转后台）只挂
-// 2 分钟跟踪器、不再弹网页；没接走（未装 App/桌面）→ 原网页渠道兜底（联盟参数保全）。
+// 2 分钟跟踪器、不再弹网页；没接走（未装 App/桌面）→ 开美团本地生活消费者页
+//（同 App 内路径的 meishi 搜店页，不带联盟参数——2026-11-29 用户令「链接应该是
+// CALL 美团 APP 用户使用的本地生活页面，不是官方合作页面」，按钮不再消费
+// 后端 authorization_url）。
 // 出行人资料（个人主页「出行人资料」登记的实名档案）由后端以脱敏形态挂单；
 // 美团侧表单由本人账号登录自动带入（平台无第三方预填，诚实口径）。
 // 跳转即起 2 分钟跟踪器：每 120s 轮询 /backfill/handoffs/{id}，状态离开
@@ -2978,9 +2981,9 @@ async function mtBook(name, city, itemId) {
     const intent = await api("/api/v1/booking-auto/restaurant-intent", { name, city });
     if (launched) await new Promise((r) => setTimeout(r, 1500)); // App 启动窗口后再判接管（iOS 唤起略慢）
     const appTook = launched && document.hidden;
-    if (!appTook && intent.authorization_url) window.open(intent.authorization_url, "_blank", "noopener");
+    if (!appTook) window.open(guess, "_blank", "noopener"); // 2026-11-29 用户令：未唤起 App 一律开美团本地生活消费者页（同 App 内路径、不带联盟参数），不再开后端联盟归因/官方合作页
     const ct = intent.contact;
-    toast((appTook ? I18N.tf("mt.app", "已唤起美团 App") : I18N.tf("mt.opened", "已打开美团预订页")) +
+    toast((appTook ? I18N.tf("mt.app", "已唤起美团 App") : I18N.tf("mt.opened", "已打开美团本地生活页")) +
       (ct ? I18N.tf("mt.attached.pre", "（出行人资料已挂单：") + (ct.name || ct.label || "") +
         (ct.phone_masked ? " · " + ct.phone_masked : "") + I18N.tf("mt.attached.suf", "）") : "") +
       (intent.handoff_id ? I18N.tf("mt.watch.start", " · ⏳ 每 2 分钟自动核对，完成即停") : ""));
