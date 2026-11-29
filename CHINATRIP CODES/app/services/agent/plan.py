@@ -647,6 +647,44 @@ def _show_night_only(cand: dict) -> bool:
         return True
     return not any(m in hours for m in ("多场", "全天", "日场"))
 
+# 夜游/游船体验语素（2026-11-29 上海黄浦江游览案）：名含水上/夜游语素的
+# 观光行=夜游体验本体——库类别漂移（theme_park/attraction，poi_seed 映射
+# 没接住、荐点 merge 不改类别）不改运营形态；「黄浦江游/浦江游览」沿用
+# _RIVER_CRUISE_TOKENS 词素（十六铺/东方明珠码头两行名里都没有「船」字）。
+_NIGHT_CRUISE_NAME_MARKS = (
+    "游船",
+    "游轮",
+    "游艇",
+    "夜游",
+    "浦江游览",
+    "黄浦江游",
+)
+_NIGHT_CRUISE_HOURS_MARKS = ("夜游", "夜航", "夜场", "夜班船")
+_NIGHT_CRUISE_EVENING_TIME_MARKS = ("18:", "19:", "20:", "21:", "22:", "23:")
+
+
+def _cand_is_night_cruise(cand: dict) -> bool:
+    """夜游/游船体验判定（2026-11-29）：名含水上/夜游语素且带夜档信号。
+    信号分档：名含「夜游」/营业文本含夜游·夜航·夜场段=直认；bvt=evening/
+    night 须再证——hours 空=回填层真值直认，hours 在场须有 ≥18 点时刻
+    佐证（西湖外事游船 bvt=evening 而营业 08:00-17:00 反例不收，仍走
+    常规 sight 梯）。与演出通道互斥（_cand_is_show 优先）。solver 侧
+    同口径判定见 itinerary/solver.is_night_cruise_item。"""
+    if _cand_is_show(cand):
+        return False
+    name = str(cand.get("name") or "")
+    if not any(m in name for m in _NIGHT_CRUISE_NAME_MARKS):
+        return False
+    hours = str(cand.get("opening_hours") or "")
+    if "夜游" in name or any(m in hours for m in _NIGHT_CRUISE_HOURS_MARKS):
+        return True
+    bvt = str(cand.get("best_visit_time") or "").strip().lower()
+    if bvt not in ("evening", "night"):
+        return False
+    if not hours:
+        return True
+    return any(t in hours for t in _NIGHT_CRUISE_EVENING_TIME_MARKS)
+
 
 # 夜游/游船体验语素（2026-11-29 上海黄浦江游览案）：名含水上/夜游语素的
 # 观光行=夜游体验本体——库类别漂移（theme_park/attraction，poi_seed 映射
@@ -31963,18 +32001,21 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 # 两小时的故宫好过去「想去」区的故宫；2026-11-14「整趟都是
                 # 端点日则必去照排原天」先例的细化）。排除全档：跨日试宿已
                 # 用全档试过，重复试只会原样回滚。
-                _own_is_ep = _day_is_arrival(cur_day, vcity) or _day_is_return_home(
-                    cur_day, plan.days
-                )
+                _own_is_ep = _day_is_arrival(
+                    cur_day, vcity
+                ) or _day_is_return_home(cur_day, plan.days)
                 if _own_is_ep:
                     _full = int(must.duration_minutes or DEFAULT_VISIT_MINUTES)
                     _ladder = sorted(
-                        {min(_full, x) for x in (240, 180, 150, 120, 90, 60)} - {_full},
+                        {min(_full, x) for x in (240, 180, 150, 120, 90, 60)}
+                        - {_full},
                         reverse=True,
                     )
                     for _try in _ladder:
                         _t3 = deepcopy(plan)
-                        _d3 = next((dd for dd in _t3.days if dd.day == day.day), None)
+                        _d3 = next(
+                            (dd for dd in _t3.days if dd.day == day.day), None
+                        )
                         _v3 = next(
                             (
                                 vv
@@ -32006,10 +32047,14 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                         )
                         _ev_notes3: list[str] = []
                         for _vv in list(_d3.items):
-                            if not (isinstance(_vv, VisitItem) and _vv is not _v3):
+                            if not (
+                                isinstance(_vv, VisitItem) and _vv is not _v3
+                            ):
                                 continue
-                            if _vv.start_time is not None:
-                                continue  # 已排件交扫尾清算（其梯子处理）
+                            # 已排件不再跳过（R57 四刀）：早前救生会把更弱
+                            # 必去先定时坐在端点日（中和殿/鸟巢档），它们
+                            # 的固定窗同样吃掉压缩档试宿窗口——按同一梯子
+                            # 让位；未排件与已排件口径一致。
                             if not (
                                 getattr(_vv, "pinned", False)
                                 and getattr(_vv, "must", False)
@@ -32072,7 +32117,21 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                                     and _vv.pinned
                                 ):
                                     _vv.soft_pin = False
-                        _solved3 = self._solve(_t3, meal_flex=True)
+                        # R57 三刀：清场后先走确定性兜底排时——CP 把
+                        # 未钉必去当可选项，全局目标下会留下不排（实测
+                        # solved=True placed=False 五连）；兜底对清场日
+                        # 是充分的（营业窗+入场闸+日终逐项校验），CP 仅
+                        # 作兜底失败后的第二机会。
+                        _fallback_sequence_times(_t3)
+                        _solved3 = None
+                        if not any(
+                            isinstance(_vv, VisitItem)
+                            and _vv.item_id == must.item_id
+                            and _vv.start_time is not None
+                            for _dd in _t3.days
+                            for _vv in _dd.items
+                        ):
+                            _solved3 = self._solve(_t3, meal_flex=True)
                         _cand3 = _solved3 if _solved3 is not None else _t3
                         if _solved3 is None:
                             _fallback_sequence_times(_cand3)
@@ -32084,28 +32143,12 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                             for _vv in _dd.items
                         )
                         if not _placed3:
-                            _gg = next(
-                                (
-                                    _q
-                                    for _dd2 in _cand3.days
-                                    for _q in _dd2.items
-                                    if isinstance(_q, VisitItem)
-                                    and _q.item_id == must.item_id
-                                ),
-                                None,
-                            )
-                            logger.warning(
-                                "plan: ladder try %s dur=%s solved=%s placed=False"
-                                " cand=%s",
+                            logger.info(
+                                "plan: endpoint compressed ladder %s dur=%s "
+                                "infeasible on day %s",
                                 must.name,
                                 _try,
-                                _solved3 is not None,
-                                (
-                                    "day=%s start=%s pin=%s"
-                                    % (_gg.day, _gg.start_time, _gg.pinned)
-                                    if _gg is not None
-                                    else "MISSING"
-                                ),
+                                day.day,
                             )
                             continue
                         _kept3 = {
