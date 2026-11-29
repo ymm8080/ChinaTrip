@@ -8,6 +8,7 @@ SHOULD BE CURRENT ADDRESS. FIX」。接线断言（纯前端 index.html / i18n.j
 - 定位不可用/被拒/超时 = finish("") 保留原窗（移动端高德 from 空=自动定位兜底）；
 - i18n en 词条 card.nav.fromMe；sw 版本 >= v176（下限守门，防并行抢号误红）。
 """
+
 import re
 from pathlib import Path
 
@@ -23,8 +24,7 @@ def test_open_amap_nav_to_wiring():
     assert html.count("function openAmapNavTo(name, lon, lat, mode) {") == 1
     # site-link 委托分支：有坐标站点点击改走 openAmapNavTo；旧内联 window.open 零残留
     assert (
-        'openAmapNavTo(link.getAttribute("data-name") || "", slon, slat, "car")'
-        in html
+        'openAmapNavTo(link.getAttribute("data-name") || "", slon, slat, "car")' in html
     )
     assert 'window.open("https://uri.amap.com/navigation?to=" + slon' not in html
     # 复用导航页既有纠偏函数（浏览器 WGS-84 → 高德 GCJ-02，源头一次转换）
