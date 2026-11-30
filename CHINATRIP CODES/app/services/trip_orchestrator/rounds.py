@@ -149,10 +149,11 @@ def _is_site_card(item) -> bool:
 
 
 def _canonical_city(name: str) -> str:
-    """城市规范形：去尾「市」（与 top_pois_in_city 查询同口径）。行程卡/
-    库行/目的地串混有「西安/西安市」两种书写，清单确认卡按城市分组必须
-    同键合并，否则同城裂成两组（2026-11-30 用户实测西安出两组）。"""
-    return str(name or "").strip().removesuffix("市")
+    """城市规范形：去尾「市」。R71b 起委托 itinerary.models.canonical_city
+    （求解器候选构建器/请求入口写入面同一实现；别名保留供 api/测试导入）。"""
+    from app.services.itinerary.models import canonical_city
+
+    return canonical_city(name)
 
 
 def _plan_site_names_by_city(plan) -> dict[str, list[str]]:

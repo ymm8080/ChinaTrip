@@ -33,6 +33,19 @@ ARRIVAL_BUFFER_FLIGHT_MINUTES = 150
 ARRIVAL_BUFFER_TRAIN_MINUTES = 120
 
 
+def canonical_city(name: object) -> str:
+    """City stem form: drop the trailing 「市」 (the repo-wide convention,
+    same as poi_details.top_pois_in_city query normalization).
+
+    POI rows, user strings and plan cards mix two spellings of the same
+    city ("西安" / "西安市") — canonicalize once at the write surface
+    (candidate builder, request intake, site_cities writers) so no
+    consumer can split one city into two keys/labels. 2026-11-30: the
+    Xi'an confirm card showed both forms; 81 stored sessions carry
+    mixed site_cities values (h5_state.db audit)."""
+    return str(name or "").strip().removesuffix("市")
+
+
 def arrival_buffer_minutes(mode: str | None) -> int:
     """落地侧缓冲：飞机 150 / 火车 120 / 其它沿用铁律 4 的 90。"""
     mode = (mode or "").strip().lower()

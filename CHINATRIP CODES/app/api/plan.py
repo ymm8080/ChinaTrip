@@ -33,7 +33,7 @@ from fastapi import (
     HTTPException,
     UploadFile,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.api.amap import get_search_chain
 from app.api.hotels import search_hotel_candidates
@@ -303,9 +303,31 @@ def _decode_image_payloads(items: list[str] | None) -> list[tuple[bytes, str]]:
 
 class PlanStartRequest(BaseModel):
     cities: list[str] | None = None
+
+    # R71b：目的地串在 API 边界归一（「西安市」→「西安」）——引擎道与
+    # legacy 道的 session.cities/plan.cities 都从这里派生，入口一次收口。
+    @field_validator("cities")
+    @classmethod
+    def _canon_cities(cls, v: list[str] | None) -> list[str] | None:
+        if not v:
+            return v
+        from app.services.itinerary.models import canonical_city
+
+        return [canonical_city(c) for c in v]
+
     days: int | None = None
     preferences: str = ""
     city_days: dict[str, int] | None = None  # 目的地 → 停留天数（H5 每城天数）
+
+    @field_validator("city_days")
+    @classmethod
+    def _canon_city_days(cls, v: dict[str, int] | None) -> dict[str, int] | None:
+        if not v:
+            return v
+        from app.services.itinerary.models import canonical_city
+
+        return {canonical_city(k): int(n) for k, n in v.items()}
+
     # 起始城市游玩天数（2026-11-22 用户拍板「起始城市也要能够选游玩日期数」）：
     # ≥1 = 出发城是真实首站（Day1..k 活动）；0/缺省 = 出发日只排交通（旧口径）
     origin_days: int | None = None
@@ -655,7 +677,7 @@ async def start_plan_from_itinerary(
         # 2026-11-13：记下来源行程——✏️ 修改会话里用户说出另一趟完整行程时，
         # 后端重开新会话，旧行程不被顺手改掉（「重新规划却回到上次行程」）。
         source_itinerary_id=itinerary_id,
-        cities=list(plan.cities),
+        cities=[_canonical_city(c) for c in plan.cities],
         days=len(plan.days),
         state="ready",
         plan=plan,

@@ -29,6 +29,8 @@ import logging
 from dataclasses import replace
 from typing import Any, Callable, Optional
 
+from app.services.itinerary.models import canonical_city
+
 from .types import (
     AccessProfile,
     CandidateItem,
@@ -194,7 +196,7 @@ def _row_to_candidate(
         rain_ok=row.get("rain_ok"),
         suggested_duration_min=row.get("suggested_duration_min"),
         remote=remote,
-        city=row.get("city"),
+        city=(canonical_city(row.get("city")) or None),
         # R12-D 菜系键（同菜系不重样罚项的信号；识别不出=None）
         cuisine=(cuisine_key(row) if (row.get("category") or "") == "food" else None),
         # R13o④：预约/购票显示链字段随候选（legacy _reservation_hint 同源，
@@ -525,6 +527,10 @@ def snapshot_from_request(
     food_rows: Optional[list[dict]] = None,
 ) -> FactSnapshot:
     """Build a schema-v2 FactSnapshot from request fields + live stores."""
+    # R71b: destination strings canonicalized at intake ("西安市"→"西安") —
+    # plan.cities/session.cities both derive from this list, so the
+    # consumer surface (chips/labels/grouping) never sees mixed forms.
+    cities = [canonical_city(c) for c in cities]
 
     avoid = [a for a in (avoid or []) if a]
 

@@ -85,6 +85,7 @@ from app.services.itinerary.models import (
     PoiHours,
     UnplacedCandidate,
     arrival_floor_minutes,
+    canonical_city,
     departure_buffer_minutes,
 )
 from app.services.itinerary.rules import (
@@ -20912,7 +20913,11 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         notes = notes or []
         kinds = kinds or {}
         session.site_cities.update(
-            {name: city for name, city in (cities or {}).items() if city}
+            {
+                name: canonical_city(city)
+                for name, city in (cities or {}).items()
+                if city
+            }
         )
         if mandatory:
             session.must_visits = [
@@ -22067,7 +22072,11 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         for name, kind, _city in rows:
             session.site_kinds.setdefault(name, kind)
         session.site_cities.update(
-            {name: city for name, _, city in rows if city and name in added}
+            {
+                name: canonical_city(city)
+                for name, _, city in rows
+                if city and name in added
+            }
         )
         session.pending_sites_source = "image"
         session.state = "site_confirm"
@@ -22731,7 +22740,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     city = hint
                     self._backfill_wish_city(name, hint)
             if not city and _category_search_keyword(name) is None:
-                resolved = await self._resolve_wish_city(name)
+                resolved = canonical_city(await self._resolve_wish_city(name))
                 if resolved:
                     self._backfill_wish_city(name, resolved)
                     if resolved not in trip_cities:
