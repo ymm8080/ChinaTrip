@@ -21464,7 +21464,8 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 item.name
                 for day in session.plan.days
                 for item in day.items
-                if any(_name_dup(n, item.name) for n in added)
+                if isinstance(item, VisitItem)
+                and any(_name_dup(n, item.name) for n in added)
             }
             for name in added:
                 if not any(_name_dup(name, x) for x in placed_or_kept):
