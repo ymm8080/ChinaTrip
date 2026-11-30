@@ -19,9 +19,7 @@ from types import SimpleNamespace
 import app.api.plan as plan_api
 from app.api.plan import _heal_intercity_at_turn
 
-_API_PLAN = (
-    Path(__file__).resolve().parents[1] / "app" / "api" / "plan.py"
-)
+_API_PLAN = Path(__file__).resolve().parents[1] / "app" / "api" / "plan.py"
 
 
 def _session(plan, sequence_choice=None):
@@ -66,9 +64,7 @@ def test_turn_heal_skips_engine_keep_both(monkeypatch):
     monkeypatch.setattr(plan_api, "_reseat_arrival_hotel_after_intercity", _reseat)
     for choice in ("keep", "both"):
         calls.clear()
-        asyncio.run(
-            _heal_intercity_at_turn(_session(object(), choice), object())
-        )
+        asyncio.run(_heal_intercity_at_turn(_session(object(), choice), object()))
         assert calls == [], f"engine copy choice={choice} must not heal"
 
 
@@ -95,7 +91,7 @@ def test_turn_heal_wired_at_all_fresh_plan_exits():
     """源码门：6 个新盘出站口接线不回潮 + 助手守卫在位 + 死代码清零。"""
     raw = io.open(_API_PLAN, "rb").read().decode("utf-8")
     nl = "\r\n" if "\r\n" in raw else "\n"
-    assert raw.count("await _heal_intercity_at_turn(session, agent)")  == 7
+    assert raw.count("await _heal_intercity_at_turn(session, agent)") == 7
     assert raw.count("async def _heal_intercity_at_turn(") == 1
     # GET 读闸同款守卫（keep/both 引擎盘跳过）在助手内
     helper_src = raw.split("async def _heal_intercity_at_turn")[1].split("async def")[0]

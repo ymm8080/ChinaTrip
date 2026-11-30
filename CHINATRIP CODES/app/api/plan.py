@@ -1206,9 +1206,7 @@ def _reseat_arrival_hotel_after_intercity(
     return notes
 
 
-async def _heal_intercity_at_turn(
-    session: PlanSession, agent: PlanningAgent
-) -> None:
+async def _heal_intercity_at_turn(session: PlanSession, agent: PlanningAgent) -> None:
     """R72 出站口接线（2026-11-30 治本收口）：新生成/重排盘的回合出站
     也走 R57 城际傍晚自愈 + 到达酒店重座——此前只有 GET 读闸与改乘/
     班次两个显式操作口有这条链，聊天首答（start/确认轮/换局/主车道）
