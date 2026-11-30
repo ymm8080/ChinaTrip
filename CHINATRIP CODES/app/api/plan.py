@@ -2803,16 +2803,6 @@ def _site_names_en_payload(session) -> dict[str, str]:
 
 
 def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True) -> dict:
-    # R57c 续：读路径最终组装前再清一次 board-day 打车段——R58b 实测回灌
-    # （_restore_measured_legs / refresh 实测）发生在 annotate 之后，会把
-    # 打车段写回（实录 hotel-morning-d2 0.98km）。守卫与 annotate 侧相同
-    # （board 日 + 去程链在场），幂等。
-    if getattr(session, "plan", None) is not None:
-        from app.services.itinerary.legs import (
-            _scrub_board_day_taxi_fields as _scrub_bdt,
-        )
-
-        _scrub_bdt(session.plan)
     """Shared response envelope for message + sites/confirm turns."""
     if _site_list_round_open(session) and session.history:
         _q = (
@@ -2912,7 +2902,18 @@ def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True) -
         )
         # R41e/R41h-b：自由餐卡就近推荐只落出站副本（不动会话盘），所有
         # 出站口（GET/start/turn）统一走 _with_free_meal_fill。
-        body["plan"] = _with_free_meal_fill(_resp_plan, session)
+        if alternatives:
+            body["plan"] = _with_free_meal_fill(_resp_plan, session)
+        else:
+            body["plan"] = _with_gap_bridges(_strip_untimed_items(session.plan))
+        # R57c 续：出站副本组装后再清 board-day 打车段——R41h-b 填充管线
+        # 尾部全量 annotate 会把打车段重算回来（实录 hotel-morning-d2
+        # 0.98km），必须在副本交付前清（守卫与 annotate 侧同口径）。
+        from app.services.itinerary.legs import (
+            _scrub_board_day_taxi_fields as _scrub_bdt,
+        )
+
+        _scrub_bdt(body["plan"])
         body["violations"] = current_violations(session)
     if change is not None:
         body["change"] = change
