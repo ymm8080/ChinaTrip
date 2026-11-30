@@ -700,6 +700,190 @@ async def start_plan_from_itinerary(
     return body
 
 
+def _resync_engine_shuttle_timetable(session: PlanSession) -> list[str]:
+    """R66 班次表重对齐读闸（2026-11-30 用户实录 Day8 四时刻矛盾：晨卡
+    07:45 出发、打车行 08:15、去程卡面 09:00-10:38、明细/班次 chips 却按
+    时刻表报「发车 09:30、到站 11:08」，景点 10:38 开游比班车到站早半小时）。
+
+    根因：编辑游标能把引擎去程卡（access-out-*）的 start 挪离班次表网格
+    （真实时刻表里没有那班车），也能把景点开游挪离班车到站（solver 语义
+    是 visit_start==arrival，shadow 断言钉住）——卡面与明细从此各说各话，
+    全链没有一道闸把它拉回真实班次。此闸=两步类级吸附：①漂离网格的去程
+    卡吸回班次表（chosen_depart 用户权威优先（铁律 19），否则取 ≥start 的
+    下一班，08:30 首班地板同 C-08），②景点开游钳到班车到站；两步都按
+    漂移量整段平移「晨卡+去程卡+景点+其后当日非钉卡」——间隔全保，夜卡
+    是收尾锚（R21）不顺延也不重叠。幂等：两步各自零漂移即零变化；钉住
+    卡、无班次表盘面一律不碰。
+    """
+    plan = session.plan
+    if plan is None:
+        return []
+    from app.services.agent.hotel_stays import (
+        is_hotel_morning,
+        is_hotel_night,
+    )
+    from app.services.itinerary import VisitItem
+    from app.services.trip_solver.assembly.materialize import (
+        OUTBOUND_CARD_PREFIX,
+    )
+    from app.services.trip_solver.model.c05_c08 import (
+        DEFAULT_FIRST_SHUTTLE_MIN,
+    )
+
+    def _hm(raw):
+        try:
+            hh, mm = str(raw).split(":")[:2]
+            return int(hh) * 60 + int(mm)
+        except (TypeError, ValueError):
+            return None
+
+    def _mins(item):
+        st = item.start_time
+        return None if st is None else st.hour * 60 + st.minute
+
+    def _bump(item, delta):
+        if delta and item.start_time is not None:
+            m = max(0, item.start_time.hour * 60 + item.start_time.minute + delta)
+            item.start_time = time(m // 60, m % 60)
+        if delta and item.end_time is not None:
+            m = max(0, item.end_time.hour * 60 + item.end_time.minute + delta)
+            item.end_time = time(m // 60, m % 60)
+
+    notes: list[str] = []
+    for _round in range(3):
+        fix_day = None
+        fix_out = None
+        fix_site = None
+        delta = 0
+        start_min = None
+        for day in plan.days:
+            for item in day.items or []:
+                if (
+                    not (
+                        isinstance(item, VisitItem)
+                        and str(item.item_id or "").startswith(OUTBOUND_CARD_PREFIX)
+                    )
+                    or item.start_time is None
+                ):
+                    continue
+                if getattr(item, "pinned", False):
+                    continue
+                site_id = str(item.item_id or "")[len(OUTBOUND_CARD_PREFIX) :]
+                site = next(
+                    (
+                        i
+                        for i in day.items or []
+                        if isinstance(i, VisitItem) and i.item_id == site_id
+                    ),
+                    None,
+                )
+                if site is None or getattr(site, "pinned", False):
+                    continue
+                raw_times = list(
+                    getattr(site, "access_depart_times", None)
+                    or (site.next_leg_detail or {}).get("departures")
+                    or []
+                )
+                table = {m for m in (_hm(r) for r in raw_times) if m is not None}
+                if not table:
+                    continue  # 无班次表=无网格可言，不碰
+                chosen = _hm(getattr(site, "access_chosen_depart", None))
+                if chosen is not None and chosen in table:
+                    grid = {chosen}  # R19：用户点选班次=唯一权威
+                else:
+                    grid = {m for m in table if m >= DEFAULT_FIRST_SHUTTLE_MIN} or set(
+                        table
+                    )  # 地板滤空回全表（C-08 fail-open 同款）
+                start_min = item.start_time.hour * 60 + item.start_time.minute
+                ride0 = int(getattr(site, "access_ride_minutes", 0) or 0)
+                last0 = int(getattr(site, "access_last_mile_minutes", 0) or 0)
+                site_min0 = _mins(site)
+                if (
+                    start_min in grid
+                    and site_min0 is not None
+                    and site_min0 == start_min + ride0 + last0
+                ):
+                    continue  # ①②均无漂移：幂等零变化
+                if chosen is not None and chosen in table:
+                    target_min = chosen
+                else:
+                    target_min = min(
+                        (m for m in grid if m >= start_min), default=min(grid)
+                    )
+                fix_day = day
+                fix_out = item
+                fix_site = site
+                delta = target_min - start_min
+                break
+            if fix_out is not None:
+                break
+        if fix_out is None:
+            break
+        # ①班次吸附：晨卡（随班次，同 R13q 语义）+ 去程卡 + 景点 + 其后当日
+        # 非钉卡整段平移；夜卡是收尾锚（R21），不顺延（尾段远早于夜卡）。
+        _bump(fix_out, delta)
+        for it in fix_day.items or []:
+            if (
+                not isinstance(it, VisitItem)
+                or it is fix_out
+                or it.start_time is None
+                or getattr(it, "pinned", False)
+                or is_hotel_night(it)
+            ):
+                continue
+            m = it.start_time.hour * 60 + it.start_time.minute
+            if m >= start_min or is_hotel_morning(it):
+                _bump(it, delta)
+        # ②到站开游：景点开游钳到「发车+车程+落客步行」（solver 语义），
+        # 其后尾段同量平移保间隔。
+        ride = int(getattr(fix_site, "access_ride_minutes", 0) or 0)
+        last = int(getattr(fix_site, "access_last_mile_minutes", 0) or 0)
+        arrival = (start_min + delta) + ride + last
+        site_min = _mins(fix_site)
+        if site_min is not None and site_min != arrival:
+            extra = arrival - site_min
+            _bump(fix_site, extra)
+            anchor = site_min
+            for it in fix_day.items or []:
+                if (
+                    not isinstance(it, VisitItem)
+                    or it is fix_out
+                    or it is fix_site
+                    or it.start_time is None
+                    or getattr(it, "pinned", False)
+                    or is_hotel_night(it)
+                    or is_hotel_morning(it)
+                ):
+                    continue
+                m = it.start_time.hour * 60 + it.start_time.minute
+                if m >= anchor:
+                    _bump(it, extra)
+        notes.append(
+            L(
+                "第%d天 去程班次重对齐：%02d:%02d 不在班次表，已改乘"
+                " %02d:%02d 并联动重排当天"
+                % (
+                    fix_day.day,
+                    start_min // 60,
+                    start_min % 60,
+                    (start_min + delta) // 60,
+                    (start_min + delta) % 60,
+                ),
+                "Day %d: outbound resynced to the %02d:%02d bus (%02d:%02d"
+                " is not in the timetable); the day was re-sequenced"
+                % (
+                    fix_day.day,
+                    (start_min + delta) // 60,
+                    (start_min + delta) % 60,
+                    start_min // 60,
+                    start_min % 60,
+                ),
+            )
+        )
+        plan = session.plan  # 盘面已就地改写，下一轮复查其余天
+    return notes
+
+
 async def _heal_intercity_evening_stubs(
     session: PlanSession, agent: PlanningAgent
 ) -> list[str]:
@@ -1047,6 +1231,10 @@ async def get_plan_session(
             logger.warning(
                 "plan/session %s intercity-hotel-reseat: %s", session_id, note
             )
+    # R66 班次表重对齐读闸（2026-11-30 Day8 实录：去程卡漂离班次表网格后
+    # 卡面与明细各说各话）：打开即吸附回真实班次（幂等；网格上/钉住/无表不动）。
+    for note in _resync_engine_shuttle_timetable(session):
+        logger.warning("plan/session %s shuttle-resync: %s", session_id, note)
 
     # 腿间隔读闸（2026-11-03 Day2 大明宫→城墙 15:00 零车程事故）：
     # 11-02 前旧兜底产物带腿重排自愈，钉/餐不动，装不下留空披露。
