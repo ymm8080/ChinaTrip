@@ -836,7 +836,7 @@ def _day_has_live_early_anchor(dp: DayPlan) -> bool:
 
 
 def _stale_early_morning(card: VisitItem, dp: DayPlan, cur_end: int, end: int) -> bool:
-    """占位晨卡上「早于日始、又没有锚撑着」的时刻 = 旧锚残值，允许后移。
+    """晨卡（占位或已验证）上「早于日始、又没有锚撑着」的时刻 = 旧锚残值，允许后移。
 
     2026-11-22 用户实录「D5 晨卡时刻仍是 05:15（慕田峪远郊锚，reanchor 只
     回拨不后移）」：05:15 = 「08:30 班车 − 西安酒店→前门打车 195 分」，是按
@@ -848,13 +848,18 @@ def _stale_early_morning(card: VisitItem, dp: DayPlan, cur_end: int, end: int) -
     兜——06:27 = 「07:27 升旗 − 30 − 30」，升旗卡被移除后首站变故宫
     09:00，残值永挂（06:57 出发 + 33 分车程 = 07:30 到场空等 90 分钟）。
     景点日放行过用户权威三闸 + 活锚检查（`_day_has_live_early_anchor`）：
-      ① 系统占位卡（用户验证过的真实酒店一律不动）；
+      ① 占位卡或已验证酒店卡皆放行（2026-11-30 二拍 用户拍板：残值时刻
+         复位扩大到已验证酒店——只动时刻，身份/名称/坐标永不动）；
       ② 现时刻早于日始 08:30，且重算窗口更晚；
       ③ 卡未钉住（pinned）、未 depart_locked（用户改过离店时刻）、
          未 access_chosen_depart（点选过班次）；
       ④ 当天确无活锚（转场件 / 早于 09:00 的场次 / 点选班次 / 引擎接驳卡）。
     """
-    if not _hotel_placeholder(card) or end <= cur_end:
+    # ① 拍板续（2026-11-30 二拍）：占位卡与已验证酒店卡皆放行——残值
+    #    时刻复位只动时刻；身份/名称/坐标永不动（sync_stay_cities 契约
+    #    不变）。已验证卡按真实坐标重算：真远郊的诚实早出发由数学保住
+    #    （need 大 → 重算 end 不晚于现值 → 本函数首闸就挡住）。
+    if end <= cur_end:
         return False
     if card.start_time is None:
         return False

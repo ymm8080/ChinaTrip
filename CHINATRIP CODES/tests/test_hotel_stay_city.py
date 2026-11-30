@@ -365,8 +365,10 @@ def test_reanchor_keeps_early_morning_card_that_still_has_an_anchor():
     assert (card.start_time, card.end_time) == (time(7, 59), time(8, 29))
 
 
-def test_reanchor_never_moves_verified_hotel_morning_later():
-    """用户验证过的真实酒店（有坐标）早卡：仍守只回拨不后移。"""
+def test_reanchor_resets_verified_hotel_residual_to_day_start():
+    """已验证酒店早卡的残值时刻同样复位（2026-11-30 用户拍板：残值时刻
+    复位扩大到已验证酒店——只动时刻，身份/名称/坐标永不动；旧契约
+    「验证过的一律不动」由本用例取代）。"""
     from app.services.agent.hotel_stays import reanchor_hotel_mornings
     from app.services.itinerary.models import GeoPoint
 
@@ -391,7 +393,46 @@ def test_reanchor_never_moves_verified_hotel_morning_later():
         ],
     )
     reanchor_hotel_mornings([day])
-    assert (card.start_time, card.end_time) == (time(6, 0), time(6, 30))
+    assert (card.start_time, card.end_time) == (time(8, 30), time(9, 0))
+    assert card.name == "🏨 从酒店出发（某某酒店）"
+    assert card.address == "北京市东城区某路 1 号"
+    assert card.location == GeoPoint(lon=116.41, lat=39.91)
+
+
+def test_reanchor_keeps_verified_far_hotel_early_departure():
+    """真远郊：已验证卡按真实坐标重算——诚实的早出发由数学保住，
+    绝不被抬回日始窗（need 大 → 重算 end 不晚于现值 → 首闸挡住）。"""
+    from app.services.agent.hotel_stays import reanchor_hotel_mornings
+    from app.services.itinerary.models import GeoPoint
+
+    card = VisitItem(
+        item_id="hotel-morning-d2",
+        name="🏨 从酒店出发（怀柔某某酒店）",
+        category="hotel",
+        city="北京",
+        day=2,
+        start_time=time(7, 0),
+        end_time=time(7, 30),
+        duration_minutes=30,
+        address="北京市怀柔区某路 1 号",
+        location=GeoPoint(lon=116.39, lat=40.3),
+    )
+    sight = VisitItem(
+        item_id="v2",
+        name="慕田峪长城",
+        category="nature",
+        city="北京",
+        day=2,
+        duration_minutes=180,
+        location=GeoPoint(lon=116.57, lat=40.43),
+        start_time=time(8, 30),
+        end_time=time(11, 30),
+    )
+    day = DayPlan(day=2, base_city="北京", items=[card, sight])
+    reanchor_hotel_mornings([day])
+    assert card.start_time is not None
+    assert card.start_time < time(8, 30)
+    assert card.end_time is not None and card.end_time > card.start_time
 
 
 def test_sync_stay_cities_keeps_verified_hotel_and_is_idempotent():

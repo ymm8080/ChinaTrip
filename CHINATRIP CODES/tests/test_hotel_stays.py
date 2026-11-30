@@ -704,8 +704,10 @@ def test_reanchor_morning_pulls_back_for_far_hotel_only_earlier():
     day = DayPlan(day=2, base_city="西安", items=[card, visit])
     reanchor_hotel_mornings([day])
     assert (card.start_time, card.end_time) == (time(7, 53), time(8, 23))
-    # 只回拨不后移：已更早的卡不动（用户手拖）
+    # 用户手拖/改过的更早卡不动（2026-11-30 二拍起 retime 落 depart_locked；
+    # 残值复位扩大到已验证酒店后，锁是「更早离店」意图的持久标记）
     card.start_time, card.end_time = time(6, 30), time(7, 0)
+    card.depart_locked = True
     reanchor_hotel_mornings([day])
     assert (card.start_time, card.end_time) == (time(6, 30), time(7, 0))
     # keep_ids：本回合被用户改的卡完全不动

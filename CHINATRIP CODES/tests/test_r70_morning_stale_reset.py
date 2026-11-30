@@ -116,9 +116,17 @@ def test_engine_outbound_day_untouched():
     assert dp.items[0].start_time == time(6, 27)
 
 
-def test_verified_hotel_card_untouched():
+def test_verified_hotel_residual_resets_too():
     m = _morning(7)
-    m.poi_id = "poi-real-hotel"  # 用户验证过的真实酒店：一律不动
+    m.poi_id = "poi-real-hotel"  # 已验证酒店：身份不动，残值时刻复位（二拍）
+    dp = _day7(m, _sight("gugong", 7, (9, 0), (11, 30)))
+    reanchor_hotel_mornings([dp])
+    assert (m.start_time, m.end_time) == (time(8, 30), time(9, 0))
+    assert m.poi_id == "poi-real-hotel"
+
+
+def test_verified_hotel_with_depart_locked_untouched():
+    m = _morning(7, poi_id="poi-real-hotel", depart_locked=True)
     dp = _day7(m, _sight("gugong", 7, (9, 0), (11, 30)))
     reanchor_hotel_mornings([dp])
     assert m.start_time == time(6, 27)
