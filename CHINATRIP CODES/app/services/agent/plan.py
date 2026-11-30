@@ -15366,6 +15366,7 @@ def _place_with_flex(
     visit: VisitItem,
     *,
     tolerance: int = _FLEX_TOLERANCE_MINUTES,
+    day1_floor_minutes: int | None = None,
 ) -> tuple[int, int, str] | None:
     """加法路径（拖入备选 / 空档补点）的兜底落位：先原时长，再按
     2026-11-16 拍板「时长收缩 + ≤30 分钟容忍，从硬锚倒排」。
@@ -15397,6 +15398,11 @@ def _place_with_flex(
     hours_by_poi = {h.poi_id: h for h in _plan_poi_hours(plan)}
     day_end = 21 * 60 + 30
     floor = _day_fill_floor(day)
+    # R57d：day1 出发时刻地板与主探针同口径——收缩/倒排兜底同样不得把
+    # 新卡排进出发前（实录 M50 经「按下一站硬锚倒排收缩」回到 09:00，
+    # 绕过了主探针的 floor 拒绝）。
+    if day.day == 1 and day1_floor_minutes:
+        floor = max(floor, int(day1_floor_minutes))
 
     def probe(dur: int, wall_list) -> int | None:
         visit.duration_minutes = dur
@@ -17602,7 +17608,12 @@ def _fill_leftover_with_diverse_sights(
                 if start is None:
                     # 2026-11-16 拍板：全时长放不下 → 非强约束景点按档收缩 /
                     # ≤30 分钟容忍，贴硬锚倒排再试（豫园 90→75 卡进 16:30）
-                    flexed = _place_with_flex(plan, day, probe_item)
+                    flexed = _place_with_flex(
+                        plan,
+                        day,
+                        probe_item,
+                        day1_floor_minutes=day1_floor_minutes,
+                    )
                     if flexed is None:
                         continue
                     start, dur, flex_note = flexed
@@ -22640,6 +22651,15 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             )
         except ValueError:
             return []
+        # R57d 续：晨卡显式落在出发时刻——后续填充器的当天起始下限=晨卡尾
+        # （_day_fill_floor），不落位的话出发前的早晨空档会被多样性填充
+        # 占用（实录 M50 09:00 vs 用户 11:00 出发）；卡面「从酒店出发
+        # 11:00」与用户表述一致。
+        for i in day1.items:
+            if isinstance(i, VisitItem) and is_hotel_morning(i):
+                i.start_time = hm
+                i.end_time = hm
+                break
         return [
             L(
                 f"已按你说的 {hm_text} 出发排第 1 天（先到 {target.name}，后续顺延）",
