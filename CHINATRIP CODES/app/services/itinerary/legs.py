@@ -1070,12 +1070,14 @@ def _lift_return_over_placeholders(plan: ItineraryPlan) -> ItineraryPlan:
                 if item is c:
                     break
                 if str(getattr(item, "item_id", "") or "").startswith(
-                    _RESPONSE_RENDER_PREFIXES
+                    RETURN_CARD_PREFIX
                 ):
-                    # R70d（2026-11-30 会话 222e47ff day3 实录）：回城卡/桥卡/打车卡是
-                    # 响应渲染件，明细自成本体——景点与下一站之间夹着真回城卡时，
-                    # 「隐藏同址占位卡上的同一段」不得把它一并清掉（清了班次明细
-                    # 无人补回：R70b 的自愈在 annotate 开头，先于本步）。
+                    # R70d（2026-11-30 会话 222e47ff day3 实录）：回城卡是响应渲染件，
+                    # 明细自成本体——景点与下一站之间夹着真回城卡时，「隐藏同址占位
+                    # 卡上的同一段」不得把它一并清掉（清了班次明细无人补回：R70b 的
+                    # 自愈在 annotate 开头，先于本步）。豁免只给回城卡：桥卡/打车卡在
+                    # 这里被清是下游按卡面时刻重推导的前置，一并豁免会留下过时字段
+                    # （实测打车卡「约 61 分钟 · ¥0」顶掉「约 31 分钟 · ¥38」）。
                     continue
                 item.distance_to_next_km = None
                 item.next_walk_minutes = None

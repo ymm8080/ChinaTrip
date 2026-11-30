@@ -5,7 +5,8 @@
 leg_pairs 给景点的是同址步行对、没有回城链 → _lift_return_over_placeholders
 把回城链挂回景点（正确），再把景点到下一站之间的卡整段清空——区间里夹着
 真回城卡 access-return-*，班次明细被一并清掉且无人补回（R70b 的自愈在
-annotate 开头，先于这一步）。修=该清除循环豁免响应渲染件。
+annotate 开头，先于这一步）。修=该清除循环只豁免回城卡——桥卡/打车卡被这里
+清掉是下游按卡面时刻重推导的前置，不在豁免内。
 """
 
 from datetime import time
@@ -116,3 +117,65 @@ def test_same_venue_placeholder_still_hidden():
     annotate_legs(plan)
     assert lunch.distance_to_next_km is None
     assert lunch.next_leg_mode is None
+
+
+def test_bridge_card_in_range_still_cleared():
+    """豁免只给回城卡：桥卡/打车卡被这一步清掉是下游重推导的前置，不得一并豁免。"""
+    bridge = VisitItem(
+        item_id="leg-bridge-d3-9",
+        name="🚕 乘车前往下一站·约61分钟",
+        category="transfer",
+        city="北京",
+        day=3,
+        synthetic=True,
+        start_time=time(16, 21),
+        end_time=time(16, 35),
+        distance_to_next_km=1.0,
+        next_leg_mode="taxi",
+        next_leg_minutes=61,
+        next_walk_minutes=1,
+        next_leg_cost_cny=0,
+        leg_source="estimate",
+    )
+    site = _wall()
+    plan = _plan([site, _lunch_placeholder(), bridge, _next_stop()])
+    annotate_legs(plan)
+    assert (site.next_leg_detail or {}).get("direction") == "return"  # 本步确实触发
+    assert bridge.next_leg_minutes is None  # 过时字段照旧被清，交下游重推导
+    assert bridge.next_leg_cost_cny is None
+
+
+def _stored_return_card():
+    """线上存盘形状（会话 222e47ff day3 现状）：回城卡无坐标，明细带 owner_item_id。"""
+    return VisitItem(
+        item_id="access-return-mt",
+        name="回城",
+        category="transfer",
+        city="北京",
+        day=3,
+        synthetic=True,
+        start_time=time(14, 30),
+        end_time=time(16, 8),
+        duration_minutes=98,
+        next_leg_detail={
+            "mode": "access",
+            "direction": "return",
+            "owner_item_id": "mt",
+            "depart_time": "14:30",
+            "departures": ["14:30", "15:30", "16:30"],
+        },
+    )
+
+
+def test_stored_return_card_behind_read_path_lunch_survives_full_annotate():
+    """线上实录（会话 222e47ff day3 响应副本）：存盘里没有午饭，但读盘路径给远郊
+    景点补了一张同址占位午饭，夹在景点与引擎落盘回城卡之间——原码正是在这个
+    形状下把回城卡明细清空（没有这张午饭时景点能直接配到下一站，不触发）。
+    """
+    card = _stored_return_card()
+    plan = _plan([_wall(), _lunch_placeholder(), card, _next_stop()])
+    annotate_legs(plan)
+    det = card.next_leg_detail or {}
+    assert det.get("direction") == "return"
+    assert det.get("departures") == DEPS
+    assert det.get("owner_item_id") == "mt"
