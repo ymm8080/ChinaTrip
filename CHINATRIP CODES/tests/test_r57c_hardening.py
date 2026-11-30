@@ -7,7 +7,7 @@
 - C-7 /h5 静态响应 Cache-Control: no-cache（tip 已由并行会话提交，本测钉住）。
 - C-4 手动改乘守卫/回改归并行 63ed61b4（其自带 3 测），此处不重复。
 """
-from datetime import time
+
 
 from fastapi.testclient import TestClient
 
@@ -16,7 +16,6 @@ from app.services.itinerary import (
     DayPlan,
     GeoPoint,
     ItineraryPlan,
-    TransferItem,
     VisitItem,
 )
 from app.services.itinerary.legs import _scrub_board_day_taxi_fields
