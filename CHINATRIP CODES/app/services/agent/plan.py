@@ -36094,6 +36094,10 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         if mode not in ("train", "flight"):
             raise ValueError("mode_not_supported")
         date = _leg_date_iso(session.start_date or plan.start_date, transfer.day)
+        # R57i（2026-11-29 用户令「城市交通腿放在下午/晚上到达」）：手动改乘
+        # 同走午后窗（12:00-21:00，mock 取 17:00 班）——与自愈口径一致，
+        # 改出的 MU1002 17:00 不会再被 GET 自愈翻回早晨。
+        preferred_window = (time(12, 0), time(21, 0))
         if mode == "flight":
             new_item = await build_flight_transfer_item(
                 self._flights,
@@ -36103,7 +36107,20 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 day=transfer.day,
                 seq=transfer.seq,
                 item_id=item_id,
+                preferred_window=preferred_window,
             )
+            if new_item is None:
+                # R57i：政策窗无班不阻塞显式改乘——回退全天最早班（用户显式
+                # 操作优先于时间政策；唯一 09:00 班也照改）。
+                new_item = await build_flight_transfer_item(
+                    self._flights,
+                    from_city=transfer.from_city,
+                    to_city=transfer.to_city,
+                    date=date,
+                    day=transfer.day,
+                    seq=transfer.seq,
+                    item_id=item_id,
+                )
             if new_item is None:
                 raise ValueError("no_flight_found")
         else:
@@ -36115,10 +36132,80 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 day=transfer.day,
                 seq=transfer.seq,
                 item_id=item_id,
+                preferred_window=preferred_window,
             )
             if new_item is None:
+                # R57i：政策窗无班回退全天最早班（同 flight 分支口径）。
+                new_item = await build_transfer_item(
+                    self._trains,
+                    from_city=transfer.from_city,
+                    to_city=transfer.to_city,
+                    date=date,
+                    day=transfer.day,
+                    seq=transfer.seq,
+                    item_id=item_id,
+                )
+            if new_item is None:
                 raise ValueError("no_train_found")
-        return self._apply_transfer_schedule(
+        # R56d 守卫镜像（「傍晚到达为主，钉住冲突回早班」）：新到达早于目的
+        # 地当日钉住景点 → 改选最早上午班（08:00-12:00 窗）；无上午班/仍冲突
+        # → 照选并披露，绝不阻塞用户显式操作。
+        day_plan = next((d for d in plan.days if d.day == transfer.day), None)
+        to_norm = _normalize_city(transfer.to_city)
+
+        def _pins_conflict(item):
+            if day_plan is None or item is None or item.end_time is None:
+                return False
+            return any(
+                isinstance(i, VisitItem)
+                and getattr(i, "pinned", False)
+                and i.start_time is not None
+                and _normalize_city(getattr(i, "city", "") or "") == to_norm
+                and i.start_time < item.end_time
+                for i in (day_plan.items or [])
+            )
+
+        guard_note = None
+        if _pins_conflict(new_item) and new_item.start_time >= time(12, 0):
+            alt = None
+            if mode == "flight":
+                alt = await build_flight_transfer_item(
+                    self._flights,
+                    from_city=transfer.from_city,
+                    to_city=transfer.to_city,
+                    date=date,
+                    day=transfer.day,
+                    seq=transfer.seq,
+                    item_id=item_id,
+                    preferred_window=(time(8, 0), time(12, 0)),
+                )
+            else:
+                alt = await build_transfer_item(
+                    self._trains,
+                    from_city=transfer.from_city,
+                    to_city=transfer.to_city,
+                    date=date,
+                    day=transfer.day,
+                    seq=transfer.seq,
+                    item_id=item_id,
+                    preferred_window=(time(8, 0), time(12, 0)),
+                )
+            if alt is not None and not _pins_conflict(alt):
+                new_item = alt
+                guard_note = L(
+                    f"与当日钉住景点冲突，已改选最早上午班"
+                    f"（{alt.flight_no or alt.train_no}）",
+                    "Conflicts with a same-day pinned sight; switched to "
+                    "the earliest morning option",
+                )
+            else:
+                guard_note = L(
+                    "与当日钉住景点冲突，未能避开——请手动调整时间",
+                    "Conflicts with a same-day pinned sight; could not be "
+                    "avoided — please adjust the time manually",
+                )
+
+        report, summary, chain_notes = self._apply_transfer_schedule(
             session,
             item_id,
             mode=mode,
@@ -36128,6 +36215,9 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             train_no=new_item.train_no,
             flight_no=new_item.flight_no,
         )
+        if guard_note is not None:
+            chain_notes.append(guard_note)
+        return report, summary, chain_notes
 
     async def set_transfer_number(
         self,
