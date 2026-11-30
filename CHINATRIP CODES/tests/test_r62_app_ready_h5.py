@@ -183,3 +183,18 @@ def test_sw_bumped_with_changelog():
     assert m and int(m.group(1)) >= 181  # 下限守门：并行会话继续 bump 不误红
     # v179 / v180 被并行轮先用（打车段去重 / 餐卡美团 URI），本轮顺延 v181
     assert "// v181 2026-11-29: 个人主页「出行 App 注册流水线」" in txt
+
+
+def test_connectivity_hint_wiring():
+    """来华上网 / 手机号提示：按出行人号码归属渲染，文案只来自后端目录。"""
+    mod = _module(_html())
+    assert "function arConnectivityKey(t) {" in mod
+    assert "function arConnectivityHtml(t) {" in mod
+    # 与后端 connectivity_key 同口径：带不带「+」都认，四地之外算 other
+    assert 'return /^\\+?(86|852|853|886)/.test(phone) ? "ok" : "other";' in mod
+    # 文案不落 H5：取自后端目录的 connectivity（中文由后端按语言下发）
+    assert "AR.catalog.connectivity" in mod
+    assert 'data-ar="connectivity"' in mod
+    # 挂在就绪进度行之后
+    render = mod[mod.index("function arRender() {") :]
+    assert "+ arConnectivityHtml(t);" in render

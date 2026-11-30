@@ -454,6 +454,70 @@ AUTOMATION_REASON = (
     "profile, opens the official sign-up page and records the result.",
 )
 
+# 来华上网 / 手机号提示：按出行人手机号归属选一种，文案随目录下发（H5 不落中文）。
+# 依据：12306 注册页区号下拉只有 +86/+852/+853/+886（2026-11-29 实测）；旅行 eSIM
+# 只有流量，且须出发前装好（苹果官方：在中国大陆境内装不了非大陆运营商的 eSIM）。
+_ROAMING_LINES: tuple[tuple[str, str], ...] = (
+    (
+        "短途：出发前装好中国数据 eSIM（只有流量），保留本国 SIM 收短信验证码。",
+        "Short trip: install a China data eSIM before you fly (data only) and keep "
+        "your home SIM for SMS codes.",
+    ),
+    (
+        "火车票直接在 Trip.com 买，不需要 12306 账号。",
+        "Buy train tickets on Trip.com - no 12306 account needed.",
+    ),
+    (
+        "要用 12306 或美团：凭护照在机场办一张 +86 实体卡，或用香港号码（+852）。",
+        "For 12306 or Meituan: buy a +86 SIM at the airport with your passport, or "
+        "use a Hong Kong (+852) number.",
+    ),
+)
+
+CONNECTIVITY: dict[str, dict[str, Any]] = {
+    "ok": {
+        "title": (
+            "你的号码属于中国大陆或港澳台，可以直接注册 12306，不用另办手机卡。",
+            "Your number is from mainland China, HK, Macao or Taiwan, so 12306 "
+            "sign-up is open to you - no extra SIM needed.",
+        ),
+        "lines": (),
+    },
+    "other": {
+        "title": (
+            "你的号码注册不了 12306（只收 +86 / +852 / +853 / +886）。",
+            "Your number cannot sign up for 12306 (it only takes "
+            "+86 / +852 / +853 / +886).",
+        ),
+        "lines": _ROAMING_LINES,
+    },
+    "none": {
+        "title": (
+            "还没有填手机号：除非是 +86 等四地号码，否则注册不了 12306。",
+            "No phone number yet: unless it is a +86 / +852 / +853 / +886 number, "
+            "12306 sign-up will not work.",
+        ),
+        "lines": _ROAMING_LINES,
+    },
+}
+
+
+def connectivity_key(phone_masked: str | None) -> str:
+    """与前端 arConnectivityKey 同口径：未填=none；四地号码=ok；其余=other。"""
+    digits = (phone_masked or "").replace(" ", "")
+    if not digits:
+        return "none"
+    return (
+        "ok" if digits.lstrip("+").startswith(("86", "852", "853", "886")) else "other"
+    )
+
+
+def connectivity_payload() -> dict[str, Any]:
+    return {
+        key: {"title": L(*item["title"]), "lines": [L(*line) for line in item["lines"]]}
+        for key, item in CONNECTIVITY.items()
+    }
+
 
 def localize_app(app: dict[str, Any]) -> dict[str, Any]:
     """目录条目出参：只发用户需要的事实，``evidence``（取证备注）不出站。"""
@@ -483,6 +547,7 @@ def catalog_payload() -> dict[str, Any]:
         "apps": [localize_app(app) for app in APPS],
         "statuses": list(STATUSES),
         "automation": {"supported": False, "reason": L(*AUTOMATION_REASON)},
+        "connectivity": connectivity_payload(),
     }
 
 

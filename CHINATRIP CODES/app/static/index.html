@@ -7391,6 +7391,25 @@ function arTile(t, app) {
   return tile;
 }
 
+// 来华上网 / 手机号提示：按出行人号码归属选一种（与后端 connectivity_key 同口径）
+function arConnectivityKey(t) {
+  const phone = (t.phone_masked || "").replace(/\s+/g, "");
+  if (!phone) return "none";
+  return /^\+?(86|852|853|886)/.test(phone) ? "ok" : "other";
+}
+
+function arConnectivityHtml(t) {
+  const conn = (AR.catalog && AR.catalog.connectivity) || {};
+  const c = conn[arConnectivityKey(t)];
+  if (!c || !c.title) return "";
+  let html = '<div class="card" data-ar="connectivity" style="margin-top:6px"><b>' + esc(c.title) + "</b>";
+  if (c.lines && c.lines.length) {
+    html += '<ul style="margin:6px 0 0;padding-left:18px">' +
+      c.lines.map(line => '<li style="margin:2px 0">' + esc(line) + "</li>").join("") + "</ul>";
+  }
+  return html + "</div>";
+}
+
 function arRender() {
   const grid = document.getElementById("arGrid");
   const prog = document.getElementById("arProgress");
@@ -7417,7 +7436,7 @@ function arRender() {
   prog.innerHTML = head + '<div class="row" style="gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px"><b style="font-size:13px">' +
     esc(I18N.tf("me.ar.progress", "就绪进度")) + "</b>" +
     '<span class="badge ok">' + esc(I18N.tf("me.ar.coreDone", "必备 {n}/{m} 已就绪").replace("{n}", coreDone).replace("{m}", core.length)) + "</span>" +
-    '<span class="badge">' + esc(I18N.tf("me.ar.allDone", "全部 {n}/{m}").replace("{n}", allDone).replace("{m}", apps.length)) + "</span></div>";
+    '<span class="badge">' + esc(I18N.tf("me.ar.allDone", "全部 {n}/{m}").replace("{n}", allDone).replace("{m}", apps.length)) + "</span></div>" + arConnectivityHtml(t);
   apps.forEach(app => grid.appendChild(arTile(t, app)));
   const sel = document.getElementById("arTraveler");
   if (sel) sel.onchange = () => { AR.sel = sel.value; arRender(); };

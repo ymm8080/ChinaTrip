@@ -15,7 +15,12 @@ from fastapi.testclient import TestClient
 from app.api import travelers as tapi
 from app.main import create_app
 from app.services import travelers as tsvc
-from app.services.app_catalog import APPS, APPS_BY_ID, catalog_payload
+from app.services.app_catalog import (
+    APPS,
+    APPS_BY_ID,
+    catalog_payload,
+    connectivity_key,
+)
 from app.services.lang_ctx import set_lang
 
 client = TestClient(create_app())
@@ -374,3 +379,47 @@ def test_amap_note_states_no_cn_number_needed():
     assert "65 个国家和地区" in amap["note"][0]
     assert "65 countries/regions" in amap["note"][1]
     assert "no +86 needed" in amap["note"][1]
+
+
+def test_catalog_connectivity_payload():
+    """来华上网 / 手机号提示：三种归属（四地号码 / 其他号码 / 未填），中英文齐。"""
+    payload = catalog_payload()
+    conn = payload["connectivity"]
+    assert set(conn) == {"ok", "other", "none"}
+    assert conn["ok"]["lines"] == [] and "12306" in conn["ok"]["title"]
+    assert len(conn["other"]["lines"]) == 3
+    joined = " ".join(conn["other"]["lines"])
+    assert "eSIM" in joined and "Trip.com" in joined and "+86" in joined
+    assert conn["none"]["title"] and len(conn["none"]["lines"]) == 3
+    assert "evidence" not in json.dumps(conn)
+
+
+def test_catalog_connectivity_en_has_no_cjk():
+    """英文提示零中文，且括号配对、句末有标点（文案完整性同目录）。"""
+    import re
+
+    set_lang("en")
+    try:
+        conn = catalog_payload()["connectivity"]
+    finally:
+        set_lang("zh")
+    for key, item in conn.items():
+        texts = [item["title"], *item["lines"]]
+        assert all(t.endswith(".") for t in texts), (key, texts)
+        for text in texts:
+            assert text.count("(") == text.count(")"), (key, text)
+        assert not re.search(r"[\u4e00-\u9fff]", " ".join(texts)), (key, texts)
+
+
+def test_connectivity_key_same_rule_as_frontend():
+    """归属判定与前端 arConnectivityKey 同口径：带不带「+」都认，四地之外算 other。"""
+    assert connectivity_key(None) == "none"
+    assert connectivity_key("") == "none"
+    assert connectivity_key("+861*****00") == "ok"
+    assert connectivity_key("86138****00") == "ok"
+    assert connectivity_key("+852*****00") == "ok"
+    assert connectivity_key("+853*****00") == "ok"
+    assert connectivity_key("+886*****00") == "ok"
+    assert connectivity_key("+1202*****23") == "other"
+    assert connectivity_key("+81*****00") == "other"
+    assert connectivity_key("****") == "other"
