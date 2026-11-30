@@ -819,3 +819,125 @@ def test_avoided_night_cruise_is_not_resurrected_by_deep_scan():
     )
     assert name not in [w.name for w in snap.request.wishes]
     assert name not in [c.name for c in snap.candidates]
+
+
+# --- 城市名归一：西安/西安市 同城两组（2026-11-30 用户实测）-------------------
+
+
+def test_plan_site_names_by_city_merges_shi_suffix_cities():
+    """行程卡城市「西安/西安市」混写（引擎补点卡带库行原文）→ 分组同键合并。"""
+    plan = ItineraryPlan(
+        itinerary_id="it-xian",
+        cities=["西安"],
+        days=[
+            DayPlan(
+                day=1,
+                base_city="西安",
+                items=[
+                    VisitItem(
+                        item_id="v1",
+                        name="秦始皇兵马俑博物馆",
+                        city="西安市",
+                        day=1,
+                        category="sight",
+                    ),
+                    VisitItem(
+                        item_id="v2",
+                        name="大雁塔",
+                        city="西安",
+                        day=1,
+                        category="sight",
+                    ),
+                ],
+            )
+        ],
+    )
+    assert _plan_site_names_by_city(plan) == {"西安": ["秦始皇兵马俑博物馆", "大雁塔"]}
+
+
+def test_site_groups_payload_merges_mixed_city_forms_and_alts_keys():
+    """出站分组按规范城市键合并；备选键带「市」尾（存量会话）也对得上。"""
+    from app.api.plan import _site_groups_payload
+
+    session = PlanSession(
+        session_id="s-xian",
+        device_id="d",
+        cities=["西安"],
+        days=2,
+        pending_sites=["秦始皇兵马俑博物馆", "大雁塔"],
+        site_cities={"秦始皇兵马俑博物馆": "西安市", "大雁塔": "西安"},
+        pending_site_alts={"西安市": ["华清宫"]},
+    )
+    assert _site_groups_payload(session) == [
+        {
+            "city": "西安",
+            "sites": ["秦始皇兵马俑博物馆", "大雁塔"],
+            "alts": ["华清宫"],
+        }
+    ]
+
+
+def test_site_list_alts_keys_are_canonical():
+    """备选键=规范城市形——session.cities 带「市」尾也不裂出新组。"""
+
+    class _ShiPool:
+        ROWS = {
+            "西安市": [
+                {
+                    "name": "华清宫",
+                    "city": "西安市",
+                    "category": "attraction",
+                    "source": "tripadvisor",
+                    "tags": ["lp"],
+                    "_tier": 0,
+                    "rating": 4.8,
+                }
+            ]
+        }
+
+        def top_pois_in_city(self, city, limit=30, *, exclude_food=True):
+            return [dict(r) for r in self.ROWS.get(city, [])][:limit]
+
+    agent = PlanningAgent(StubAdapter([]), poi_details=_ShiPool())
+    session = PlanSession(
+        session_id="s-alts2", device_id="d", cities=["西安市"], days=1
+    )
+    assert agent._site_list_alts(session, {"西安市": ["兵马俑"]}) == {
+        "西安": ["华清宫"]
+    }
+
+
+def test_confirm_card_payload_canonicalizes_mixed_card_cities(monkeypatch):
+    """开轮响应：site_groups 单组、site_cities 值规范形（详情查询键稳定）。"""
+    plan = ItineraryPlan(
+        itinerary_id="it-xian2",
+        cities=["西安"],
+        days=[
+            DayPlan(
+                day=1,
+                base_city="西安",
+                items=[
+                    VisitItem(
+                        item_id="v1",
+                        name="秦始皇兵马俑博物馆",
+                        city="西安市",
+                        day=1,
+                        category="sight",
+                    ),
+                    VisitItem(
+                        item_id="v2",
+                        name="大雁塔",
+                        city="西安",
+                        day=1,
+                        category="sight",
+                    ),
+                ],
+            )
+        ],
+    )
+    client, _made, _agent = _seam_client(monkeypatch, plan=plan)
+    body = start(client, {"cities": ["西安"], "days": 1, "confirm_sites": True}).json()
+    assert body["state"] == "site_confirm", body
+    assert [g["city"] for g in body["site_groups"]] == ["西安"]
+    assert body["site_groups"][0]["sites"] == ["秦始皇兵马俑博物馆", "大雁塔"]
+    assert set(body["site_cities"].values()) == {"西安"}

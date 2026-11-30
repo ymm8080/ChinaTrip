@@ -155,6 +155,7 @@ from app.services.trip_orchestrator.nlu import (
     _restart_named_musts,
     _restart_route_only,
 )
+from app.services.trip_orchestrator.rounds import _canonical_city
 from app.services.weather import daily_weather_text
 from app.services.web_reader import find_urls
 
@@ -1982,7 +1983,7 @@ async def start_plan(
         body["sites"] = session.pending_sites
         body["sites_source"] = session.pending_sites_source
         body["site_cities"] = {
-            n: (getattr(session, "site_cities", None) or {}).get(n, "")
+            n: _canonical_city((getattr(session, "site_cities", None) or {}).get(n, ""))
             for n in _site_card_names(session)
         }
         body["site_kinds"] = {
@@ -2991,9 +2992,12 @@ def _site_groups_payload(session) -> list[dict]:
     备选；城市顺序 = 在行程中首次出现的顺序。"""
     groups: dict[str, list[str]] = {}
     for name in session.pending_sites:
-        city = (getattr(session, "site_cities", None) or {}).get(name) or ""
+        city = _canonical_city((getattr(session, "site_cities", None) or {}).get(name))
         groups.setdefault(city, []).append(name)
-    alts = getattr(session, "pending_site_alts", None) or {}
+    # 备选键同样归一——存量会话/旧写入的键可能带「市」尾，按规范键对上
+    alts: dict[str, list[str]] = {}
+    for key, names in (getattr(session, "pending_site_alts", None) or {}).items():
+        alts.setdefault(_canonical_city(key), []).extend(names)
     return [
         {"city": city, "sites": names, "alts": list(alts.get(city) or [])}
         for city, names in groups.items()
@@ -3036,7 +3040,7 @@ def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True) -
         body["sites"] = session.pending_sites
         body["sites_source"] = session.pending_sites_source
         body["site_cities"] = {
-            n: (getattr(session, "site_cities", None) or {}).get(n, "")
+            n: _canonical_city((getattr(session, "site_cities", None) or {}).get(n, ""))
             for n in _site_card_names(session)
         }
         body["site_kinds"] = {

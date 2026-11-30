@@ -148,15 +148,22 @@ def _is_site_card(item) -> bool:
     return bool(str(item.name or "").strip())
 
 
+def _canonical_city(name: str) -> str:
+    """城市规范形：去尾「市」（与 top_pois_in_city 查询同口径）。行程卡/
+    库行/目的地串混有「西安/西安市」两种书写，清单确认卡按城市分组必须
+    同键合并，否则同城裂成两组（2026-11-30 用户实测西安出两组）。"""
+    return str(name or "").strip().removesuffix("市")
+
+
 def _plan_site_names_by_city(plan) -> dict[str, list[str]]:
-    """行程里的景点卡（按天/时刻顺序）→ 城市 → 景点名（行程序，去重）。"""
+    """行程里的景点卡（按天/时刻顺序）→ 城市（规范形）→ 景点名（行程序，去重）。"""
     groups: dict[str, list[str]] = {}
     for day in plan.days:
         for item in day.items:
             if not _is_site_card(item):
                 continue
             name = str(item.name).strip()
-            names = groups.setdefault(str(getattr(item, "city", "") or ""), [])
+            names = groups.setdefault(_canonical_city(getattr(item, "city", "")), [])
             if name not in names:
                 names.append(name)
     return groups
@@ -370,13 +377,10 @@ class RoundsMixin:
             *(session.avoid_sites or []),
         ]
 
-        def _norm(city: str) -> str:
-            return str(city or "").strip().removesuffix("市")
-
-        planned_cities = {_norm(c) for c in groups}
+        planned_cities = {_canonical_city(c) for c in groups}
         out: dict[str, list[str]] = {}
         for city in session.cities or []:
-            if _norm(city) not in planned_cities:
+            if _canonical_city(city) not in planned_cities:
                 continue
             try:
                 rows = store.top_pois_in_city(city, limit=_SITE_LIST_ALT_POOL) or []
@@ -396,7 +400,7 @@ class RoundsMixin:
                 (head if is_head else rest).append(name)
             picked = (head + rest)[:_SITE_LIST_MAX_ALTS]
             if picked:
-                out[city] = picked
+                out[_canonical_city(city)] = picked
         return out
 
     async def _answer_plan_site_confirm(
