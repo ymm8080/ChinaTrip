@@ -2442,6 +2442,7 @@ def _with_free_meal_fill(plan, session):
     挡出站。所有下发完整行程的出口（GET / start / turn）统一走本助手——
     只接消息回合会让 H5 刷新（GET）看到的盘没有推荐。
     """
+    _resp_final = plan
     try:
         import copy as _copy
         from types import SimpleNamespace as _SN
@@ -2452,10 +2453,22 @@ def _with_free_meal_fill(plan, session):
         )
         # R58b：填充重算（heal 内全量 annotate）不得把实测腿打回直线估算。
         _restore_measured_legs(_resp, _measured_leg_snapshot(plan))
-        return _resp
+        _resp_final = _resp
     except Exception:  # noqa: BLE001 - 推荐失败绝不能挡住出站
         logger.warning("plan: free meal fill on response failed", exc_info=True)
-        return plan
+        _resp_final = plan
+    # R57c-final：board-day 打车段清零——出站副本交付前的最后一道（单点
+    # 覆盖全部走本助手的出站口；实测回灌与 R41h-b 填充管线尾部 annotate
+    # 都发生在上面，scrub 必须在其后）。
+    from app.services.itinerary.legs import (
+        _scrub_board_day_taxi_fields as _scrub_bdt,
+    )
+
+    try:
+        _scrub_bdt(_resp_final)
+    except Exception:
+        logger.warning("plan: board-day taxi scrub failed", exc_info=True)
+    return _resp_final
 
 
 def _plan_for_response(plan):
@@ -2902,20 +2915,10 @@ def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True) -
             if alternatives
             else _with_gap_bridges(_strip_untimed_items(session.plan))
         )
-        # R41e/R41h-b：自由餐卡就近推荐只落出站副本（不动会话盘），所有
-        # 出站口（GET/start/turn）统一走 _with_free_meal_fill。
-        if alternatives:
-            body["plan"] = _with_free_meal_fill(_resp_plan, session)
-        else:
-            body["plan"] = _with_gap_bridges(_strip_untimed_items(session.plan))
-        # R57c 续：出站副本组装后再清 board-day 打车段——R41h-b 填充管线
-        # 尾部全量 annotate 会把打车段重算回来（实录 hotel-morning-d2
-        # 0.98km），必须在副本交付前清（守卫与 annotate 侧同口径）。
-        from app.services.itinerary.legs import (
-            _scrub_board_day_taxi_fields as _scrub_bdt,
-        )
-
-        _scrub_bdt(body["plan"])
+        # R41e/R41h-b + R57c-final：自由餐卡就近推荐与 board-day 打车段
+        # 清零（scrub 收在 _with_free_meal_fill 内、出站副本交付前）——
+        # 所有出站口单点覆盖，fast_turn（alternatives=False）同样生效。
+        body["plan"] = _with_free_meal_fill(_resp_plan, session)
         body["violations"] = current_violations(session)
     if change is not None:
         body["change"] = change

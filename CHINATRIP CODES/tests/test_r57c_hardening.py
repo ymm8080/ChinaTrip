@@ -174,5 +174,13 @@ def test_get_read_path_wires_scrub():
         encoding="utf-8",
     ).read()
     assert "与前端 chainOnOutboundCard 同口径" in legs_src
-    assert '_scrub_bdt(body["plan"])' in api_src
-    assert "_with_free_meal_fill(_resp_plan, session)" in api_src
+    assert "_scrub_bdt(_resp_final)" in api_src
+    assert (
+        'body["plan"] = _with_free_meal_fill(_resp_plan, session)'
+        in api_src
+    )
+    # 无条件填充回归门：条件分支形态不得回潮
+    assert (
+        'if alternatives:\n            body["plan"] = _with_free_meal_fill'
+        not in api_src
+    )
