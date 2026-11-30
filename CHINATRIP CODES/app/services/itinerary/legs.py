@@ -1804,6 +1804,17 @@ def _scrub_board_day_taxi_fields(plan: ItineraryPlan) -> None:
         )
         if not has_board:
             continue
+        # R57c 续：仅当去程接驳链真实在场（access-out-* 明细带 service_name，
+        # 与前端 chainOnOutboundCard 同口径）才清——legacy 盘面（无去程卡、
+        # 晨卡自出整块链）的晨卡打车行仍有消费方，不清。
+        has_out_chain = any(
+            str(getattr(i, "item_id", "") or "").startswith("access-out-")
+            and isinstance(getattr(i, "next_leg_detail", None), dict)
+            and (i.next_leg_detail or {}).get("service_name")
+            for i in day.items
+        )
+        if not has_out_chain:
+            continue
         for item in day.items:
             if str(getattr(item, "item_id", "") or "").startswith("taxi-board-"):
                 continue

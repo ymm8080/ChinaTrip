@@ -2738,6 +2738,16 @@ def _site_names_en_payload(session) -> dict[str, str]:
 
 
 def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True) -> dict:
+    # R57c 续：读路径最终组装前再清一次 board-day 打车段——R58b 实测回灌
+    # （_restore_measured_legs / refresh 实测）发生在 annotate 之后，会把
+    # 打车段写回（实录 hotel-morning-d2 0.98km）。守卫与 annotate 侧相同
+    # （board 日 + 去程链在场），幂等。
+    if getattr(session, "plan", None) is not None:
+        from app.services.itinerary.legs import (
+            _scrub_board_day_taxi_fields as _scrub_bdt,
+        )
+
+        _scrub_bdt(session.plan)
     """Shared response envelope for message + sites/confirm turns."""
     body: dict = {
         "reply": reply,
