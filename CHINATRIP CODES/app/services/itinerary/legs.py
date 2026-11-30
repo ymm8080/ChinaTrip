@@ -466,6 +466,40 @@ def _honor_chosen_return(plan: ItineraryPlan) -> None:
                 )
 
 
+def _heal_return_card_details(plan: ItineraryPlan) -> None:
+    """R70b（2026-11-30）：库存裸回城卡的班次明细自愈。
+
+    回城卡已是响应渲染件（R70b 起全量 annotate 跳清），但历史盘面上被
+    旧 annotate 清成裸卡（明细 None）的卡没人补——明细只挂在被投影景区
+    卡上（direction=return）。按 card_id 后缀找回属站点镜像重建（与
+    attach_return_cards 的 card_detail 同构）；已有明细的卡一律不覆盖
+    （引擎卡/投影卡自己的明细最权威）。幂等。
+    """
+    for day in plan.days:
+        by_id = {
+            str(getattr(i, "item_id", "") or ""): i
+            for i in day.items
+            if isinstance(i, VisitItem)
+        }
+        for item in day.items:
+            if (
+                not isinstance(item, VisitItem)
+                or item.next_leg_detail is not None
+                or not str(getattr(item, "item_id", "") or "").startswith(
+                    RETURN_CARD_PREFIX
+                )
+            ):
+                continue
+            site = by_id.get(str(item.item_id)[len(RETURN_CARD_PREFIX) :])
+            detail = (site.next_leg_detail or {}) if site is not None else {}
+            if detail.get("direction") != "return":
+                continue
+            card_detail = dict(detail)
+            card_detail["owner_item_id"] = site.item_id
+            card_detail["to_city"] = True
+            item.next_leg_detail = card_detail
+
+
 def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> ItineraryPlan:
     """Fill/clear the leg fields of every day in ``plan`` (in place).
 
@@ -479,6 +513,7 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
     _honor_chosen_return(plan)
     # 空餐卡先贴前一站（地址 + 锚点），腿链才能算出「餐 → 下一站」
     resolve_meal_anchors(plan)
+    _heal_return_card_details(plan)  # R70b：库存裸回城卡补明细（幂等）
     for day in plan.days:
         for item in day.items:
             if not isinstance(item, TransferItem):
@@ -1045,7 +1080,14 @@ _BRIDGE_ID_PREFIX = "leg-bridge-"
 # 响应副本合成渲染卡（会话本体恒零这两族）：腿字段自成本体，
 # annotate 的清腿循环对它们豁免。access-return-* 不在其列——引擎日
 # 会话盘里也有回城卡，尾段腿由 annotate 自己推导。
-_RESPONSE_RENDER_PREFIXES = (_BRIDGE_ID_PREFIX, TAXI_BOARD_PREFIX)
+# R70b（2026-11-30）：access-return-* 并入——回城卡的班次明细/尾段腿是
+# attach_return_cards/引擎物化的产物，leg_pairs 不以回城卡成对，全量
+# annotate 清了永远没人补（库存裸卡实录）；响应副本每轮幂等重建不受影响。
+_RESPONSE_RENDER_PREFIXES = (
+    _BRIDGE_ID_PREFIX,
+    TAXI_BOARD_PREFIX,
+    RETURN_CARD_PREFIX,
+)
 
 
 def _clock_minutes(value) -> int | None:
