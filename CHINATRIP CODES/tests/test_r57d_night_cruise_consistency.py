@@ -10,6 +10,7 @@
 - 引擎缝 day1 出发时刻 brief 优先解析（R60 挂账①）：live.py brief-first
   解析 + api start 缝透传 brief（源码门）。
 """
+
 import re
 
 from app.services.agent.plan import (
@@ -110,6 +111,6 @@ def test_engine_seam_day1_start_reads_brief():
         os.path.join(root, "app", "api", "plan.py"),
         encoding="utf-8",
     ).read()
-    assert "for _src in (brief or \"\", preferences or \"\"):" in live_src
-    assert "brief: str = \"\"," in live_src
-    assert "brief=request.brief or \"\"," in api_src
+    assert 'for _src in (brief or "", preferences or ""):' in live_src
+    assert 'brief: str = "",' in live_src
+    assert 'brief=request.brief or "",' in api_src

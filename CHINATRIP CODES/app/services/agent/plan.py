@@ -647,6 +647,7 @@ def _show_night_only(cand: dict) -> bool:
         return True
     return not any(m in hours for m in ("多场", "全天", "日场"))
 
+
 # 夜游/游船体验语素（2026-11-29 上海黄浦江游览案）：名含水上/夜游语素的
 # 观光行=夜游体验本体——库类别漂移（theme_park/attraction，poi_seed 映射
 # 没接住、荐点 merge 不改类别）不改运营形态；「黄浦江游/浦江游览」沿用
