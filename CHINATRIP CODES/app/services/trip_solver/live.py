@@ -1050,10 +1050,10 @@ def snapshot_from_request(
             # R57d 续：词元组单一事实源（itinerary/solver）——三处同口径
             # 不再各抄一份。
             from app.services.itinerary.solver import (
-                night_cruise_signal as _nc_signal,
+                NIGHT_CRUISE_NAME_MARKS as _NC_NAME_MARKS,
             )
             from app.services.itinerary.solver import (
-                NIGHT_CRUISE_NAME_MARKS as _NC_NAME_MARKS,
+                night_cruise_signal as _nc_signal,
             )
 
             for city in city_list:

@@ -28,13 +28,20 @@ TRUTH_TABLE = [
     ("北海公园游船", "", "any", False),
     ("东方明珠码头游览", "", "any", False),
     ("浦江游览", "", "show", False),
-    ("外秦淮河游船（水木秦淮码头）",
-     "周一至周四 16:00-19:00；周五 16:00-20:00；周六至周日 14:00-20:00",
-     "any", True),
+    (
+        "外秦淮河游船（水木秦淮码头）",
+        "周一至周四 16:00-19:00；周五 16:00-20:00；周六至周日 14:00-20:00",
+        "any",
+        True,
+    ),
     ("广州荔枝湾游船", "周一至周日 09:00-19:30", "any", True),
     ("南京玄武湖游船", "周一至周日 09:00-17:30 最晚进入17:00", "any", False),
-    ("富春山居号游船", "周二–周日 14:00–15:00开放；周五–周日 19:00–20:00开放",
-     "any", True),
+    (
+        "富春山居号游船",
+        "周二–周日 14:00–15:00开放；周五–周日 19:00–20:00开放",
+        "any",
+        True,
+    ),
 ]
 
 
@@ -133,6 +140,7 @@ def test_engine_seam_day1_start_reads_brief():
     assert 'brief: str = "",' in live_src
     assert 'brief=request.brief or "",' in api_src
 
+
 def test_night_cruise_pinned_to_hard_evening_window_in_enrich():
     """R60b：夜游/游船行在 enrich 钉硬晚窗 (17:00-21:00)——两江夜游首段
     是日场 11:00-17:00（parse_first_window 取首段），与晚窗交集退化后
@@ -169,7 +177,10 @@ def test_night_cruise_pinned_to_hard_evening_window_in_enrich():
         ),
     ]
     snap = snapshot_from_request(
-        cities=["上海"], days=2, start_date="2026-12-05", musts=[],
+        cities=["上海"],
+        days=2,
+        start_date="2026-12-05",
+        musts=[],
         store=_pool_store(rows),
     )
     enr = enrich(snap)

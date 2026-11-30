@@ -143,26 +143,18 @@ def enrich(
 
         from app.services.itinerary.solver import night_cruise_signal
 
-
-
-        if (cand.best_visit_time or "").lower() != "show" and (
-
-            cand.category or ""
-
-        ) != "entertainment" and night_cruise_signal(
-
-            cand.name,
-
-            cand.opening_hours or "",
-
-            cand.best_visit_time or "",
-
+        if (
+            (cand.best_visit_time or "").lower() != "show"
+            and (cand.category or "") != "entertainment"
+            and night_cruise_signal(
+                cand.name,
+                cand.opening_hours or "",
+                cand.best_visit_time or "",
+            )
         ):
-
             ev_lo, ev_hi = 17 * 60, 21 * 60
 
             if window is not None:
-
                 lo = max(window[0], ev_lo)
 
                 hi = min(window[1], ev_hi)
@@ -176,7 +168,6 @@ def enrich(
                 window = (lo, hi) if lo < hi else (ev_lo, ev_hi)
 
             else:
-
                 window = (ev_lo, ev_hi)
 
             windows[cand.cid] = window
