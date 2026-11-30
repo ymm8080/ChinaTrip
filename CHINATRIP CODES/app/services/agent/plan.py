@@ -647,46 +647,6 @@ def _show_night_only(cand: dict) -> bool:
         return True
     return not any(m in hours for m in ("多场", "全天", "日场"))
 
-
-# 夜游/游船体验语素（2026-11-29 上海黄浦江游览案）：名含水上/夜游语素的
-# 观光行=夜游体验本体——库类别漂移（theme_park/attraction，poi_seed 映射
-# 没接住、荐点 merge 不改类别）不改运营形态；「黄浦江游/浦江游览」沿用
-# _RIVER_CRUISE_TOKENS 词素（十六铺/东方明珠码头两行名里都没有「船」字）。
-_NIGHT_CRUISE_NAME_MARKS = (
-    "游船",
-    "游轮",
-    "游艇",
-    "夜游",
-    "浦江游览",
-    "黄浦江游",
-)
-_NIGHT_CRUISE_HOURS_MARKS = ("夜游", "夜航", "夜场", "夜班船")
-_NIGHT_CRUISE_EVENING_TIME_MARKS = ("18:", "19:", "20:", "21:", "22:", "23:")
-
-
-def _cand_is_night_cruise(cand: dict) -> bool:
-    """夜游/游船体验判定（2026-11-29）：名含水上/夜游语素且带夜档信号。
-    信号分档：名含「夜游」/营业文本含夜游·夜航·夜场段=直认；bvt=evening/
-    night 须再证——hours 空=回填层真值直认，hours 在场须有 ≥18 点时刻
-    佐证（西湖外事游船 bvt=evening 而营业 08:00-17:00 反例不收，仍走
-    常规 sight 梯）。与演出通道互斥（_cand_is_show 优先）。solver 侧
-    同口径判定见 itinerary/solver.is_night_cruise_item。"""
-    if _cand_is_show(cand):
-        return False
-    name = str(cand.get("name") or "")
-    if not any(m in name for m in _NIGHT_CRUISE_NAME_MARKS):
-        return False
-    hours = str(cand.get("opening_hours") or "")
-    if "夜游" in name or any(m in hours for m in _NIGHT_CRUISE_HOURS_MARKS):
-        return True
-    bvt = str(cand.get("best_visit_time") or "").strip().lower()
-    if bvt not in ("evening", "night"):
-        return False
-    if not hours:
-        return True
-    return any(t in hours for t in _NIGHT_CRUISE_EVENING_TIME_MARKS)
-
-
 # 夜游/游船体验语素（2026-11-29 上海黄浦江游览案）：名含水上/夜游语素的
 # 观光行=夜游体验本体——库类别漂移（theme_park/attraction，poi_seed 映射
 # 没接住、荐点 merge 不改类别）不改运营形态；「黄浦江游/浦江游览」沿用

@@ -1837,6 +1837,9 @@ def generate_session_via_trip_solver(
     city_days: Optional[dict] = None,
     origin_days: int = 0,
     preferences: str = "",
+    # R57d：简报原文随缝透传——day1 出发时刻（"LEAVE HOTEL ON 11AM"）解析
+    # 需要 brief 源（R60 闸翻转后 brief 直达引擎缝，preferences 不再折入）。
+    brief: str = "",
     arrival_time: Optional[str] = None,
     departure_time: Optional[str] = None,
     lang: Optional[str] = None,
@@ -1943,21 +1946,24 @@ def generate_session_via_trip_solver(
 
     # R13p（2026-11-22 审计修复）：首日出发时刻（"LEAVE HOTEL ON 11AM"）。
 
-    # legacy start_nlu.start 从 brief/preferences 正则解析 comment_day_start；
+    # R13p（2026-11-22 审计修复）：首日出发时刻（"LEAVE HOTEL ON 11AM"）。
 
-    # 走引擎缝时 brief 非空已被形状闸（seam_plain_shape）退回 legacy，进到这里
-
-    # 的只有 preferences —— 此前不解析，引擎 C-04 地板读不到，静默失效。
-
-    # 复用同一 nlu 函数（零 LLM），与 legacy 口径一致。
+    # R57d（2026-11-30）：R60 闸翻转后 brief 文本直达引擎缝（不再退回
+    # legacy）——day1 出发时刻解析补 brief 源（优先），preferences 兜底，
+    # 与 legacy start_nlu 的 brief/preferences 双源口径一致。复用同一
+    # nlu 函数（零 LLM），解析失败退回无首日约束，绝不拦生成。
 
     day1_start: Optional[str] = None
 
     try:
-        if (preferences or "").strip():
-            from app.services.trip_orchestrator.nlu import _parse_text_day_start
+        from app.services.trip_orchestrator.nlu import _parse_text_day_start
 
-            day1_start = _parse_text_day_start(preferences)
+        for _src in (brief or "", preferences or ""):
+            if not _src.strip():
+                continue
+            day1_start = _parse_text_day_start(_src)
+            if day1_start:
+                break
 
     except Exception:
         day1_start = None  # 解析失败退回无首日约束，绝不拦生成

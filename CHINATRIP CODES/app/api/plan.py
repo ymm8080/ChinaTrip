@@ -1589,6 +1589,8 @@ async def start_plan(
                     # （agent._weather_lookup=api:255 同款 partial）。
                     weather_lookup=partial(daily_weather_text, get_session_factory()),
                     preferences=request.preferences or "",
+                    # R57d：简报原文随缝透传（day1 出发时刻解析需要 brief 源）
+                    brief=request.brief or "",
                     arrival_time=request.arrival_time,
                     departure_time=request.departure_time,
                     arrival_no=ts_arrival_no,
