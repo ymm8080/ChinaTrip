@@ -836,12 +836,24 @@ def _resync_engine_shuttle_timetable(session: PlanSession) -> list[str]:
             if m >= start_min or is_hotel_morning(it):
                 _bump(it, delta)
         # ②到站开游：景点开游钳到「发车+车程+落客步行」（solver 语义），
-        # 其后尾段同量平移保间隔。
+        # 其后尾段同量平移保间隔。同址午餐/桥卡占住 [到站, 开游] 时是餐锚
+        # 系统的有意落位（F-22：到站→同址餐→开游），不是漂移——让位。
         ride = int(getattr(fix_site, "access_ride_minutes", 0) or 0)
         last = int(getattr(fix_site, "access_last_mile_minutes", 0) or 0)
         arrival = (start_min + delta) + ride + last
         site_min = _mins(fix_site)
-        if site_min is not None and site_min != arrival:
+        meal_between = any(
+            isinstance(it, VisitItem)
+            and (it.category or "") == "food"
+            and it is not fix_site
+            and it.start_time is not None
+            and arrival < it.start_time.hour * 60 + it.start_time.minute < site_min
+            for it in fix_day.items or []
+        )
+        moved = bool(delta) or (
+            site_min is not None and site_min != arrival and not meal_between
+        )
+        if site_min is not None and site_min != arrival and not meal_between:
             extra = arrival - site_min
             _bump(fix_site, extra)
             anchor = site_min
@@ -859,6 +871,8 @@ def _resync_engine_shuttle_timetable(session: PlanSession) -> list[str]:
                 m = it.start_time.hour * 60 + it.start_time.minute
                 if m >= anchor:
                     _bump(it, extra)
+        if not moved:
+            continue  # 两步都无实改：不记披露（幂等）
         notes.append(
             L(
                 "第%d天 去程班次重对齐：%02d:%02d 不在班次表，已改乘"

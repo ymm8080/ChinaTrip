@@ -173,6 +173,25 @@ def test_resync_fixes_site_drift_alone():
     assert _resync_engine_shuttle_timetable(session) == []
 
 
+def test_resync_yields_to_same_venue_meal_between():
+    """卡在网格上、景点开游晚于到站，但 [到站,开游] 之间被同址午餐占住
+    ——餐锚系统的有意落位（F-22 到站→同址餐→开游）：让位不拉、零披露。"""
+    _app, session = _unit_session()
+    out, mt, _morning = _drift_like_live(session)
+    out.start_time = dtime(9, 30)
+    out.end_time = dtime(11, 8)
+    mt.start_time = dtime(12, 38)
+    mt.end_time = dtime(16, 38)
+    lunch = next(i for i in session.plan.days[0].items if i.item_id == "meal-lunch-1")
+    lunch.start_time = dtime(11, 30)
+    lunch.end_time = dtime(12, 30)
+    notes = _resync_engine_shuttle_timetable(session)
+    assert notes == []  # 无实改不记披露，也不与餐锚系统打架
+    items = {i.item_id: i for i in session.plan.days[0].items}
+    assert _times(items["mt"]) == ((12, 38), (16, 38))
+    assert _resync_engine_shuttle_timetable(session) == []
+
+
 def test_get_path_resyncs_drifted_outbound_card(monkeypatch):
     import app.services.agent.plan as agent_plan_mod
 
