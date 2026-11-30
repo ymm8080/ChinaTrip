@@ -2468,6 +2468,17 @@ def _with_free_meal_fill(plan, session):
         _scrub_bdt(_resp_final)
     except Exception:
         logger.warning("plan: board-day taxi scrub failed", exc_info=True)
+    # R66：回城投影对账——heal 尾部全量 annotate 会把 attach_return_cards
+    # 清掉的景区卡回城腿行重算回魂（同一回程两行两个口径：链合计 vs 卡面，
+    # 用户实报「回城60公里接驳142分钟」与「15:30回城98分钟」并存）；
+    # fast_turn 不重投影时引擎落卡与腿行同屏同理。scrub 之后同点对账，
+    # 全部出站口单点覆盖。
+    from app.services.itinerary.legs import reconcile_return_projection
+
+    try:
+        reconcile_return_projection(_resp_final)
+    except Exception:
+        logger.warning("plan: return projection reconcile failed", exc_info=True)
     return _resp_final
 
 

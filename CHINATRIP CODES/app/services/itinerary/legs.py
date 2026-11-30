@@ -1269,6 +1269,43 @@ def attach_return_cards(plan: ItineraryPlan) -> ItineraryPlan:
     return out
 
 
+def reconcile_return_projection(plan: ItineraryPlan) -> None:
+    """R66（2026-11-30 用户实报 DAY8「回城 60 公里·接驳 142 分钟」与
+    「15:30 回城 98 分钟」同屏 = DATA CONFLICT）：attach_return_cards
+    投影时已把被投影景区卡的腿行清掉，但出站填充管线（heal 真填进
+    餐厅后的**全量** annotate_legs——plan 里任何一天填进餐厅即触发）
+    会把回城腿行在出站副本上重算回魂——同一回程两行两个口径（链合计
+    142 = 步行+候车+车程+尾段打车 vs 卡面 98 = 步行+车程）同时可见。
+    fast_turn 快路径不重投影时，引擎落盘的 access-return-* 卡与景区
+    卡腿行同屏同理。此对账在 annotate 之后跑：当天已有 access-return-*
+    卡（投影卡或引擎落卡）时，任何非投影条目不再携带可见 return 腿行；
+    next_leg_detail 明细原样保留——投影重建、点选返程班次重排都还要
+    用它（同 attach_return_cards 只清展示行不动明细的契约）。
+    """
+    for day in plan.days:
+        if not any(
+            str(getattr(i, "item_id", "") or "").startswith(RETURN_CARD_PREFIX)
+            for i in day.items
+        ):
+            continue
+        for item in day.items:
+            if str(getattr(item, "item_id", "") or "").startswith(RETURN_CARD_PREFIX):
+                continue
+            if not isinstance(item, VisitItem):
+                continue
+            detail = getattr(item, "next_leg_detail", None)
+            if not isinstance(detail, dict) or detail.get("direction") != "return":
+                continue
+            item.distance_to_next_km = None
+            item.next_walk_minutes = None
+            item.next_leg_mode = None
+            item.next_leg_minutes = None
+            item.next_leg_cost_cny = None
+            item.next_leg_cost_note = None
+            if not getattr(item, "return_hint", None):
+                item.return_hint = _return_hint_text(detail) or None
+
+
 def _attach_engine_outbound_legs(plan: ItineraryPlan) -> None:
     """R13m（2026-11-20 用户令「之前做的默认 SHUTTLE BUS 时刻显示、并且
     可以选择，现在没了，FIX」）：引擎去程接驳卡（access-out-*，R13-#3）
