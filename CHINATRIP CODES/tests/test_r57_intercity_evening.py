@@ -305,7 +305,7 @@ def _full_cd_session():
     session.plan.cities = ["成都"]
     packed = []
     for di in range(1, 4):
-        for k, (h, m) in enumerate(((9, 0), (13, 0), (16, 0)), start=1):
+        for k, (h, m) in enumerate(((9, 0), (11, 30), (14, 0), (16, 30)), start=1):
             base = h * 60 + m
             packed.append(
                 VisitItem(
