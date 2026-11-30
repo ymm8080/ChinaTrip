@@ -1050,10 +1050,7 @@ def snapshot_from_request(
             # R57d 续：词元组单一事实源（itinerary/solver）——三处同口径
             # 不再各抄一份。
             from app.services.itinerary.solver import (
-                NIGHT_CRUISE_EVENING_TIME_MARKS as _NC_EVENING_TIME_MARKS,
-            )
-            from app.services.itinerary.solver import (
-                NIGHT_CRUISE_HOURS_MARKS as _NC_HOURS_MARKS,
+                night_cruise_signal as _nc_signal,
             )
             from app.services.itinerary.solver import (
                 NIGHT_CRUISE_NAME_MARKS as _NC_NAME_MARKS,
@@ -1087,16 +1084,8 @@ def snapshot_from_request(
 
                     bvt = str(row.get("best_visit_time") or "").strip().lower()
 
-                    if "夜游" not in nm and not any(
-                        m in hours for m in _NC_HOURS_MARKS
-                    ):
-                        if bvt not in ("evening", "night"):
-                            continue
-
-                        if hours and not any(
-                            t in hours for t in _NC_EVENING_TIME_MARKS
-                        ):
-                            continue
+                    if not _nc_signal(nm, hours, bvt):
+                        continue
 
                     if nm in _promoted:
                         continue
@@ -1140,15 +1129,8 @@ def snapshot_from_request(
                             continue
                         hours = str(row.get("opening_hours") or "")
                         bvt = str(row.get("best_visit_time") or "").strip().lower()
-                        if "夜游" not in nm and not any(
-                            m in hours for m in _NC_HOURS_MARKS
-                        ):
-                            if bvt not in ("evening", "night"):
-                                continue
-                            if hours and not any(
-                                t in hours for t in _NC_EVENING_TIME_MARKS
-                            ):
-                                continue
+                        if not _nc_signal(nm, hours, bvt):
+                            continue
                         if nm in _cand_names:
                             continue
                         _t = row.get("_tier")

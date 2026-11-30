@@ -28,6 +28,13 @@ TRUTH_TABLE = [
     ("北海公园游船", "", "any", False),
     ("东方明珠码头游览", "", "any", False),
     ("浦江游览", "", "show", False),
+    ("外秦淮河游船（水木秦淮码头）",
+     "周一至周四 16:00-19:00；周五 16:00-20:00；周六至周日 14:00-20:00",
+     "any", True),
+    ("广州荔枝湾游船", "周一至周日 09:00-19:30", "any", True),
+    ("南京玄武湖游船", "周一至周日 09:00-17:30 最晚进入17:00", "any", False),
+    ("富春山居号游船", "周二–周日 14:00–15:00开放；周五–周日 19:00–20:00开放",
+     "any", True),
 ]
 
 
@@ -85,10 +92,13 @@ def test_live_sweep_sources_marks_from_single_source():
         os.path.join(root, "app", "services", "trip_solver", "live.py"),
         encoding="utf-8",
     ).read()
-    assert "NIGHT_CRUISE_NAME_MARKS as _NC_NAME_MARKS" in live_src, (
-        "live sweep must import the shared marks"
+    assert "night_cruise_signal as _nc_signal" in live_src, (
+        "live sweep must call the shared signal"
     )
     assert "_NC_NAME_MARKS = (" not in live_src, "local marks copy crept back"
+    assert 'if "夜游" not in nm' not in live_src, (
+        "replicated night-test logic must not creep back"
+    )
 
 
 def test_marks_single_source_matches_legacy_shape():
@@ -122,3 +132,48 @@ def test_engine_seam_day1_start_reads_brief():
     assert 'for _src in (brief or "", preferences or ""):' in live_src
     assert 'brief: str = "",' in live_src
     assert 'brief=request.brief or "",' in api_src
+
+def test_night_cruise_pinned_to_hard_evening_window_in_enrich():
+    """R60b：夜游/游船行在 enrich 钉硬晚窗 (17:00-21:00)——两江夜游首段
+    是日场 11:00-17:00（parse_first_window 取首段），与晚窗交集退化后
+    回落纯晚窗，不再排 11:00（引擎道实录）；普通日间景点零扰动。"""
+    from test_r60_engine_cruise_wish import _cruise_row, _pool_store
+
+    from app.services.trip_solver.inputs.enrich import enrich
+    from app.services.trip_solver.live import snapshot_from_request
+
+    plains = [
+        {
+            "name": "城市景点%d" % i,
+            "source_poi_id": "p%d" % i,
+            "city": "上海",
+            "category": "sight",
+            "source": "amap",
+            "rating": 4.2,
+            "tags": [],
+            "suggested_duration_min": 90,
+            "opening_hours": "09:00-17:00",
+            "best_visit_time": "any",
+            "location": (121.40 + i * 0.01, 31.22),
+        }
+        for i in range(1, 6)
+    ]
+    rows = plains + [
+        _cruise_row(),  # bvt=evening、hours 空
+        _cruise_row(
+            name="两江夜游",
+            source_poi_id="c2",
+            rating=4.2,
+            opening_hours="周一至周日 11:00-17:00,19:00-21:00",
+            best_visit_time="any",
+        ),
+    ]
+    snap = snapshot_from_request(
+        cities=["上海"], days=2, start_date="2026-12-05", musts=[],
+        store=_pool_store(rows),
+    )
+    enr = enrich(snap)
+    cid = {c.name: c.cid for c in snap.candidates}
+    assert enr.windows[cid["黄浦江游览（东方明珠码头）"]] == (17 * 60, 21 * 60)
+    assert enr.windows[cid["两江夜游"]] == (17 * 60, 21 * 60)
+    assert enr.windows[cid["城市景点1"]] != (17 * 60, 21 * 60)

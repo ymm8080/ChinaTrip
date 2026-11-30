@@ -127,6 +127,60 @@ def enrich(
         caps[cand.cid] = (cap, reason)
         tiers[cand.cid] = duration_tier(cand.suggested_duration_min, cand.category)
 
+        # R60b：夜游/游船行硬晚窗（17:00-21:00）——产品本体是夜航，R20
+
+        # 的 evening 软阶梯会被车程/makespan 罚压过（重庆两江夜游排
+
+        # 11:00、广州珠江夜游排 14:05 实录）。parse_first_window 只取
+
+        # 首段（两江夜游首段=日场 11:00-17:00）——与晚窗交集、交集退化
+
+        # 时回落纯晚窗（真实夜场段都在 19:00-21:00 内）；营业窗与晚窗
+
+        # 不相交=数据冲突，presence=0 → unplaced 诚实披露。演出互斥
+
+        # （bvt=show/entertainment 走 C-11 场次通道自有窗口）。
+
+        from app.services.itinerary.solver import night_cruise_signal
+
+
+
+        if (cand.best_visit_time or "").lower() != "show" and (
+
+            cand.category or ""
+
+        ) != "entertainment" and night_cruise_signal(
+
+            cand.name,
+
+            cand.opening_hours or "",
+
+            cand.best_visit_time or "",
+
+        ):
+
+            ev_lo, ev_hi = 17 * 60, 21 * 60
+
+            if window is not None:
+
+                lo = max(window[0], ev_lo)
+
+                hi = min(window[1], ev_hi)
+
+                # 交集退化（首段与晚窗不重叠，如两江夜游首段=日场）→
+
+                # 回落纯晚窗（真实夜场段都在 19:00-21:00 内）；完全不相
+
+                # 交=数据冲突，presence=0 → unplaced 诚实披露。
+
+                window = (lo, hi) if lo < hi else (ev_lo, ev_hi)
+
+            else:
+
+                window = (ev_lo, ev_hi)
+
+            windows[cand.cid] = window
+
     class _Keyed:
         """Read-only view exposing .key/.lon/.lat for the matrix builder."""
 

@@ -148,23 +148,33 @@ NIGHT_CRUISE_NAME_MARKS = (
 )
 NIGHT_CRUISE_HOURS_MARKS = ("夜游", "夜航", "夜场", "夜班船")
 NIGHT_CRUISE_EVENING_TIME_MARKS = ("18:", "19:", "20:", "21:", "22:", "23:")
+NIGHT_CRUISE_OPEN_EVENING_MARKS = ("19:", "20:", "21:", "22:", "23:")
 
 
 def night_cruise_signal(name: str, opening_hours: str, best_visit_time: str) -> bool:
     """夜游/游船运营形态信号核（无演出互斥——互斥留在各调用侧）：名含
     「夜游」/营业文本含夜游·夜航·夜场·夜班船段=直认；bvt=evening/night
     须再证——hours 空=回填层真值直认，hours 在场须有 ≥18 点时刻佐证
-    （西湖外事游船 bvt=evening 而营业 08:00-17:00 反例不收）。"""
+    （西湖外事游船 bvt=evening 而营业 08:00-17:00 反例不收）。
+    bvt=any 时营业明示晚间运营（收盘 ≥19 点）也收：外秦淮河游船
+    （16:00-19:00/20:00，夫子庙夜航主流产品）案；纯日间船（玄武湖
+    17:30 闭园）不收。"""
     if not any(m in name for m in NIGHT_CRUISE_NAME_MARKS):
         return False
     if "夜游" in name or any(m in opening_hours for m in NIGHT_CRUISE_HOURS_MARKS):
         return True
     bvt = str(best_visit_time or "").strip().lower()
-    if bvt not in ("evening", "night"):
-        return False
-    if not opening_hours:
+    if bvt in ("evening", "night"):
+        if not opening_hours:
+            return True
+        if any(t in opening_hours for t in NIGHT_CRUISE_EVENING_TIME_MARKS):
+            return True
+    # R60b：bvt=any 的船，营业明示晚间运营（收盘 ≥19 点）也算夜航向——
+    # 外秦淮河游船（16:00-19:00/20:00，夫子庙夜航主流产品，bvt=any）案；
+    # 纯日间船（北海公园游船无时段、玄武湖 17:30 闭园）仍不收。
+    if any(t in opening_hours for t in NIGHT_CRUISE_OPEN_EVENING_MARKS):
         return True
-    return any(t in opening_hours for t in NIGHT_CRUISE_EVENING_TIME_MARKS)
+    return False
 
 
 def is_night_cruise_item(item: VisitItem) -> bool:
