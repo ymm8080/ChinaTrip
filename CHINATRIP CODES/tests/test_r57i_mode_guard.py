@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from datetime import time
 
-from app.services.agent.plan import PlanSession, PlanningAgent
+from app.services.agent.plan import PlanningAgent, PlanSession
 from app.services.flights import MockFlightService
 from app.services.itinerary import VisitItem
 from app.services.itinerary.models import DayPlan, ItineraryPlan, TransferItem
@@ -79,7 +79,9 @@ def _session(pin_at):
             DayPlan(
                 day=3,
                 base_city="成都",
-                items=[_visit("v3", 3, "成都", "熊猫基地", time(9, 0), 180, pinned=True)],
+                items=[
+                    _visit("v3", 3, "成都", "熊猫基地", time(9, 0), 180, pinned=True)
+                ],
             ),
         ],
         assumptions=[],
