@@ -793,3 +793,29 @@ def test_typed_do_not_add_never_adds(monkeypatch):
     s = _session_of(client, body["session_id"])
     assert "八达岭长城" not in s.must_visits
     assert s.avoid_sites == []
+
+
+def test_avoided_night_cruise_is_not_resurrected_by_deep_scan():
+    """线上实录（杭州 2 天）：清单里点掉「富春江夜游」后触发重排，行程里它又
+    回来了、还带着「必去」标记。根因=引擎的夜游/游船升格在池内找不到游船行
+    时做池外补扫，补扫不看排除名单，把用户刚排除的游船行当「必去级」候选
+    强行追加。排除判据必须与候选池过滤同口径。"""
+    from app.services.trip_solver.live import snapshot_from_request
+    from tests.test_r60_engine_cruise_wish import (
+        _cruise_row,
+        _plains,
+        _pool_store,
+    )
+
+    name = "黄浦江游览（东方明珠码头）"
+    rows = _plains(n=20) + [_cruise_row()]
+    snap = snapshot_from_request(
+        cities=["上海"],
+        days=2,
+        start_date="2026-12-05",
+        musts=[],
+        store=_pool_store(rows),
+        avoid=[name],
+    )
+    assert name not in [w.name for w in snap.request.wishes]
+    assert name not in [c.name for c in snap.candidates]

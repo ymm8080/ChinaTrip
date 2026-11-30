@@ -1126,6 +1126,11 @@ def snapshot_from_request(
                         if (row.get("category") or "") == "food":
                             continue
                         nm = str(row.get("name") or "")
+                        if any(_name_hits(nm, a) for a in (avoid or [])):
+                            # 用户已排除的名字不得经池外补扫回池（与池过滤同
+                            # 判据）——清单确认轮点掉的游船行曾借此回魂
+                            # （2026-11-30 线上实录，杭州富春江夜游）。
+                            continue
                         if not any(m in nm for m in _NC_NAME_MARKS):
                             continue
                         hours = str(row.get("opening_hours") or "")
