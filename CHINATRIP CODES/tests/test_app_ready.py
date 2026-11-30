@@ -329,3 +329,48 @@ def test_catalog_en_has_no_cjk():
         for a in payload["apps"]
     )
     assert not re.search(r"[\u4e00-\u9fff]", blob), blob
+
+
+def test_catalog_strings_are_well_formed():
+    """文案完整性：括号配对、说明句以句号收尾、无双空格。
+
+    起因：折行脚本曾把 Booking 的英文说明截成「…app (listed in global app
+    needs an overseas Apple ID.」这样的残句，而形状测试与零中文测试都放过了它。
+    """
+    set_lang("en")
+    try:
+        en = catalog_payload()
+    finally:
+        set_lang("zh")
+    zh = catalog_payload()
+    for lang, payload in (("en", en), ("zh", zh)):
+        for app in payload["apps"]:
+            for text in [app["note"], *app["steps"]]:
+                where = (lang, app["id"], text)
+                assert text.count("(") == text.count(")"), where
+                assert text.count("（") == text.count("）"), where
+                assert "  " not in text.strip(), where
+                assert text == text.strip(), where
+            note = app["note"]
+            assert note.endswith("." if lang == "en" else "。"), (lang, app["id"], note)
+
+
+def test_agoda_uses_verification_email_label():
+    """Agoda 官方帮助页的说法是「验证邮件」，不是「验证码」。"""
+    agoda = APPS_BY_ID["agoda"]
+    assert agoda["verify"] == ("email_verify", "password")
+    set_lang("en")
+    try:
+        payload = catalog_payload()
+    finally:
+        set_lang("zh")
+    row = next(a for a in payload["apps"] if a["id"] == "agoda")
+    assert row["verify"][0] == "Verification email"
+
+
+def test_amap_note_states_no_cn_number_needed():
+    """新华网 2026-07-10：AMAP 支持 65 个国家和地区手机号一键登录，游客无需换卡。"""
+    amap = APPS_BY_ID["amap"]
+    assert "65 个国家和地区" in amap["note"][0]
+    assert "65 countries/regions" in amap["note"][1]
+    assert "no +86 needed" in amap["note"][1]

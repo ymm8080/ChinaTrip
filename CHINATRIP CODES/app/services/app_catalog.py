@@ -60,6 +60,7 @@ AUTH_LABELS: dict[str, tuple[str, str]] = {
 
 VERIFY_LABELS: dict[str, tuple[str, str]] = {
     "email_code": ("邮箱验证码", "Email code"),
+    "email_verify": ("邮箱验证邮件", "Verification email"),
     "sms_code": ("短信验证码", "SMS code"),
     "image_captcha": ("图形验证码", "Image CAPTCHA"),
     "password": ("设置密码", "Set a password"),
@@ -130,6 +131,8 @@ APPS: tuple[dict[str, Any], ...] = (
             "auth": "observed 2026-11-29: Sign in/register modal = email / Google "
             "/ Apple / Facebook / WeChat",
             "email_code": "reported (help centre), not submitted first-hand",
+            "partner": "official: trip.com/partners = affiliate program (commission "
+            "links); no public book-on-behalf API found 2026-11-30",
             "ios_cn_store": "observed: iTunes lookup id681752345 country=cn "
             "resultCount=0",
         },
@@ -174,8 +177,8 @@ APPS: tuple[dict[str, Any], ...] = (
             "auth": "observed 2026-11-29: kyfw.12306.cn/otn/regist/init form fields",
             "cn_phone": "observed 2026-11-29: country-code select = "
             "+86/+852/+853/+886 only",
-            "passport_verify": "reported: official notice 外国护照身份核验使用说明 "
-            "(2023-11-23)",
+            "passport_verify": "official: china-railway.com.cn 2023-11-30 (online "
+            "check since 2023-11-28: auto, passport-photo review, or station counter)",
         },
     ),
     _app(
@@ -193,7 +196,7 @@ APPS: tuple[dict[str, Any], ...] = (
         steps=(
             (
                 "安装 AMap（海外商店名 AMap Global，与大陆高德地图是同一个 App）",
-                "地图、路线、公交查询可不登录直接用；打车需手机号登录",
+                "地图、路线、公交查询可不登录直接用；打车用手机号登录（本国号码即可）",
                 "设置 → 语言 → English",
                 "回到本页标记状态",
             ),
@@ -201,20 +204,22 @@ APPS: tuple[dict[str, Any], ...] = (
                 "Install AMap (listed as AMap Global abroad; same app as the "
                 "mainland version)",
                 "Maps, routes and transit work without signing in; taxi needs a "
-                "phone sign-in",
+                "phone sign-in (your home number works)",
                 "Settings → Language → English",
                 "Back here update the status",
             ),
         ),
         note=(
-            "英文版 2025-01 上线；大陆/海外 App Store 均可安装。",
-            "English UI launched Jan 2025; available in both mainland and overseas "
-            "App Stores.",
+            "英文版 2025-01 上线；支持 65 个国家和地区的手机号一键登录，"
+            "无需 +86 号码；打车 2026-07 已上线。",
+            "English UI launched Jan 2025; sign in with phone numbers from 65 "
+            "countries/regions (no +86 needed); taxi-hailing live since Jul 2026.",
         ),
         evidence={
             "ios": "observed: iTunes lookup id461703208 in cn/us/hk, languages EN+ZH",
-            "english": "reported: English version launched 2025-01-21 (news.cn "
-            "2025-01-22)",
+            "english": "official: news.cn 2025-01-22 (English version) and 2026-07-10 "
+            "(AMap Global taxi-hailing; phone sign-in for 65 countries/regions; "
+            "App Store and Google Play)",
         },
     ),
     _app(
@@ -248,8 +253,9 @@ APPS: tuple[dict[str, Any], ...] = (
         ),
         evidence={
             "ios": "observed: iTunes lookup id333206289 in cn/us, languages EN+ZH",
-            "phone": "reported: guides state non-+86 numbers and foreign cards are "
-            "accepted",
+            "phone": "official: alipayplus.com pay-in-the-chinese-mainland (overseas "
+            "users pick the International Version after sign-up; international "
+            "cards supported)",
         },
     ),
     _app(
@@ -282,14 +288,15 @@ APPS: tuple[dict[str, Any], ...] = (
             "大陆 App Store 上的是另一支「Booking.com "
             "缤客」（上海实体）；国际版需海外 Apple ID。",
             "The mainland App Store carries a separate Booking.com app (listed in "
-            "global app needs an overseas Apple ID.",
+            "Chinese); the international version needs an overseas Apple ID.",
         ),
         evidence={
             "consent": "observed 2026-11-29: pipl_consent page before "
             "account.booking.com",
             "ios_cn_store": "observed: iTunes lookup id367003839 country=cn "
             "resultCount=0; id6476483543 present",
-            "email_code": "reported, not submitted first-hand",
+            "email_code": "reported: Booking.com for Business help + user reports "
+            "(email, then an emailed verification code); not submitted first-hand",
         },
     ),
     _app(
@@ -297,7 +304,7 @@ APPS: tuple[dict[str, Any], ...] = (
         name=("Agoda", "Agoda"),
         uses=("hotel", "flight"),
         auth="email",
-        verify=("email_code", "password"),
+        verify=("email_verify", "password"),
         english="full",
         ios="https://apps.apple.com/cn/app/id440676901",
         ios_cn_store=True,
@@ -326,7 +333,8 @@ APPS: tuple[dict[str, Any], ...] = (
         evidence={
             "web": "observed 2026-11-29: agoda.com → agoda.cn (ICP 合字B2-20200051)",
             "ios": "observed: iTunes lookup id440676901 in cn/us",
-            "email_code": "reported, not submitted first-hand",
+            "email_verify": "official help page (search snippet 2026-11-30): sign up "
+            "with email, click Continue, then open the verification email",
         },
     ),
     _app(
@@ -358,7 +366,7 @@ APPS: tuple[dict[str, Any], ...] = (
         ),
         evidence={
             "ios": "observed: iTunes lookup id1362398401 / id554499054 in cn/us",
-            "phone": "reported: guides state international numbers are accepted",
+            "phone": "reported (2026 guides x4): international numbers accepted",
         },
     ),
     _app(
@@ -395,7 +403,9 @@ APPS: tuple[dict[str, Any], ...] = (
             "auth": "observed 2026-11-29: unitivesignup form = mobile, captcha "
             "image, verifycode, password, hidden fingerprint",
             "english": "reported: App Store listing declares EN localization; "
-            "coverage not verified",
+            "coverage not verified (2026 guide: almost entirely Chinese)",
+            "phone": "reported (2026 guide): international numbers work; no Chinese "
+            "ID needed for food delivery",
         },
     ),
     _app(
