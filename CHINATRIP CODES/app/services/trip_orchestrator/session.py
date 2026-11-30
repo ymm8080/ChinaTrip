@@ -149,6 +149,15 @@ class PlanSession(BaseModel):
     # 规划期间建的心愿不再落库——名字 → {source, note, city, dropped}，
     # 保存行程时 materialize_wish_rows 按它物化成正式行。
     wish_sources: dict[str, dict] = Field(default_factory=dict)
+    # 规划前景点清单确认轮（2026-11-29 用户令「应该在下面的 CONVERSATION 里
+    # 互动得到 CONFIRMATION」）：首版行程出图前，在对话区按城市列出将安排
+    # 的景点让用户确认——默认预选、点掉=排除，「未纳入」的头部备选可点选
+    # 加入。confirm_sites=开局请求带开关才开轮（旧调用方零变化）；
+    # sites_confirmed=本会话清单轮已结束（确认过或无可确认项），不再重开；
+    # pending_site_alts=清单轮开着时的「未纳入」备选（城市 → 景点名）。
+    confirm_sites: bool = False
+    sites_confirmed: bool = False
+    pending_site_alts: dict[str, list[str]] = Field(default_factory=dict)
     # 会话修订号（2026-11-23 R20③ 异步重排基线竞态）：每次 PlanSessionStore.save
     # 单调 +1。慢车道重排入队时把它作 baseline_rev 记进 payload，执行时/落盘前
     # 重读会话比对——用户在此期间的手排操作会让 rev 前进，据此丢弃过期重排，

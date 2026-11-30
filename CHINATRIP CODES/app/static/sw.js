@@ -132,7 +132,8 @@
 // v179 2026-11-29: 远郊日去程「酒店 → 乘车点」打车段只呈现一次（R62，用户令「交通腿统一成一种形式」收尾）——打车段已拆成独立打车卡（统一腿行「↓ 距乘车点 X km」）时：同日去程班车卡已自带班车链，酒店晨卡不再重复渲染整块接驳链；链内「打车 X km · 约 N 分钟 → 乘车点」行让位（多方式块退成「乘车点」行）；购票行只写「接驳约 ¥b」（新增词条 card.hop.costShuttle）。判据=当日是否存在指向同一站点的打车卡/去程卡，不嗅探文案；无去程卡的 legacy 盘面照旧。改了 index.html + i18n.js，必须 bump 拉新缓存壳。
 // v180 2026-11-29: 餐卡🍚 MORE 唤美团 App 的 URI 对齐社区实证首页路由 imeituan://www.meituan.com/home（Android intent://www.meituan.com/home#Intent;… + iOS 同路径；R61mt 裸 imeituan:// 无文档背书，web_search 恢复后取证补齐）——S.browser_fallback_url/桌面回落 www.meituan.com 不变。改了 index.html，必须 bump 拉新缓存壳。
 // v181 2026-11-29: 个人主页「出行 App 注册流水线」（R62，用户令「保存出行人后到美团/高德/Trip.com/Booking/Agoda/12306/飞猪注册登录、邮箱必收验证码、注册成功要显示在个人页面」）——出行人邮箱必填（前后端同校验）；出行人名片显示已注册 App 徽章；面板按后端目录（app_catalog.py）逐 App「去注册」（就绪校验→点击手势内同步开官方注册页→记 opened→邮箱进剪贴板）+「已注册/已登录可用/重置」状态回写；不代填第三方页、不碰验证码。改了 index.html + i18n.js，必须 bump 拉新缓存壳（v179、v180 被并行轮先用，顺延）。
-const VERSION = 'v181';
+// v182 2026-11-30: 规划前景点清单确认轮（用户令「应该在下面的 CONVERSATION 里互动得到 CONFIRMATION」）——首版行程出图前，对话区先出按城市分组的景点清单确认卡：蓝色＝已排入（点一下取消），每城「未纳入」备选可点选加入，主按钮「✅ 确认，按此规划」；确认后直接出行程，有改动按选择调整。开局请求带 confirm_sites 开关（旧调用方零变化）。新增词条 plan.sites.notIncluded／confirmPlan／echoPlan／echoDropped／echoAdded／applyingPlan。改了 index.html + i18n.js + 后端（api/plan.py、trip_orchestrator/rounds.py 与 session.py、agent/plan.py），必须 bump 拉新缓存壳（v180、v181 被并行轮先用，顺延）。
+const VERSION = 'v182';
 const CACHE = 'chinatrip-h5-' + VERSION;
 const SHELL = [
   './', './index.html', './i18n.js', './qrcode.min.js', './sortable.min.js', './manifest.webmanifest', './agent.html',

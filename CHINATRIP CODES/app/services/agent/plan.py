@@ -20858,6 +20858,28 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 for i, site in enumerate(session.pending_sites, 1)
             ),
         )
+        if source == "plan":
+            # 景点清单确认轮（2026-11-29）：首版行程已排好，卡面按城市分组，
+            # 引导语只讲规则——清单本体在前端卡片上。
+            if reask:
+                return L(
+                    "没认出你的选择。请在卡片上点「确认」；想调整就点掉不要的、"
+                    "点选「未纳入」里想加的，或回复「必去：故宫、长城」"
+                    "（没提到的按取消）。",
+                    "Couldn't tell which ones you want. Tap Confirm on the card; "
+                    "to adjust, untick the ones to drop, tick backups under "
+                    '"Not included", or reply like "must: ..." (unmentioned '
+                    "ones are dropped).",
+                )
+            return L(
+                "先按你的天数排了一版行程，请确认各城市要去的景点：蓝色＝已排入"
+                "（点一下取消），「未纳入」里是想加就点的备选。确认后直接出行程；"
+                "有改动会按你的选择调整。",
+                "I've drafted an itinerary for your dates — please confirm the "
+                "sights for each city: blue = scheduled (tap to remove); under "
+                '"Not included" are backups you can tap to add. Confirm to see '
+                "the plan as drafted; any change is applied first.",
+            )
         origin = {
             "brief": L("你的文字/视频描述里", "your description"),
             "image": L("你发的图片里", "your image"),
@@ -22044,6 +22066,18 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             )
             session.history.append(ChatMessage(role="assistant", content=reply))
             return session, reply
+        from app.services.trip_orchestrator.rounds import _site_list_round_open
+
+        if _site_list_round_open(session):
+            # 景点清单确认轮开着时来了图片（2026-11-29）：清单轮按「原样确认」
+            # 收口——否则图里的新地点会并进清单轮，确认时把整盘景点钉成必去；
+            # 图片读出的新地点照常走图片确认轮，点选后按必去加进这份已排好
+            # 的行程。
+            session.pending_sites = []
+            session.pending_site_alts = {}
+            session.pending_sites_source = "link"
+            session.sites_confirmed = True
+            session.state = "ready"
         session.pending_sites = [*session.pending_sites, *added]
         for name, kind, _city in rows:
             session.site_kinds.setdefault(name, kind)
@@ -22673,6 +22707,14 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 # 2026-11-13 用户拍板：删站点 → 回心愿单 + EXCLUSION 标记，
                 # 规划不得自动再排（用户明确不要这一项）——留痕跳过。
                 logger.info("plan: wish row excluded by user, skip: %s", name)
+                continue
+            if any(
+                _same_site(name, a)
+                for a in (getattr(session, "avoid_sites", None) or [])
+            ):
+                # 2026-11-29（景点清单确认轮）：用户在清单里点掉=本次行程明确
+                # 不要，已记入排除项——心愿单行不再吸收成必去（否则重排回魂）。
+                logger.info("plan: wish row avoided in session, skip: %s", name)
                 continue
             if (
                 _is_preference_meta(name)

@@ -341,6 +341,11 @@ class PlanStartRequest(BaseModel):
     # 原值、没有覆写可言——重发时同一处差异会被重新检出再弹卡，规划不自动
     # 继续。客户端把用户答过的 what 键（days/numbers/card_days）显式带回来。
     resolved_diffs: list[str] = Field(default_factory=list)
+    # 规划前景点清单确认轮开关（2026-11-29 用户令「应该在下面的 CONVERSATION
+    # 里互动得到 CONFIRMATION」）：H5 开局带 True——首版行程出图前先在对话区
+    # 按城市列出将安排的景点让用户确认（默认预选、点掉＝排除、「未纳入」
+    # 备选可点选加入）。缺省 False：旧调用方与直连接口行为零变化。
+    confirm_sites: bool = False
 
 
 class PlanMessageRequest(BaseModel):
@@ -1091,7 +1096,7 @@ async def get_plan_session(
     # 落库前补一次「只补缺腿」的腿——新卡（颐和园→12:00 午饭）才有腿；
     # 已有实测腿（leg_source=amap）原样保留。
     annotate_legs(session.plan, only_missing=True)
-    store.save(session)
+    _save_session(agent, store, session)
     return _plan_turn_body(session, None, None)
 
 
@@ -1730,6 +1735,8 @@ async def start_plan(
     # 2026-11-14（用户拍板「心愿单/已排期按 USER ID 出内容」）：会话记住
     # 登录账号——会话里建的心愿行落 owner_account_id
     session.account_id = account or session.account_id
+    # 景点清单确认轮开关随会话走（2026-11-29）：后续回合据此判断是否开轮。
+    session.confirm_sites = bool(request.confirm_sites)
     # 2026-11-21 心愿吸收披露：引擎缝成功时把 absorbed/skip 带出（legacy
     # 路径已在 _generate_v0 自报，不重复）。must_visits 也补记，供后续
     # message/replan 的 _session_snapshot 继续认这些心愿为必去。
@@ -1768,7 +1775,7 @@ async def start_plan(
             if _note not in session.assumptions:
                 session.assumptions.append(_note)
     _audit_must_coverage(session)
-    store.save(session)
+    _save_session(agent, store, session)
     body: dict = {"session_id": session.session_id, "state": session.state}
     if session.plan is not None:
         # 餐卡与紧邻景点的通勤腿（2026-11-15）：/plan/start 自己组响应、
@@ -1786,13 +1793,16 @@ async def start_plan(
         body["sites_source"] = session.pending_sites_source
         body["site_cities"] = {
             n: (getattr(session, "site_cities", None) or {}).get(n, "")
-            for n in session.pending_sites
+            for n in _site_card_names(session)
         }
         body["site_kinds"] = {
             n: (getattr(session, "site_kinds", None) or {}).get(n, "sight")
-            for n in session.pending_sites
+            for n in _site_card_names(session)
         }
         body["site_names_en"] = _site_names_en_payload(session)
+        if session.pending_sites_source == "plan":
+            # 景点清单确认轮（2026-11-29）：按城市分组 + 每城「未纳入」备选
+            body["site_groups"] = _site_groups_payload(session)
         # R25：文字日程（site_days 非空）→ 同一张卡上问顺序选边
         _sd = {
             str(n): int(d)
@@ -1875,7 +1885,7 @@ async def message_plan(
             raise HTTPException(status_code=502, detail="llm_error") from exc
         if session.plan is not None and not consume_fast_turn(session.session_id):
             await agent.refresh_legs(session)
-        store.save(session)
+        _save_session(agent, store, session)
         body = _plan_turn_body(session, reply, change)
         body["lane"] = {"lane": "main", "intent": "confirm_round"}
         return body
@@ -1899,6 +1909,9 @@ async def message_plan(
             )
         except Exception:
             logger.exception("plan/message restart named-must parse failed")
+        # 景点清单确认轮开关随「重开一局」走（2026-11-29）：新会话沿用旧会话
+        # 的开局开关，首版行程同样先出清单确认。
+        _keep_site_list = bool(getattr(session, "confirm_sites", False))
         trip_session = None
         trip_outcome = None
         restart_wish_musts: list[str] = []
@@ -2020,6 +2033,7 @@ async def message_plan(
         if trip_session is not None:
             session = trip_session
             session.account_id = account or session.account_id
+            session.confirm_sites = _keep_site_list
             # 换局缝心愿披露（与 start 缝同款）：引擎只带 plan.assumptions，
             # absorbed/skip 需 API 层补上卡；must_visits 已由 live.py 用
             # 合并后的 musts 写好，这里只做去重兜底。
@@ -2047,7 +2061,7 @@ async def message_plan(
                 f"{session.days or '?'} days "
                 "(the previous itinerary was left untouched).",
             )
-            store.save(session)
+            _save_session(agent, store, session)
             body = _plan_turn_body(session, reply, None)
             body["new_trip"] = True
             body["lane"] = {
@@ -2094,7 +2108,8 @@ async def message_plan(
                 session.must_visits = list(
                     dict.fromkeys([*(session.must_visits or []), *_fb_musts])
                 )
-        store.save(session)
+        session.confirm_sites = _keep_site_list
+        _save_session(agent, store, session)
         body = _plan_turn_body(session, reply, None)
         body["new_trip"] = True
         body["lane"] = {"lane": "main", "intent": "new_trip"}
@@ -2184,7 +2199,7 @@ async def message_plan(
     fast_turn = consume_fast_turn(session.session_id)
     if session.plan is not None and not fast_turn:
         await agent.refresh_legs(session)
-    store.save(session)
+    _save_session(agent, store, session)
     body = _plan_turn_body(session, reply, change, alternatives=not fast_turn)
     body["lane"] = {"lane": "main", "intent": decision.intent}
     return body
@@ -2721,13 +2736,63 @@ def _audit_must_coverage(session: PlanSession) -> None:
     )
 
 
+def _save_session(
+    agent: PlanningAgent, store: PlanSessionStore, session: PlanSession
+) -> None:
+    """落库前的一致性钩子 + 落库（2026-11-29 景点清单确认轮）：会话开局带了
+    confirm_sites 时，首版行程第一次以「可出图」状态落库前先开清单确认轮；
+    轮已开着则让清单对齐当前行程。确认态必须随会话一起持久化，所以开轮在
+    save 之前。开轮失败不拦落库（退化为直接出图）。"""
+    opener = getattr(agent, "open_site_list_confirm", None)
+    if opener is not None:
+        try:
+            opener(session)
+        except Exception:
+            logger.warning("plan: site-list confirm open failed", exc_info=True)
+    store.save(session)
+
+
+def _site_list_round_open(session) -> bool:
+    """景点清单确认轮是否开着（state=site_confirm 且来源=plan）。"""
+    return session.state == "site_confirm" and (
+        (getattr(session, "pending_sites_source", "") or "") == "plan"
+    )
+
+
+def _site_card_names(session) -> list[str]:
+    """确认卡上的全部地名：待确认清单 + 「未纳入」备选（英文名/城市/类别
+    映射同样覆盖备选）。"""
+    return [
+        *session.pending_sites,
+        *(
+            name
+            for names in (getattr(session, "pending_site_alts", None) or {}).values()
+            for name in names
+        ),
+    ]
+
+
+def _site_groups_payload(session) -> list[dict]:
+    """景点清单确认轮的按城市分组载荷：已排景点（行程序）+ 每城「未纳入」
+    备选；城市顺序 = 在行程中首次出现的顺序。"""
+    groups: dict[str, list[str]] = {}
+    for name in session.pending_sites:
+        city = (getattr(session, "site_cities", None) or {}).get(name) or ""
+        groups.setdefault(city, []).append(name)
+    alts = getattr(session, "pending_site_alts", None) or {}
+    return [
+        {"city": city, "sites": names, "alts": list(alts.get(city) or [])}
+        for city, names in groups.items()
+    ]
+
+
 def _site_names_en_payload(session) -> dict[str, str]:
     """确认卡站点英文名（2026-11-25「选英文时站点还是中文」）。
 
     chips/句子由前端与问句层按 UI 语言消费；zh 请求直接空表零开销。
     现场解析不落会话结构——旧会话（无档案）同样获得英文名显示。
     """
-    names = [n for n in (getattr(session, "pending_sites", None) or []) if n]
+    names = [n for n in _site_card_names(session) if n]
     if not names or get_lang() == "zh":
         return {}
     try:
@@ -2749,6 +2814,13 @@ def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True) -
 
         _scrub_bdt(session.plan)
     """Shared response envelope for message + sites/confirm turns."""
+    if _site_list_round_open(session) and session.history:
+        _q = (
+            session.history[-1].content
+            if session.history[-1].role == "assistant"
+            else ""
+        )
+        reply = _q if not reply or reply == _q else reply + "\n" + _q
     body: dict = {
         "reply": reply,
         "state": session.state,
@@ -2761,13 +2833,16 @@ def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True) -
         body["sites_source"] = session.pending_sites_source
         body["site_cities"] = {
             n: (getattr(session, "site_cities", None) or {}).get(n, "")
-            for n in session.pending_sites
+            for n in _site_card_names(session)
         }
         body["site_kinds"] = {
             n: (getattr(session, "site_kinds", None) or {}).get(n, "sight")
-            for n in session.pending_sites
+            for n in _site_card_names(session)
         }
         body["site_names_en"] = _site_names_en_payload(session)
+        if session.pending_sites_source == "plan":
+            # 景点清单确认轮（2026-11-29）：按城市分组 + 每城「未纳入」备选
+            body["site_groups"] = _site_groups_payload(session)
         # R25：文字日程（site_days 非空）→ 同一张卡上问顺序选边
         _sd = {
             str(n): int(d)
@@ -2787,7 +2862,8 @@ def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True) -
         body["restos"] = [r.model_dump() for r in session.pending_restos]
     if session.state == "clarify":
         body["clarify"] = clarify_questions(session)
-    if session.plan is not None:
+    if session.plan is not None and not _site_list_round_open(session):
+        # 景点清单确认轮开着时不带行程：先确认清单再出图。
         # 出站前条目 id 重号自愈（2026-11-13 磁器口换点 422）：新增条目可能
         # 撞上会话里载入的旧号，前端拿到重号卡片后按 id 换点会命中别天那条。
         heal_item_ids(session)
@@ -2882,7 +2958,7 @@ async def confirm_plan_sites(
                 session.alt_session_id = _alt.session_id
         except Exception:
             logger.warning("plan/sites_confirm alt-plan failed", exc_info=True)
-    store.save(session)
+    _save_session(agent, store, session)
     return _plan_turn_body(session, reply, change)
 
 
@@ -2938,6 +3014,8 @@ async def _make_alt_engine_plan(agent, session, store):
     alt.assumptions = []
     alt.pending_sites = []
     alt.pending_sites_source = "link"
+    # 对照版（引擎自排版）是拿来对比的，不开景点清单确认轮（2026-11-29）
+    alt.sites_confirmed = True
     alt.sequence_choice = "replan"
     alt.alt_role = "engine"
     # R28 回链：引擎版上「回到我写的顺序」指回主会话。

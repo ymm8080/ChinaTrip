@@ -103,10 +103,67 @@ def _typed_sequence_choice(text: str) -> str | None:
     return None
 
 
+# 景点清单确认轮（sites_source="plan"，2026-11-29 用户令「应该在下面的
+# CONVERSATION 里互动得到 CONFIRMATION」）：首版行程出图前，在对话区按城市
+# 列出将安排的景点让用户确认——默认预选、点掉=排除，「未纳入」的头部备选
+# 可点选加入。下面三类卡不是「要去的景点」，不进清单；酒店晨/夜/入住卡
+# 与合成桥卡另按 item_id 前缀识别。
+_SITE_LIST_SKIP_CATEGORIES = frozenset({"food", "hotel", "transfer"})
+_SITE_LIST_SYSTEM_ID_PREFIXES = (
+    "hotel-checkin",
+    "hotel-night",
+    "hotel-morning",
+    "leg-bridge-",
+    "taxi-board-",
+    "access-return-",
+    "xfer-",
+)
+_SITE_LIST_MAX_ALTS = 4  # 每城「未纳入」备选上限
+_SITE_LIST_ALT_POOL = 12  # 取引擎候选池同源的头部若干行
+# 清单轮打字回答的保守读法：「去掉 X」只取消点到的、「加上 X」只加入点到的。
+_PLAN_DROP_RE = re.compile(
+    r"去掉|去除|不要|不去|删掉|取消|不加|\b(?:drop|remove|without|skip)\b"
+    r"|\b(?:not|don't|dont)\s+(?:add|include)\b",
+    re.IGNORECASE,
+)
+_PLAN_ADD_RE = re.compile(r"加上|加入|再加|添加|\b(?:add|include)\b", re.IGNORECASE)
+
+
+def _site_list_round_open(session) -> bool:
+    """清单确认轮是否开着（state=site_confirm 且来源=plan）。"""
+    return (
+        getattr(session, "state", None) == "site_confirm"
+        and (getattr(session, "pending_sites_source", "") or "") == "plan"
+    )
+
+
+def _plan_site_names_by_city(plan) -> dict[str, list[str]]:
+    """行程里的景点卡（按天/时刻顺序）→ 城市 → 景点名（行程序，去重）。"""
+    groups: dict[str, list[str]] = {}
+    for day in plan.days:
+        for item in day.items:
+            if not isinstance(item, VisitItem) or item.synthetic:
+                continue
+            if (item.category or "") in _SITE_LIST_SKIP_CATEGORIES:
+                continue
+            if str(item.item_id or "").startswith(_SITE_LIST_SYSTEM_ID_PREFIXES):
+                continue
+            name = str(item.name or "").strip()
+            if not name:
+                continue
+            names = groups.setdefault(str(getattr(item, "city", "") or ""), [])
+            if name not in names:
+                names.append(name)
+    return groups
+
+
 class RoundsMixin:
     async def _answer_site_confirm(
         self, session: PlanSession, text: str
     ) -> tuple[PlanSession, str, ChangeSummary | None]:
+        if _site_list_round_open(session):
+            # 清单轮的打字回答（保守读法，见 _answer_plan_site_confirm）。
+            return await self._answer_plan_site_confirm(session, text)
         self._absorb_days_cities(session, text)
         sites = list(session.pending_sites)
         # R28（用户令「继续开发」）：打字回答顺序意图——此前「按我写的顺序」被当
@@ -164,6 +221,10 @@ class RoundsMixin:
         必去 names ride straight to the wishlist write + pipeline —
         no composed text, no re-parsing; unpicked sites never land."""
         session = session.model_copy(deep=True)
+        if _site_list_round_open(session):
+            # 景点清单确认轮（首版行程已排好）：没改直接放行；有改按「取消=
+            # 删卡+排除、加入=必去插位」调整现有行程，不整盘重排。
+            return await self._confirm_plan_sites(session, mandatory, echo=True)
         _seq = str(sequence or "").strip().lower()
         if _seq in ("keep", "replan"):
             # R25：站点卡上的顺序选边（keep=按文字日程的天下钉 / replan=天气地理重排）
@@ -207,6 +268,332 @@ class RoundsMixin:
         return await self._finish_link_sites(
             session, picked, [], url, notes, kinds, origin=origin
         )
+
+    # ---- 景点清单确认轮（sites_source="plan"）--------------------------------
+    def open_site_list_confirm(self, session: PlanSession) -> bool:
+        """首版行程第一次以「可出图」状态落库前开清单确认轮（仅开局请求带
+        confirm_sites 的会话，每会话一次）。确认态要随会话一起持久化，所以
+        必须在 save 之前调用。轮已开着时改为让清单对齐当前行程。"""
+        if not getattr(session, "confirm_sites", False):
+            return False
+        if _site_list_round_open(session):
+            self.sync_site_list_confirm(session)
+            return True
+        if getattr(session, "sites_confirmed", False):
+            return False
+        if session.state != "ready" or session.plan is None:
+            return False
+        groups = _plan_site_names_by_city(session.plan)
+        if not groups:
+            # 没有可确认的景点：本轮作废并关闸，免得日后补出卡再突然弹清单。
+            session.sites_confirmed = True
+            return False
+        self._write_site_list(session, groups)
+        session.pending_site_alts = self._site_list_alts(session, groups)
+        for city, names in session.pending_site_alts.items():
+            for name in names:
+                session.site_cities.setdefault(name, city)
+        for name in session.pending_sites:
+            session.site_kinds.setdefault(name, "sight")
+        session.pending_sites_source = "plan"
+        session.state = "site_confirm"
+        question = self._site_confirm_question(session, source="plan")
+        session.history.append(ChatMessage(role="assistant", content=question))
+        return True
+
+    def sync_site_list_confirm(self, session: PlanSession) -> None:
+        """清单轮开着时让清单跟着当前行程走（读闸自愈/补卡后与卡面一致）；
+        备选名单不重算——用户正看着的那张卡上的备选必须还能点。"""
+        if not _site_list_round_open(session) or session.plan is None:
+            return
+        groups = _plan_site_names_by_city(session.plan)
+        if groups:
+            self._write_site_list(session, groups)
+
+    @staticmethod
+    def _write_site_list(session: PlanSession, groups: dict[str, list[str]]) -> None:
+        session.pending_sites = [n for names in groups.values() for n in names]
+        session.site_cities.update(
+            {n: city for city, names in groups.items() for n in names}
+        )
+
+    @staticmethod
+    def _site_on_plan(session: PlanSession, name: str) -> bool:
+        from app.services.agent.plan import _same_site
+
+        plan = session.plan
+        if plan is None:
+            return False
+        return any(
+            isinstance(item, VisitItem) and _same_site(item.name, name)
+            for day in plan.days
+            for item in day.items
+        )
+
+    def _is_headliner_row(self, store, row: dict) -> bool:
+        """头部景点判据与引擎头部升格同源（live.snapshot_from_request）：
+        多站背书（named_site_count ≥ 3）且档位 ≤ 2。缺档案时按非头部处理。"""
+        try:
+            from app.services.poi_details import apply_tier_tag
+            from app.services.source_tier import named_site_count
+
+            if named_site_count(row.get("source"), row.get("tags")) < 3:
+                return False
+            tier = row.get("_tier")
+            if tier is None:
+                tier = apply_tier_tag(row, store._heritage_names())
+        except Exception:
+            return False
+        return tier is not None and int(tier) <= 2
+
+    def _site_list_alts(
+        self, session: PlanSession, groups: dict[str, list[str]]
+    ) -> dict[str, list[str]]:
+        """每城「未纳入」备选：与引擎候选池同源（top_pois_in_city）——头部
+        景点优先，不足再按池序补齐，每城至多 _SITE_LIST_MAX_ALTS 个；已在
+        行程里、已是必去（未排上的必去另有「想去」面）或用户已排除的不列；
+        行程里没有该城的景点就不列（无可对比）。"""
+        from app.services.agent.plan import _same_site
+
+        store = self._poi_details
+        if store is None or not hasattr(store, "top_pois_in_city"):
+            return {}
+        planned = [n for names in groups.values() for n in names]
+        blocked = [
+            *planned,
+            *(session.must_visits or []),
+            *(session.avoid_sites or []),
+        ]
+
+        def _norm(city: str) -> str:
+            return str(city or "").strip().removesuffix("市")
+
+        planned_cities = {_norm(c) for c in groups}
+        out: dict[str, list[str]] = {}
+        for city in session.cities or []:
+            if _norm(city) not in planned_cities:
+                continue
+            try:
+                rows = store.top_pois_in_city(city, limit=_SITE_LIST_ALT_POOL) or []
+            except Exception:
+                rows = []
+            head: list[str] = []
+            rest: list[str] = []
+            for row in rows:
+                name = str(row.get("name") or "").strip()
+                if not name or (row.get("category") or "") == "food":
+                    continue
+                if name in head or name in rest:
+                    continue
+                if any(_same_site(name, b) for b in blocked if b):
+                    continue
+                is_head = self._is_headliner_row(store, row)
+                (head if is_head else rest).append(name)
+            picked = (head + rest)[:_SITE_LIST_MAX_ALTS]
+            if picked:
+                out[city] = picked
+        return out
+
+    async def _answer_plan_site_confirm(
+        self, session: PlanSession, text: str
+    ) -> tuple[PlanSession, str, ChangeSummary | None]:
+        """清单轮的打字回答，按保守口径读（误判一次就整盘排除，代价太高）：
+        - 纯确认句（「确认」「可以」）= 原样放行；
+        - 「去掉/不要 X」= 只取消点到名的，其余保留；
+        - 「加上/加入 X」= 只加入点到名的备选，其余保留；
+        - 「必去：A、B」= 重新点名整份保留清单，没提到的按取消；
+        - 都读不出就重问，整轮保持打开。"""
+        from app.services.agent.plan import (
+            _SITE_SPLIT_RE,
+            _match_site_names,
+            _parse_site_answer,
+            _site_keep_all,
+        )
+
+        pending = list(session.pending_sites)
+        alt_names = [
+            n for names in (session.pending_site_alts or {}).values() for n in names
+        ]
+        all_names = pending + alt_names
+        if _site_keep_all(text, all_names):
+            return await self._confirm_plan_sites(session, pending)
+        _drop_m = _PLAN_DROP_RE.search(text)
+        if _drop_m and not _SITE_SPLIT_RE.search(text):
+            drop = _match_site_names(text[_drop_m.end() :], all_names)
+            if drop:
+                return await self._confirm_plan_sites(
+                    session, [n for n in pending if n not in drop]
+                )
+        _add_m = _PLAN_ADD_RE.search(text)
+        if _add_m and not _SITE_SPLIT_RE.search(text):
+            add = _match_site_names(text[_add_m.end() :], alt_names)
+            if add:
+                return await self._confirm_plan_sites(session, pending + add)
+        parsed = _parse_site_answer(text, all_names)
+        if parsed is not None:
+            mandatory, _optional = parsed
+            if _SITE_SPLIT_RE.search(text) and mandatory:
+                # 「必去：A、B」= 重新点名整份保留清单，没提到的按取消；
+                # 只写「可选：…」没点必去的不猜——落到下面重问。
+                return await self._confirm_plan_sites(session, mandatory)
+        else:
+            mandatory, _optional, ok = await self._split_site_answer(text, all_names)
+            if ok and mandatory:
+                # LLM 读出的名单一律按追加理解（点到的备选加入）：「长城必去」
+                # 说的是长城，不是「只留长城」——整份重点名只认上面的显式列单。
+                return await self._confirm_plan_sites(
+                    session, pending + [m for m in mandatory if m in alt_names]
+                )
+        question = self._site_confirm_question(session, reask=True, source="plan")
+        session.history.append(ChatMessage(role="assistant", content=question))
+        return session, question, None
+
+    async def _confirm_plan_sites(
+        self, session: PlanSession, mandatory: list[str], *, echo: bool = False
+    ) -> tuple[PlanSession, str, ChangeSummary | None]:
+        """清单确认轮的落点：没改 → 直接放行已排好的那版；有改 → 取消的
+        删卡并记入排除（同时撤出必去，防重排回魂），加入的按必去插进现有
+        行程——其余卡不动，不整盘重排。mandatory=整份保留清单（含加入的）。"""
+        pending = list(session.pending_sites)
+        alt_names = [
+            n for names in (session.pending_site_alts or {}).values() for n in names
+        ]
+        picked, unmatched = _match_picked_sites(pending + alt_names, mandatory)
+        kept = [s for s in pending if s in picked]
+        unchecked = [s for s in pending if s not in picked]
+        added = [s for s in alt_names if s in picked]
+        session.pending_sites = []
+        session.pending_site_alts = {}
+        session.pending_sites_source = "link"
+        session.sites_confirmed = True
+        session.state = "ready"
+        if echo:
+            session.history.append(
+                ChatMessage(
+                    role="user",
+                    content="景点清单确认："
+                    + "；".join(
+                        part
+                        for part in (
+                            "保留 " + ("、".join(kept) or "无"),
+                            "去掉 " + "、".join(unchecked) if unchecked else "",
+                            "加入 " + "、".join(added) if added else "",
+                        )
+                        if part
+                    ),
+                )
+            )
+        notes: list[str] = [
+            L(
+                f"「{_w}」不在这次清单里，未做调整",
+                f"'{_w}' isn't in this list; nothing changed for it",
+            )
+            for _w in unmatched
+        ]
+        change: ChangeSummary | None = None
+        if not unchecked and not added:
+            reply = L(
+                "好的，就按这版行程走。",
+                "Great — here's your itinerary as drafted.",
+            )
+        else:
+            parts: list[str] = []
+            if unchecked:
+                removed = self._drop_sites_from_plan(session, unchecked)
+                if removed:
+                    parts.append(
+                        L(
+                            "去掉 " + "、".join(removed) + "（已记入不想去）",
+                            "removed "
+                            + ", ".join(removed)
+                            + " (marked as not interested)",
+                        )
+                    )
+                notes.extend(
+                    L(
+                        f"「{n}」仍留在行程里，可在卡上手动删除",
+                        f"'{n}' is still on the plan — delete it on the card",
+                    )
+                    for n in unchecked
+                    if self._site_on_plan(session, n)
+                )
+            if added:
+                session.must_visits = list(
+                    dict.fromkeys([*(session.must_visits or []), *added])
+                )
+                for name in added:
+                    session.site_kinds.setdefault(name, "sight")
+                session, change, add_note = await self._add_must_visits(
+                    session, added, far_check=False
+                )
+                session.state = "ready"
+                parts.append(
+                    L(
+                        "加入 " + "、".join(added) + "（按必去排入）",
+                        "added " + ", ".join(added) + " as must-visits",
+                    )
+                )
+                if add_note:
+                    notes.append(add_note)
+            reply = (
+                L("已按你的确认调整行程：", "Itinerary updated per your confirmation: ")
+                + "；".join(parts)
+                + L("。", ".")
+            )
+        if notes:
+            reply += L(f"（{'；'.join(notes)}）", f" ({'; '.join(notes)})")
+        session.history.append(ChatMessage(role="assistant", content=reply))
+        return session, reply, change
+
+    def _drop_sites_from_plan(
+        self, session: PlanSession, names: list[str]
+    ) -> list[str]:
+        """清单里被取消的景点：与删卡按钮同款收口——从行程删卡、当天时间链
+        压缩、记入排除项（选点池不再自动选回）；同时撤出必去/手建名单，否则
+        下一次重排会把它当必去排回来。返回实际从行程里删掉的卡名。"""
+        from app.services.agent.hotel_stays import reanchor_hotel_cards
+        from app.services.agent.plan import _same_site
+        from app.services.itinerary import mutate
+
+        def _hit(other: str) -> bool:
+            return any(_same_site(n, other) for n in names)
+
+        removed: list[str] = []
+        plan_before = session.plan
+        if plan_before is not None:
+            targets = [
+                item
+                for day in plan_before.days
+                for item in day.items
+                if isinstance(item, VisitItem) and _hit(item.name)
+            ]
+            if targets:
+                for item in targets:
+                    # 钉住的卡 remove 校验不过（铁律 19）：清单里点掉就是明确
+                    # 同意，先解钉再删——与餐厅确认轮同款。
+                    item.pinned = False
+                ids = {item.item_id for item in targets}
+                diffs = [DiffOp(op="remove", item_id=item.item_id) for item in targets]
+                new_plan, _report, _summary = mutate(
+                    plan_before,
+                    diffs,
+                    poi_hours=[],
+                    post_apply=lambda p: reanchor_hotel_cards(p.days, keep_ids=ids),
+                )
+                session.plan = new_plan
+                self.reflow_after_delete(session, days={i.day for i in targets})
+                self.sync_removals_to_trip_items(plan_before, diffs, session=session)
+                removed = [item.name for item in targets]
+        session.must_visits = [m for m in (session.must_visits or []) if not _hit(m)]
+        session.created_sites = [
+            m for m in (session.created_sites or []) if not _hit(m)
+        ]
+        avoid = list(session.avoid_sites or [])
+        for name in names:
+            if not any(_same_site(name, a) for a in avoid):
+                avoid.append(name)
+        session.avoid_sites = avoid
+        return removed
 
     async def _split_site_answer(
         self, text: str, sites: list[str]
