@@ -1041,18 +1041,17 @@ def snapshot_from_request(
 
             # solver.is_night_cruise_item 三处同口径，不点名任何 POI。
 
-            _NC_NAME_MARKS = (
-                "游船",
-                "游轮",
-                "游艇",
-                "夜游",
-                "浦江游览",
-                "黄浦江游",
+            # R57d 续：词元组单一事实源（itinerary/solver）——三处同口径
+            # 不再各抄一份。
+            from app.services.itinerary.solver import (
+                NIGHT_CRUISE_EVENING_TIME_MARKS as _NC_EVENING_TIME_MARKS,
             )
-
-            _NC_HOURS_MARKS = ("夜游", "夜航", "夜场", "夜班船")
-
-            _NC_EVENING_TIME_MARKS = ("18:", "19:", "20:", "21:", "22:", "23:")
+            from app.services.itinerary.solver import (
+                NIGHT_CRUISE_HOURS_MARKS as _NC_HOURS_MARKS,
+            )
+            from app.services.itinerary.solver import (
+                NIGHT_CRUISE_NAME_MARKS as _NC_NAME_MARKS,
+            )
 
             for city in city_list:
                 if _span.get(city, 0) < 2:

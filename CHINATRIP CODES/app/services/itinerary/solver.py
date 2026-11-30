@@ -133,10 +133,12 @@ def is_show_banquet_item(item: VisitItem) -> bool:
     return any(m in text for m in BANQUET_SHOW_TEXT_MARKS)
 
 
-#: 夜游/游船体验语素（2026-11-29 上海黄浦江游览案，与 plan._cand_is_night_cruise
-#: 同口径的 VisitItem 形态）：「黄浦江游/浦江游览」承接名里不含「船」字的
-#: 码头行（十六铺/东方明珠码头）。
-_NIGHT_CRUISE_ITEM_NAME_MARKS = (
+#: 夜游/游船体验语素（2026-11-29 上海黄浦江游览案）：**单一事实源**——
+#: plan（legacy 选点/收尾桶，dict 形态）、trip_solver.live（引擎缝池外
+#: 补扫）与入场闸豁免（is_night_cruise_item）都从本模块取词元组/信号核，
+#: 不再各抄一份。「黄浦江游/浦江游览」承接名里不含「船」字的码头行
+#: （十六铺/东方明珠码头）。
+NIGHT_CRUISE_NAME_MARKS = (
     "游船",
     "游轮",
     "游艇",
@@ -144,28 +146,40 @@ _NIGHT_CRUISE_ITEM_NAME_MARKS = (
     "浦江游览",
     "黄浦江游",
 )
-_NIGHT_CRUISE_ITEM_HOURS_MARKS = ("夜游", "夜航", "夜场", "夜班船")
-_NIGHT_CRUISE_ITEM_EVENING_TIME_MARKS = ("18:", "19:", "20:", "21:", "22:", "23:")
+NIGHT_CRUISE_HOURS_MARKS = ("夜游", "夜航", "夜场", "夜班船")
+NIGHT_CRUISE_EVENING_TIME_MARKS = ("18:", "19:", "20:", "21:", "22:", "23:")
+
+
+def night_cruise_signal(
+    name: str, opening_hours: str, best_visit_time: str
+) -> bool:
+    """夜游/游船运营形态信号核（无演出互斥——互斥留在各调用侧）：名含
+    「夜游」/营业文本含夜游·夜航·夜场·夜班船段=直认；bvt=evening/night
+    须再证——hours 空=回填层真值直认，hours 在场须有 ≥18 点时刻佐证
+    （西湖外事游船 bvt=evening 而营业 08:00-17:00 反例不收）。"""
+    if not any(m in name for m in NIGHT_CRUISE_NAME_MARKS):
+        return False
+    if "夜游" in name or any(
+        m in opening_hours for m in NIGHT_CRUISE_HOURS_MARKS
+    ):
+        return True
+    bvt = str(best_visit_time or "").strip().lower()
+    if bvt not in ("evening", "night"):
+        return False
+    if not opening_hours:
+        return True
+    return any(t in opening_hours for t in NIGHT_CRUISE_EVENING_TIME_MARKS)
 
 
 def is_night_cruise_item(item: VisitItem) -> bool:
-    """夜游/游船体验条目（与 plan._cand_is_night_cruise 同口径）：名含
-    水上/夜游语素且带夜档信号——名含「夜游」/营业文本夜游·夜航段直认；
-    bvt=evening/night 时 hours 空=回填真值直认，hours 在场须有 ≥18 点
-    时刻佐证（日间船不误收）。演出条目不重复命中（_is_show 已有通道）。"""
+    """夜游/游船体验条目（演出条目不重复命中，_is_show 已有通道）。"""
     if _is_show(item):
         return False
-    name = str(item.name or "")
-    if not any(m in name for m in _NIGHT_CRUISE_ITEM_NAME_MARKS):
-        return False
-    text = str(item.opening_hours or "")
-    if "夜游" in name or any(m in text for m in _NIGHT_CRUISE_ITEM_HOURS_MARKS):
-        return True
-    if (item.best_visit_time or "") not in ("evening", "night"):
-        return False
-    if not text:
-        return True
-    return any(t in text for t in _NIGHT_CRUISE_ITEM_EVENING_TIME_MARKS)
+    return night_cruise_signal(
+        str(item.name or ""),
+        str(item.opening_hours or ""),
+        str(item.best_visit_time or ""),
+    )
 
 
 #: 同址圈（2026-11-12 用户拍板「近距离地址的街区和景点天然相容的...特别

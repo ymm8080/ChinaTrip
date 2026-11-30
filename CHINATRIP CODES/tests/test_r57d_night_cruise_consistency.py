@@ -1,24 +1,20 @@
 # -*- coding: utf-8 -*-
-"""R57d：夜游/游船谓词三处一致性 + 引擎缝 day1 出发时刻 brief 源接线门。
+"""R57d/R57e：夜游/游船谓词单一事实源（itinerary/solver.night_cruise_signal）
+一致性守门 + 引擎缝 day1 出发时刻 brief 源接线门。
 
 - plan._cand_is_night_cruise（dict 形态，legacy 选点/收尾桶）与
   solver.is_night_cruise_item（VisitItem 形态，CP-SAT 入场闸豁免）必须
   同判（真值表钉住，含互斥/反例）。
-- live.py 引擎缝池外补扫的 _NC_* 词元组必须与 plan 侧词元组一致（源码
-  抽取比对）。
-- plan.py 重复定义（合并残留，第一组被第二组遮蔽=死代码陷阱）守门：恰 1 处。
-- 引擎缝 day1 出发时刻 brief 优先解析（R60 挂账①）：live.py brief-first
-  解析 + api start 缝透传 brief（源码门）。
+- live.py 池外补扫的词元组必须从单一事实源导入（本地副本不得回潮）。
+- plan.py 重复定义（合并残留死代码陷阱）守门：恰好一处。
+- 引擎缝 day1 出发时刻 brief 优先解析（R60 挂账①）+ api start 缝透传。
 """
-
-import re
-
-from app.services.agent.plan import (
-    _NIGHT_CRUISE_NAME_MARKS as _PLAN_NAME_MARKS,
-)
 from app.services.agent.plan import _cand_is_night_cruise
 from app.services.itinerary import GeoPoint, VisitItem
-from app.services.itinerary.solver import is_night_cruise_item
+from app.services.itinerary.solver import (
+    NIGHT_CRUISE_NAME_MARKS,
+    is_night_cruise_item,
+)
 
 # 真值表：(name, opening_hours, best_visit_time, expect)
 # 覆盖：夜航段直认 / bvt=evening+hours 佐证 / 日间船反例（西湖外事游船
@@ -77,9 +73,9 @@ def test_plan_predicate_has_single_definition():
     assert src.count("def _cand_is_night_cruise") == 1
 
 
-def test_live_sweep_marks_match_plan_marks():
-    """live.py 池外补扫的 _NC_* 词元组与 plan 侧词元组一致（三处同口径的
-    第三处钉住；漂移即红）。"""
+def test_live_sweep_sources_marks_from_single_source():
+    """live.py 池外补扫的词元组改为从单一事实源（itinerary/solver）导入
+    （R57d 统一），本地副本不得回潮。"""
     import io
     import os
 
@@ -88,12 +84,23 @@ def test_live_sweep_marks_match_plan_marks():
         os.path.join(root, "app", "services", "trip_solver", "live.py"),
         encoding="utf-8",
     ).read()
-    m = re.search(r"_NC_NAME_MARKS = \(([^)]*)\)", live_src)
-    assert m, "_NC_NAME_MARKS not found in live.py"
-    live_marks = tuple(
-        x.strip().strip("'\"") for x in m.group(1).split(",") if x.strip()
+    assert (
+        "NIGHT_CRUISE_NAME_MARKS as _NC_NAME_MARKS" in live_src
+    ), "live sweep must import the shared marks"
+    assert "_NC_NAME_MARKS = (" not in live_src, "local marks copy crept back"
+
+
+def test_marks_single_source_matches_legacy_shape():
+    """词元组内容与历史形态一致（防统一时丢词素）：游船/游轮/游艇/夜游/
+    浦江游览/黄浦江游。"""
+    assert NIGHT_CRUISE_NAME_MARKS == (
+        "游船",
+        "游轮",
+        "游艇",
+        "夜游",
+        "浦江游览",
+        "黄浦江游",
     )
-    assert live_marks == tuple(_PLAN_NAME_MARKS)
 
 
 def test_engine_seam_day1_start_reads_brief():
