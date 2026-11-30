@@ -9,6 +9,7 @@
 - plan.py 重复定义（合并残留死代码陷阱）守门：恰好一处。
 - 引擎缝 day1 出发时刻 brief 优先解析（R60 挂账①）+ api start 缝透传。
 """
+
 from app.services.agent.plan import _cand_is_night_cruise
 from app.services.itinerary import GeoPoint, VisitItem
 from app.services.itinerary.solver import (
@@ -84,9 +85,9 @@ def test_live_sweep_sources_marks_from_single_source():
         os.path.join(root, "app", "services", "trip_solver", "live.py"),
         encoding="utf-8",
     ).read()
-    assert (
-        "NIGHT_CRUISE_NAME_MARKS as _NC_NAME_MARKS" in live_src
-    ), "live sweep must import the shared marks"
+    assert "NIGHT_CRUISE_NAME_MARKS as _NC_NAME_MARKS" in live_src, (
+        "live sweep must import the shared marks"
+    )
     assert "_NC_NAME_MARKS = (" not in live_src, "local marks copy crept back"
 
 
