@@ -223,3 +223,134 @@ def test_reseat_skips_morning_leg_and_after_arrival_cards():
     assert next(
         i for i in d2.items if i.item_id == "hotel-checkin-d2"
     ).start_time == time(13, 30)
+
+class _DyRow:
+    """POI 底库行桩：字段全集（_candidate_from_row 直接属性访问）。"""
+
+    def __init__(self, **kw):
+        base = dict(
+            source_poi_id="ct_dy_0",
+            name_zh="都江堰景区",
+            name_en="Dujiangyan Irrigation System",
+            name_aliases=[],
+            city="成都",
+            category="historic",
+            status="active",
+            source="amap",
+            rating=4.9,
+            rating_count=None,
+            rating_source="ctrip",
+            tags=[],
+            best_visit_time="any",
+            suggested_duration_min=180,
+            indoor=None,
+            rain_ok=None,
+            review_tags=[],
+            review_tags_en=[],
+            intro=None,
+            intro_en=None,
+            address_en=None,
+            opening_hours_en=None,
+            reservation_required=None,
+            reservation_advance_days=None,
+            booking_url=None,
+            address="都江堰市",
+            opening_hours="08:00-18:00",
+            lon=103.61,
+            lat=31.0,
+        )
+        base.update(kw)
+        self.__dict__.update(base)
+
+
+class _DyStore:
+    def candidate_by_name(self, city, name):
+        if name == "都江堰景区":
+            return _DyRow()
+        return None
+
+    def db_degraded(self):
+        return False
+
+    def get_by_name(self, city, name):
+        return None
+
+    def get(self, source_poi_id):
+        return None
+
+    def top_pois_in_city(self, city, limit=30, *, exclude_food=True):
+        return []
+
+    def search_keyword(self, city, tokens, *, limit=5):
+        return []
+
+    def upsert(self, *a, **k):
+        return None
+
+
+def _agent_with_dy_poi():
+    return PlanningAgent(
+        _NoLLM(),
+        train_service=MockTrainService(),
+        flight_service=MockFlightService(),
+        poi_details=_DyStore(),
+    )
+
+
+def _full_cd_session():
+    """满盘 3 天成都行程：每天 3 张已排时刻卡（probe4 实录形态）。"""
+    session = _stub_session(cities=['成都'])
+    session.days = 3
+    session.plan.cities = ['成都']
+    packed = []
+    for di in range(1, 4):
+        for k, (h, m) in enumerate(((9, 0), (13, 0), (16, 0)), start=1):
+            base = h * 60 + m
+            packed.append(
+                VisitItem(
+                    item_id=f'v{di}-{k}',
+                    name=f'点{di}{k}',
+                    day=di,
+                    city='成都',
+                    start_time=time(base // 60, base % 60),
+                    end_time=time((base + 120) // 60, (base + 120) % 60),
+                    duration_minutes=120,
+                )
+            )
+    session.plan.days = [
+        DayPlan(
+            day=di,
+            base_city='成都',
+            items=[i for i in packed if i.day == di],
+        )
+        for di in range(1, 4)
+    ]
+    return session
+
+
+def test_add_must_discloses_when_plan_full():
+    """满盘加入远郊必去：排不下不静默上卡——must 记录+诚实披露（2026-11-30
+    都江堰案：修复前回复报「按必去排入」而行程无卡）。"""
+    agent = _agent_with_dy_poi()
+    session = _full_cd_session()
+    _session2, _summary, notes_l = asyncio.run(
+        agent._add_must_visits(session, ['都江堰景区'], far_check=False)
+    )
+    # must_visits 的保留由 _sync_wish_rows 依真实心愿行维护；夹具无行时被清为既有语义，本测只钉披露
+    names = [
+        i.name
+        for day in session.plan.days
+        for i in day.items
+        if isinstance(i, VisitItem) and i.category != 'food'
+    ]
+    timed_placed = [
+        i.name
+        for day in session.plan.days
+        for i in day.items
+        if isinstance(i, VisitItem) and i.category != 'food' and i.start_time is not None
+    ]
+    assert not any('都江堰' in (n or '') for n in timed_placed)  # 不静默上卡
+    # 整件被丢=诚实披露分支；无时刻幸存=既有披露分支——都算诚实
+    assert "排不下" in str(notes_l)
+    assert any("暂未排入" in str(a) for a in session.plan.assumptions)
+
