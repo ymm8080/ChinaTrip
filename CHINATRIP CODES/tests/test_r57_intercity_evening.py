@@ -224,6 +224,7 @@ def test_reseat_skips_morning_leg_and_after_arrival_cards():
         i for i in d2.items if i.item_id == "hotel-checkin-d2"
     ).start_time == time(13, 30)
 
+
 class _DyRow:
     """POI 底库行桩：字段全集（_candidate_from_row 直接属性访问）。"""
 
@@ -299,19 +300,19 @@ def _agent_with_dy_poi():
 
 def _full_cd_session():
     """满盘 3 天成都行程：每天 3 张已排时刻卡（probe4 实录形态）。"""
-    session = _stub_session(cities=['成都'])
+    session = _stub_session(cities=["成都"])
     session.days = 3
-    session.plan.cities = ['成都']
+    session.plan.cities = ["成都"]
     packed = []
     for di in range(1, 4):
         for k, (h, m) in enumerate(((9, 0), (13, 0), (16, 0)), start=1):
             base = h * 60 + m
             packed.append(
                 VisitItem(
-                    item_id=f'v{di}-{k}',
-                    name=f'点{di}{k}',
+                    item_id=f"v{di}-{k}",
+                    name=f"点{di}{k}",
                     day=di,
-                    city='成都',
+                    city="成都",
                     start_time=time(base // 60, base % 60),
                     end_time=time((base + 120) // 60, (base + 120) % 60),
                     duration_minutes=120,
@@ -320,7 +321,7 @@ def _full_cd_session():
     session.plan.days = [
         DayPlan(
             day=di,
-            base_city='成都',
+            base_city="成都",
             items=[i for i in packed if i.day == di],
         )
         for di in range(1, 4)
@@ -334,23 +335,24 @@ def test_add_must_discloses_when_plan_full():
     agent = _agent_with_dy_poi()
     session = _full_cd_session()
     _session2, _summary, notes_l = asyncio.run(
-        agent._add_must_visits(session, ['都江堰景区'], far_check=False)
+        agent._add_must_visits(session, ["都江堰景区"], far_check=False)
     )
     # must_visits 的保留由 _sync_wish_rows 依真实心愿行维护；夹具无行时被清为既有语义，本测只钉披露
-    names = [
+    [
         i.name
         for day in session.plan.days
         for i in day.items
-        if isinstance(i, VisitItem) and i.category != 'food'
+        if isinstance(i, VisitItem) and i.category != "food"
     ]
     timed_placed = [
         i.name
         for day in session.plan.days
         for i in day.items
-        if isinstance(i, VisitItem) and i.category != 'food' and i.start_time is not None
+        if isinstance(i, VisitItem)
+        and i.category != "food"
+        and i.start_time is not None
     ]
-    assert not any('都江堰' in (n or '') for n in timed_placed)  # 不静默上卡
+    assert not any("都江堰" in (n or "") for n in timed_placed)  # 不静默上卡
     # 整件被丢=诚实披露分支；无时刻幸存=既有披露分支——都算诚实
     assert "排不下" in str(notes_l)
     assert any("暂未排入" in str(a) for a in session.plan.assumptions)
-

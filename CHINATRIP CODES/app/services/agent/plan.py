@@ -21457,8 +21457,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     # 去排入」而行程无卡）。
                     notes.append(
                         L(
-                            f"「{name}」当前行程排不下——已记为必去，"
-                            f"后续重排会优先安排",
+                            f"「{name}」当前行程排不下——已记为必去，后续重排会优先安排",
                             f"{name} doesn't fit the current plan — "
                             "kept as a must-visit for the next "
                             "re-schedule; pick another day or free up "
