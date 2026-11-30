@@ -349,6 +349,9 @@ def test_reanchor_keeps_early_morning_card_that_still_has_an_anchor():
         end_time=time(8, 29),
         duration_minutes=30,
         anchor_location=GeoPoint(lon=116.4, lat=39.9),
+        # R70（2026-11-30）：残值复位只动「无活锚」的早卡——本用例钉
+        # 的「07:59 赶 08:30 班车」正是点选班次（用户权威），夹具补上。
+        access_chosen_depart="08:30",
     )
     day = DayPlan(
         day=5,

@@ -25,6 +25,7 @@ HOTEL. 加酒店卡」）：前一晚住店（当天有 hotel-night 卡）的次
 
 from datetime import time
 
+from app.services.itinerary.legs import OUTBOUND_CARD_PREFIX
 from app.services.itinerary.models import (
     HOTEL_SETTLE_MINUTES,
     INTERCITY_BUFFER_MINUTES,
@@ -805,18 +806,53 @@ def _morning_window_exact(dp: DayPlan) -> bool:
     return first is None or isinstance(first, TransferItem)
 
 
+def _day_has_live_early_anchor(dp: DayPlan) -> bool:
+    """当天是否还有「撑得住日始（08:30）前离店」的活锚。
+
+    晨卡早于日始只在两类情况下成立：首件是转场件（离港值机缓冲）、或
+    当天有早于 09:00 的官方场次（升旗 fixed_sessions——07:27 旗 →
+    06:27 离店是设计内正确）。点选过班次 / 引擎接驳卡在场的天一律视为
+    有锚（点选值是用户权威，残值复位不碰）。
+    """
+    first = _first_timed_item(dp, skip_placeholders=True)
+    if first is None or isinstance(first, TransferItem):
+        return True
+    for it in dp.items:
+        if getattr(it, "access_chosen_depart", None) or getattr(
+            it, "access_chosen_return", None
+        ):
+            return True
+        if str(getattr(it, "item_id", "") or "").startswith(OUTBOUND_CARD_PREFIX):
+            return True
+        sessions = getattr(it, "fixed_sessions", None)
+        if sessions:
+            try:
+                earliest = min(_minutes_of(t) for t in sessions)
+            except Exception:  # noqa: BLE001 — 场次脏值=保守当有锚
+                return True
+            if earliest - HOTEL_MORNING_GAP_MINUTES < HOTEL_MORNING_EARLIEST_MINUTES:
+                return True
+    return False
+
+
 def _stale_early_morning(card: VisitItem, dp: DayPlan, cur_end: int, end: int) -> bool:
     """占位晨卡上「早于日始、又没有锚撑着」的时刻 = 旧锚残值，允许后移。
 
     2026-11-22 用户实录「D5 晨卡时刻仍是 05:15（慕田峪远郊锚，reanchor 只
     回拨不后移）」：05:15 = 「08:30 班车 − 西安酒店→前门打车 195 分」，是按
     **错城**算出来的离店时刻。城被拨正的那天由 `sync_stay_cities` 复位时刻，
-    这里只兜「窗唯一」的天（首件是城际/班车转场件、或空天）：那种天离店没有
-    偏好的余地，早于日始的占位卡只能是旧锚残值。三条件同时成立才后移：
+    这里先兜「窗唯一」的天（首件是城际/班车转场件、或空天）：那种天离店
+    没有偏好的余地，早于日始的占位卡只能是旧锚残值。
+
+    2026-11-30 续（用户实录「DAY7 首站故宫，酒店出发 06:27」）：景点日也
+    兜——06:27 = 「07:27 升旗 − 30 − 30」，升旗卡被移除后首站变故宫
+    09:00，残值永挂（06:57 出发 + 33 分车程 = 07:30 到场空等 90 分钟）。
+    景点日放行过用户权威三闸 + 活锚检查（`_day_has_live_early_anchor`）：
       ① 系统占位卡（用户验证过的真实酒店一律不动）；
       ② 现时刻早于日始 08:30，且重算窗口更晚；
-      ③ 当天晨窗唯一（`_morning_window_exact`）——景点/接驳日不算：那里
-         07:15 这类早卡是「点选班次」的产物（R13q 晨卡随班次同移），不许抬走。
+      ③ 卡未钉住（pinned）、未 depart_locked（用户改过离店时刻）、
+         未 access_chosen_depart（点选过班次）；
+      ④ 当天确无活锚（转场件 / 早于 09:00 的场次 / 点选班次 / 引擎接驳卡）。
     """
     if not _hotel_placeholder(card) or end <= cur_end:
         return False
@@ -824,7 +860,15 @@ def _stale_early_morning(card: VisitItem, dp: DayPlan, cur_end: int, end: int) -
         return False
     if _minutes_of(card.start_time) >= HOTEL_MORNING_EARLIEST_MINUTES:
         return False
-    return _morning_window_exact(dp)
+    if _morning_window_exact(dp):
+        return True
+    if getattr(card, "pinned", False):
+        return False
+    if getattr(card, "depart_locked", False):
+        return False
+    if getattr(card, "access_chosen_depart", None):
+        return False
+    return not _day_has_live_early_anchor(dp)
 
 
 def reanchor_hotel_mornings(

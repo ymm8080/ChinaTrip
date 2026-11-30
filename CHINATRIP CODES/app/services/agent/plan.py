@@ -34989,6 +34989,13 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         start_min = start.hour * 60 + start.minute
         end_min = start_min + dur
         edited.start_time = start
+        if is_hotel_morning(edited):
+            # R70（2026-11-30 用户实录「DAY7 首站故宫，酒店出发
+            # 06:27」）：用户显式改时=离店权威——落 depart_locked，
+            # 后续 reanchor 的「日始前残值复位」不得把它当旧锚残值
+            # 抬回 08:30（R21 晨卡改时语义的保护面；点选班次另有
+            # access_chosen_depart 把门）。
+            edited.depart_locked = True
         edited.end_time = (
             time(end_min // 60, end_min % 60) if end_min < 24 * 60 else None
         )

@@ -148,6 +148,12 @@ class VisitItem(BaseModel):
     access_chosen_return: str | None = None
     access_ticket_url: str | None = None
     access_official_url: str | None = None
+    # 用户显式改过晨卡离店时刻（retime / set-leg-departure，2026-11-30）：
+    # 用户权威离店锁——reanchor 的「日始前残值复位」
+    # （_stale_early_morning）不再把它当旧锚残值抬回 08:30。与 pinned
+    # 同族（用户意图持久化），但不动 solver/拖拽语义（钉住会改变重排
+    # 行为，本标记只关残值复位）。
+    depart_locked: bool = False
     next_leg_detail: dict | None = None
     # Iron rule 19: user-confirmed items must not be moved by solver/LLM.
     pinned: bool = False
