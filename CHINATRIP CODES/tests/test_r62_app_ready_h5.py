@@ -148,6 +148,28 @@ def test_frontend_missing_check_matches_backend_catalog():
     assert 'n === "passport" && t.doc_type !== "passport"' in html
 
 
+def test_after_save_hint_is_cancelled_by_later_toasts():
+    """保存后的延迟「下一步」提示：后续去注册/标记/复制先取消它。
+
+    线上走查实录：保存链路本身要几秒，1.5 秒的定时提示会晚于用户随后的
+    「已打开注册页」提示落下并把它盖掉。
+    """
+    html = _html()
+    mod = _module(html)
+    assert "function arCancelAfter() {" in mod
+    assert "AR.afterTimer = setTimeout(" in mod  # 定时器句柄留档，才撤得掉
+    # 调用点恰 4 处：保存后重置、复制、去注册、回写状态
+    assert mod.count("arCancelAfter();") == 4
+    # 三处提示入口的第一句就是撤旧提示（函数头下一行）
+    flat = mod.replace("\r\n", "\n")
+    for head in (
+        "function arCopyText(text) {",
+        "function arStart(app) {",
+        "async function arSet(appId, status) {",
+    ):
+        assert head + "\n  arCancelAfter();" in flat, head
+
+
 def test_i18n_en_words():
     txt = (STATIC / "i18n.js").read_text(encoding="utf-8")
     for key in AR_KEYS:

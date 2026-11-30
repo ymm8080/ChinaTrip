@@ -7229,7 +7229,7 @@ document.getElementById("tvWipe").onclick = (e) => busy(e.target, async () => {
  * 本人在官方页完成验证码/短信码/隐私同意 → 回来点「已注册」/「已登录可用」，名片出徽章。
  * 程序不代填第三方页面、不碰验证码：各平台注册都带图形/滑块/短信/邮件码与本人同意，
  * 绕过=违反平台条款并踩《网络安全法》第 29 条（2025 修正）；没有用户邮箱密码时验证码只能本人读取。 */
-const AR = { catalog: null, travelers: [], sel: null };
+const AR = { catalog: null, travelers: [], sel: null, afterTimer: 0 };
 const AR_LEVEL = { pending: 0, opened: 1, registered: 2, verified: 3 };
 
 function arApp(id) {
@@ -7266,6 +7266,7 @@ function arMissing(t, app) {
 }
 
 function arCopyText(text) {
+  arCancelAfter(); // 新提示要出，先撤保存后的延迟「下一步」提示
   if (!text || !navigator.clipboard || !navigator.clipboard.writeText) return false;
   navigator.clipboard.writeText(text)
     .then(() => toast(I18N.tf("me.ar.copied", "已复制，到注册页粘贴")))
@@ -7304,6 +7305,7 @@ function arSheet(app, kit, miss) {
 }
 
 function arStart(app) {
+  arCancelAfter(); // 新提示要出，先撤保存后的延迟「下一步」提示
   const t = arTraveler();
   if (!t) { toast(I18N.tf("me.ar.noTraveler", "请先保存出行人")); return; }
   const miss = arMissing(t, app);
@@ -7334,6 +7336,7 @@ function arStart(app) {
 }
 
 async function arSet(appId, status) {
+  arCancelAfter(); // 新提示要出，先撤保存后的延迟「下一步」提示
   const t = arTraveler();
   if (!t) return;
   await api("/api/v1/travelers/" + t.id + "/apps/" + appId, { status: status }, "PUT");
@@ -7437,7 +7440,17 @@ function arAfterSave() {
   // 保存出行人后把视线带到流水线（自动开第三方注册页不可行，见上方说明）
   const grid = document.getElementById("arGrid");
   if (grid && grid.scrollIntoView) grid.scrollIntoView({ behavior: "smooth", block: "start" });
-  setTimeout(() => toast(I18N.tf("me.ar.afterSave", "下一步：在下方「出行 App 注册流水线」逐个完成注册")), 1500);
+  // 延迟 1.5 秒再提示；线上接口慢时保存链路本身要几秒，这个定时提示会晚于用户随后的
+  // 「去注册/标记/复制」提示落下并把它盖掉——所以后续提示一律先撤它（arCancelAfter）。
+  arCancelAfter();
+  AR.afterTimer = setTimeout(() => {
+    AR.afterTimer = 0;
+    toast(I18N.tf("me.ar.afterSave", "下一步：在下方「出行 App 注册流水线」逐个完成注册"));
+  }, 1500);
+}
+
+function arCancelAfter() {
+  if (AR.afterTimer) { clearTimeout(AR.afterTimer); AR.afterTimer = 0; }
 }
 
 /* ================= 订单回填（预订 tab 底部，铁律 22 跳转埋点闭环） ================= */
