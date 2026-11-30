@@ -17280,6 +17280,7 @@ def _fill_leftover_with_diverse_sights(
     bench: list[UnplacedCandidate] | None = None,
     morning_only: bool = False,
     reopen_days: set[int] | None = None,
+    day1_floor_minutes: int | None = None,
 ) -> list[str]:
     """景点排完、餐卡排完之后，用空余时间补「类型多样」的下一个景点。
 
@@ -17359,6 +17360,11 @@ def _fill_leftover_with_diverse_sights(
             ]
             walls = [*fixed, *meal_windows]
             floor = _day_fill_floor(day)
+            # R57d：day1 出发时刻地板（comment_day_start / brief「LEAVE
+            # HOTEL ON 11AM」）——晨卡尾之外的最早出发约束，填充不得排进
+            # 出发前（实录 M50 09:00：applier 未跑时晨卡尾仍是 08:30）。
+            if day.day == 1 and day1_floor_minutes:
+                floor = max(floor, int(day1_floor_minutes))
             # 族亲和（2026-11-16）：当天已有可数件时只补同片区候选。
             day_pts = [
                 (float(i.location.lon), float(i.location.lat))
@@ -33811,6 +33817,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         avoid: set[str] | None = None,
         morning_only: bool = False,
         reopen_days: set[int] | None = None,
+        day1_floor_minutes: int | None = None,
     ) -> list[str]:
         """收尾第③步的候选池装配（2026-11-15 拍板，2026-11-16 接线）。
 
@@ -33848,6 +33855,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             bench=bench,
             morning_only=morning_only,
             reopen_days=reopen_days,
+            day1_floor_minutes=day1_floor_minutes,
         )
 
     async def fill_leftover_gaps(
@@ -33967,11 +33975,18 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 return evicted
             if _filled and not _holes:
                 return evicted
+        # R57d：day1 出发时刻地板（comment_day_start / brief「LEAVE HOTEL
+        # ON 11AM」）随缝进填充——出发前时段不得被多样性补点占用。
+        day1_floor_minutes = None
+        _hm = _parse_hm(getattr(session, "comment_day_start", "") or "")
+        if _hm is not None:
+            day1_floor_minutes = _hm.hour * 60 + _hm.minute
         notes = await self._fill_leftover_time(
             session.plan,
             avoid=set(session.avoid_sites or ()),
             morning_only=morning_only,
             reopen_days=set(demoted_days),
+            day1_floor_minutes=day1_floor_minutes,
         )
         if notes:
             # 补点后必须再过地理不变式：紧簇归位 + 簇日纯度（2026-11-16）。
