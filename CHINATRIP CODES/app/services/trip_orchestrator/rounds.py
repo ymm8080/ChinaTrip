@@ -137,20 +137,25 @@ def _site_list_round_open(session) -> bool:
     )
 
 
+def _is_site_card(item) -> bool:
+    """行程卡是否是「要去的景点」：餐/酒店/交通卡、合成卡、系统卡都不算。"""
+    if not isinstance(item, VisitItem) or item.synthetic:
+        return False
+    if (item.category or "") in _SITE_LIST_SKIP_CATEGORIES:
+        return False
+    if str(item.item_id or "").startswith(_SITE_LIST_SYSTEM_ID_PREFIXES):
+        return False
+    return bool(str(item.name or "").strip())
+
+
 def _plan_site_names_by_city(plan) -> dict[str, list[str]]:
     """行程里的景点卡（按天/时刻顺序）→ 城市 → 景点名（行程序，去重）。"""
     groups: dict[str, list[str]] = {}
     for day in plan.days:
         for item in day.items:
-            if not isinstance(item, VisitItem) or item.synthetic:
+            if not _is_site_card(item):
                 continue
-            if (item.category or "") in _SITE_LIST_SKIP_CATEGORIES:
-                continue
-            if str(item.item_id or "").startswith(_SITE_LIST_SYSTEM_ID_PREFIXES):
-                continue
-            name = str(item.name or "").strip()
-            if not name:
-                continue
+            name = str(item.name).strip()
             names = groups.setdefault(str(getattr(item, "city", "") or ""), [])
             if name not in names:
                 names.append(name)
@@ -453,7 +458,10 @@ class RoundsMixin:
     ) -> tuple[PlanSession, str, ChangeSummary | None]:
         """清单确认轮的落点：没改 → 直接放行已排好的那版；有改 → 取消的
         删卡并记入排除（同时撤出必去，防重排回魂），加入的按必去插进现有
-        行程——其余卡不动，不整盘重排。mandatory=整份保留清单（含加入的）。"""
+        行程——其余卡不动，不整盘重排。mandatory=整份保留清单（含加入的）；
+        重排顺手补进来的候选不留在行程里（用户只确认过他看过的那份清单）。"""
+        from app.services.agent.plan import _same_site
+
         pending = list(session.pending_sites)
         alt_names = [
             n for names in (session.pending_site_alts or {}).values() for n in names
@@ -523,10 +531,38 @@ class RoundsMixin:
                 )
                 for name in added:
                     session.site_kinds.setdefault(name, "sight")
+                before = [
+                    item.name
+                    for day in session.plan.days
+                    for item in day.items
+                    if _is_site_card(item)
+                ]
                 session, change, add_note = await self._add_must_visits(
                     session, added, far_check=False
                 )
                 session.state = "ready"
+                # 重排有空位会顺手补别的候选（引擎既有行为）——但用户刚在清单上
+                # 看过「未纳入」却没勾：新补进来、不在确认清单里的卡去掉。
+                extra = [
+                    item.name
+                    for day in session.plan.days
+                    for item in day.items
+                    if _is_site_card(item)
+                    and not any(_same_site(item.name, b) for b in before)
+                    and not any(_same_site(item.name, a) for a in added)
+                ]
+                if extra:
+                    self._drop_sites_from_plan(session, extra, record=False)
+                    notes.append(
+                        L(
+                            "重排时自动补入的 "
+                            + "、".join(extra)
+                            + " 不在你确认的清单里，已去掉",
+                            "auto-filled during re-arranging ("
+                            + ", ".join(extra)
+                            + ") were removed: not on your confirmed list",
+                        )
+                    )
                 parts.append(
                     L(
                         "加入 " + "、".join(added) + "（按必去排入）",
@@ -546,11 +582,13 @@ class RoundsMixin:
         return session, reply, change
 
     def _drop_sites_from_plan(
-        self, session: PlanSession, names: list[str]
+        self, session: PlanSession, names: list[str], *, record: bool = True
     ) -> list[str]:
         """清单里被取消的景点：与删卡按钮同款收口——从行程删卡、当天时间链
         压缩、记入排除项（选点池不再自动选回）；同时撤出必去/手建名单，否则
-        下一次重排会把它当必去排回来。返回实际从行程里删掉的卡名。"""
+        下一次重排会把它当必去排回来。返回实际从行程里删掉的卡名。
+        record=False 只删卡（重排自动补入、不在确认清单里的卡），不动排除项
+        与必去/手建名单。"""
         from app.services.agent.hotel_stays import reanchor_hotel_cards
         from app.services.agent.plan import _same_site
         from app.services.itinerary import mutate
@@ -582,17 +620,24 @@ class RoundsMixin:
                 )
                 session.plan = new_plan
                 self.reflow_after_delete(session, days={i.day for i in targets})
-                self.sync_removals_to_trip_items(plan_before, diffs, session=session)
+                if record:
+                    # 只删卡时不记「不想去」：这些候选用户并没有拒绝
+                    self.sync_removals_to_trip_items(
+                        plan_before, diffs, session=session
+                    )
                 removed = [item.name for item in targets]
-        session.must_visits = [m for m in (session.must_visits or []) if not _hit(m)]
-        session.created_sites = [
-            m for m in (session.created_sites or []) if not _hit(m)
-        ]
-        avoid = list(session.avoid_sites or [])
-        for name in names:
-            if not any(_same_site(name, a) for a in avoid):
-                avoid.append(name)
-        session.avoid_sites = avoid
+        if record:
+            session.must_visits = [
+                m for m in (session.must_visits or []) if not _hit(m)
+            ]
+            session.created_sites = [
+                m for m in (session.created_sites or []) if not _hit(m)
+            ]
+            avoid = list(session.avoid_sites or [])
+            for name in names:
+                if not any(_same_site(name, a) for a in avoid):
+                    avoid.append(name)
+            session.avoid_sites = avoid
         return removed
 
     async def _split_site_answer(

@@ -398,6 +398,21 @@ def test_confirm_add_alt_rides_add_must_visits(monkeypatch):
                     end_time=time(15, 30),
                 )
             )
+        # 引擎编辑重排有空位会顺手补候选（线上实录）——其中两个正是卡片上
+        # 「未纳入」里用户没勾的
+        for i, filler in enumerate(("南京东路步行街", "田子坊")):
+            session.plan.days[1].items.append(
+                VisitItem(
+                    item_id=f"fill-{i}",
+                    name=filler,
+                    city="上海",
+                    day=2,
+                    category="sight",
+                    duration_minutes=60,
+                    start_time=time(16, 0),
+                    end_time=time(17, 0),
+                )
+            )
         session.state = "ready"
         return session, None, ""
 
@@ -407,8 +422,11 @@ def test_confirm_add_alt_rides_add_must_visits(monkeypatch):
     assert calls == [(["八达岭长城"], {"far_check": False})]
     assert _visit_names(out["plan"]) == [*_SITES, "八达岭长城"]
     assert "加入 八达岭长城" in out["reply"]
+    # 重排顺手补进来的候选不在确认清单里：去掉并说明；不记入「不想去」
+    assert "不在你确认的清单里，已去掉" in out["reply"]
     s = _session_of(client, body["session_id"])
     assert "八达岭长城" in s.must_visits
+    assert s.avoid_sites == []
 
 
 def test_confirm_reports_names_outside_the_list():
