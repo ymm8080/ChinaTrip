@@ -2990,7 +2990,7 @@ async function bookDirect(name, city, url, isShow) {
 // 🍚 MORE→美团 App（2026-11-26 用户令「点击就直接 CALL 美团APP」；2026-11-29
 // 用户令「应该转到美团本地生活页面」）：移动端直唤美团 App 本地生活首页——
 // Android=intent:// 包装裸 scheme（包名 com.sankuai.meituan，Chrome 自带
-// browser_fallback_url 兜底，不再携带 web 容器 URL）；iOS=imeituan://。
+// browser_fallback_url 兜底，不再携带 web 容器 URL）；iOS=imeituan://www.meituan.com/home。
 // 桌面端不试 scheme（未注册协议只会弹系统对话框，纯扰民）→ 返回 false，
 // 由调用方开美团本地生活网页版。
 function mtLaunchMeituan(webUrl) {
@@ -3001,16 +3001,16 @@ function mtLaunchMeituan(webUrl) {
   try {
     if (isAndroid) {
       window.location.href =
-        "intent://home#Intent;scheme=imeituan;package=com.sankuai.meituan;S.browser_fallback_url=" +
+        "intent://www.meituan.com/home#Intent;scheme=imeituan;package=com.sankuai.meituan;S.browser_fallback_url=" +
         encodeURIComponent(webUrl || "") + ";end";
     } else {
-      window.location.href = "imeituan://"; // 裸 scheme=美团 App 本地生活首页
+      window.location.href = "imeituan://www.meituan.com/home"; // 美团 App 首页（社区实证路由）
     }
     return true;
   } catch (e) { return false; }
 }
 // 美团订流（2026-11-07 用户拍板；2026-11-26 加 App 直唤，跟踪/挂单不变）：
-// ①点击零延迟直唤美团 App 本地生活首页（裸 imeituan://，不走 web 容器网页——
+// ①点击零延迟直唤美团 App 本地生活首页（imeituan://www.meituan.com/home 社区实证路由，不走 web 容器网页——
 // 2026-11-29 用户令「应该转到美团本地生活页面」）；②App 已接管（页面转后台）
 // 只挂 2 分钟跟踪器、不再弹网页；没接走（未装 App/桌面）→ 开美团本地生活
 // 网页版 www.meituan.com（无联盟参数，2026-11-29 起按钮不消费后端 authorization_url）。
