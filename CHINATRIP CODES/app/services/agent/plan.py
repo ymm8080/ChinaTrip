@@ -21443,6 +21443,36 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                                 "pick another day or free up time first",
                             )
                         )
+            placed_or_kept = {
+                item.name
+                for day in session.plan.days
+                for item in day.items
+                if any(_name_dup(n, item.name) for n in added)
+            }
+            for name in added:
+                if not any(_name_dup(name, x) for x in placed_or_kept):
+                    # 整件被修复环丢弃（满盘无解）：must_visits 仍持有，
+                    # 覆盖横幅与后续重排会优先安排——回复必须如实披露而
+                    # 不是只报成功（2026-11-30 都江堰案实录：回复报「按必
+                    # 去排入」而行程无卡）。
+                    notes.append(
+                        L(
+                            f"「{name}」当前行程排不下——已记为必去，"
+                            f"后续重排会优先安排",
+                            f"{name} doesn't fit the current plan — "
+                            "kept as a must-visit for the next "
+                            "re-schedule; pick another day or free up "
+                            "time first",
+                        )
+                    )
+                    session.plan.assumptions.append(
+                        L(
+                            f"「{name}」已记为必去；当前行程较满暂未排入，覆盖优先",
+                            f"{name} is kept as a must-visit; the current "
+                            "plan is full, coverage prioritizes it",
+                        )
+                    )
+
             notes.extend(repair_notes)
         self._sync_wish_rows(session)
         self._sync_planned_rows(session)
