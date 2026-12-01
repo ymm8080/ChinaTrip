@@ -3,7 +3,8 @@
 
 用户令（2026-11-29）「CLICK SITE WILL TURN TO AMAP, YET DEFAULT START POINT
 SHOULD BE CURRENT ADDRESS. FIX」。接线断言（纯前端 index.html / i18n.js / sw.js）：
-- openAmapNavTo 定义恰 1 次；site-link 委托分支改走该函数（mode=car，旧内联 window.open 零残留）；
+- openAmapNavTo 定义恰 1 次；site-link 委托分支改走该函数（mode=car，
+  旧内联 window.open 零残留）；
 - 函数内复用既有 wgs2gcj（浏览器 WGS-84 → 高德 GCJ-02）并拼 from= 改址、断 opener；
 - 定位不可用/被拒/超时 = finish("") 保留原窗（移动端高德 from 空=自动定位兜底）；
 - i18n en 词条 card.nav.fromMe；sw 版本 >= v176（下限守门，防并行抢号误红）。

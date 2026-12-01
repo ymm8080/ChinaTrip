@@ -337,7 +337,8 @@ def test_add_must_discloses_when_plan_full():
     _session2, _summary, notes_l = asyncio.run(
         agent._add_must_visits(session, ["都江堰景区"], far_check=False)
     )
-    # must_visits 的保留由 _sync_wish_rows 依真实心愿行维护；夹具无行时被清为既有语义，本测只钉披露
+    # must_visits 的保留由 _sync_wish_rows 依真实心愿行维护；夹具无行时被清为既有语义，
+    # 本测只钉披露
     [
         i.name
         for day in session.plan.days
