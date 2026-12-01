@@ -206,7 +206,27 @@ def test_intake_not_shown_when_date_only_in_preferences_with_brief_city():
     body = resp.json()
     assert body["state"] != "intake"
     assert body.get("start_date_hint") is None
-    assert (body.get("plan") or {}).get("start_date") == "2026-11-30"
+    # 起点滚年语义（<today 进下一年）：夹具文本写死 11-30，12 月起解析
+    # 结果是「今天之后最近的 11-30」——期望值随运行日期滚（写死
+    # 2026-11-30 的断言在 12-01 起必挂：跨月界失效实录）。
+    from datetime import (
+        date as _date,
+    )
+    from datetime import (
+        datetime as _dt,
+    )
+    from datetime import (
+        timedelta as _td,
+    )
+    from datetime import (
+        timezone as _tz,
+    )
+
+    _today = (_dt.now(_tz.utc) + _td(hours=8)).date()
+    _exp = _date(_today.year, 11, 30)
+    if _exp < _today:
+        _exp = _date(_today.year + 1, 11, 30)
+    assert (body.get("plan") or {}).get("start_date") == _exp.isoformat()
 
 
 def test_intake_not_shown_when_form_days_present():

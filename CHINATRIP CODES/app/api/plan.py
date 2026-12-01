@@ -274,6 +274,20 @@ def _text_date_span_days(text: str) -> int | None:
         if cand < today:
             cand = date(today.year + 1, mon, int(m.group(1)))
         days.append(cand)
+    # R75b（2026-12-01 邻域门禁 solo 红溯源）：逐族独立滚年（<today 进
+    # 下一年）在月界翻转后把跨月/跨年区间两端推到不同年——「11月30号到
+    # 12月7号」12 月起首端点滚到明年、跑出负跨度；「12月30号到1月5号」
+    # 元旦区间跑出 371 天——双双 None，天数直推失效、回落行前卡弹窗
+    # （2026-11-23 拍板场景回归）。collect 顺序=文本出现序（finditer 按
+    # 文本序产出、掩码不改变相对序）：后端点 < 前端点时按滚年语义整体
+    # +1 年，单日期/散布多日期形状不变（归一后跨度仍出 1..30 → None
+    # 走既有闸），且结果与「今天」解耦。
+    for _i in range(1, len(days)):
+        while days[_i] < days[_i - 1]:
+            try:
+                days[_i] = date(days[_i].year + 1, days[_i].month, days[_i].day)
+            except ValueError:  # 2月29 → 平年落 2-28
+                days[_i] = date(days[_i].year + 1, days[_i].month, 28)
     if len(set(days)) < 2:
         return None
     span = (max(days) - min(days)).days + 1
