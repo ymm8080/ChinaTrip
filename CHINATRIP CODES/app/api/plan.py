@@ -712,8 +712,6 @@ async def start_plan_from_itinerary(
     from app.services.agent.plan import _apply_flag_schedule
 
     _apply_flag_schedule(plan)
-    # R72 出站口接线：✏️ 修改会话开档即傍晚自愈（此前 GET 读闸兜底）。
-    await _heal_intercity_at_turn(session, agent)
     store.save(session)
     # 2026-11-13（陕历博仍躺心愿单案）：开档即对账看板——心愿单里已落排的
     # 翻已排期，已排期里本行程没有的回心愿单。
@@ -1122,6 +1120,8 @@ async def _heal_intercity_evening_stubs(
                 )
             )
     return notes
+    return notes
+    return notes
 
 
 def _reseat_arrival_hotel_after_intercity(
@@ -1226,31 +1226,6 @@ def _reseat_arrival_hotel_after_intercity(
     agent._replay_measured_legs(candidate)
     session.plan = candidate
     return notes
-
-
-async def _heal_intercity_at_turn(session: PlanSession, agent: PlanningAgent) -> None:
-    """R72 出站口接线（2026-11-30 治本收口）：新生成/重排盘的回合出站
-    也走 R57 城际傍晚自愈 + 到达酒店重座——此前只有 GET 读闸与改乘/
-    班次两个显式操作口有这条链，聊天首答（start/确认轮/换局/主车道）
-    仍是 09:00 早班桩，要刷新一次才被读闸改掉。幂等；plan 为空零动作；
-    keep/both 引擎盘按 GET 读闸同款守卫跳过（引擎盘的接驳/顺延口径
-    自愈链不认，读闸同样跳过）。"""
-    if session.plan is None:
-        return
-    if str(getattr(session, "sequence_choice", "") or "") in ("keep", "both"):
-        return
-    for note in await _heal_intercity_evening_stubs(session, agent):
-        logger.warning(
-            "plan/session %s intercity-evening turn-heal: %s",
-            session.session_id,
-            note,
-        )
-    for note in _reseat_arrival_hotel_after_intercity(session, agent):
-        logger.warning(
-            "plan/session %s intercity-hotel-turn-reseat: %s",
-            session.session_id,
-            note,
-        )
 
 
 @router.get("/plan/{session_id}")
@@ -2026,8 +2001,6 @@ async def start_plan(
                 session.plan.assumptions.append(_note)
             if _note not in session.assumptions:
                 session.assumptions.append(_note)
-    # R72 出站口接线：新生成首屏即傍晚自愈（此前聊天首答带 09:00 桩）。
-    await _heal_intercity_at_turn(session, agent)
     _audit_must_coverage(session)
     _save_session(agent, store, session)
     body: dict = {"session_id": session.session_id, "state": session.state}
@@ -2139,8 +2112,6 @@ async def message_plan(
             raise HTTPException(status_code=502, detail="llm_error") from exc
         if session.plan is not None and not consume_fast_turn(session.session_id):
             await agent.refresh_legs(session)
-        # R72 出站口接线：确认轮出的新盘即傍晚自愈。
-        await _heal_intercity_at_turn(session, agent)
         _save_session(agent, store, session)
         body = _plan_turn_body(session, reply, change)
         body["lane"] = {"lane": "main", "intent": "confirm_round"}
@@ -2317,8 +2288,6 @@ async def message_plan(
                 f"{session.days or '?'} days "
                 "(the previous itinerary was left untouched).",
             )
-            # R72 出站口接线：换局引擎盘同口径（GET 读闸对它也会跑）。
-            await _heal_intercity_at_turn(session, agent)
             _save_session(agent, store, session)
             body = _plan_turn_body(session, reply, None)
             body["new_trip"] = True
@@ -2367,8 +2336,6 @@ async def message_plan(
                     dict.fromkeys([*(session.must_visits or []), *_fb_musts])
                 )
         session.confirm_sites = _keep_site_list
-        # R72 出站口接线：换局 legacy 盘同口径。
-        await _heal_intercity_at_turn(session, agent)
         _save_session(agent, store, session)
         body = _plan_turn_body(session, reply, None)
         body["new_trip"] = True
@@ -2459,8 +2426,6 @@ async def message_plan(
     fast_turn = consume_fast_turn(session.session_id)
     if session.plan is not None and not fast_turn:
         await agent.refresh_legs(session)
-    # R72 出站口接线：主车道新盘/重排盘即傍晚自愈（幂等）。
-    await _heal_intercity_at_turn(session, agent)
     _save_session(agent, store, session)
     body = _plan_turn_body(session, reply, change, alternatives=not fast_turn)
     body["lane"] = {"lane": "main", "intent": decision.intent}
@@ -3238,9 +3203,6 @@ async def confirm_plan_sites(
                 session.alt_session_id = _alt.session_id
         except Exception:
             logger.warning("plan/sites_confirm alt-plan failed", exc_info=True)
-    # R72 出站口接线：确认卡落盘即傍晚自愈（sequence_choice 已由
-    # confirm_sites 落会话，keep/both 由助手内守卫跳过）。
-    await _heal_intercity_at_turn(session, agent)
     _save_session(agent, store, session)
     return _plan_turn_body(session, reply, change)
 
