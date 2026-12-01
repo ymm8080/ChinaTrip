@@ -530,19 +530,9 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
                     # 距离/方式/分钟/费用全空，H5 只能回落裸卡名
                     # 「🚕 乘车前往下一站·约 N 分钟」（用户实报的第二种形式）。
                     continue
-                if str(getattr(item, "item_id", "") or "").startswith(
-                    RETURN_CARD_PREFIX
-                ):
-                    # R66b（2026-11-30 R66 收尾遗留）：响应投影回城卡
-                    # （attach_return_cards 建卡，detail 带 owner_item_id
-                    # 指回被投影景区卡）的班次明细/购票字段是投影时算好的，
-                    # leg_pairs 不以它成对——清了班次区就空、没有回写方。
-                    # heal 尾部全量 annotate 不得清它。引擎落盘的
-                    # access-return-* 卡 detail 无 owner_item_id，不在豁免
-                    # 内：照旧清腿、由下方收口重推导（现行为不变）。
-                    _ret_det = getattr(item, "next_leg_detail", None)
-                    if isinstance(_ret_det, dict) and _ret_det.get("owner_item_id"):
-                        continue
+                # R66b 曾在此加「仅 owner_item_id 投影卡豁免」分支；R70b（a2a0b399）把
+                # access-return- 并入上面的全量豁免，本分支不可达，2026-12-01 删。
+                # 引擎/投影回城卡明细都由该豁免保留；裸卡由 annotate 开头自愈重建。
                 _clear_leg(item)
     for a, b, km in leg_pairs(plan):
         if only_missing and _has_leg(a):

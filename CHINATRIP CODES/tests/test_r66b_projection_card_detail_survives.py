@@ -4,8 +4,9 @@
 R66 收尾遗留：heal 尾部全量 annotate 会把 attach_return_cards 刚建好的
 投影回城卡（detail 带 owner_item_id 指回景区卡）连 detail 一起清——卡面
 start/end 保留但班次列表/购票链接/候车信息全空。leg_pairs 不以回城卡成对，
-清了没有回写方。引擎落盘的 access-return-* 卡（detail 无 owner_item_id）
-不在豁免内：照旧清腿、由收口重推导。
+清了没有回写方。R70b（a2a0b399）随后把豁免扩大到全部 access-return-*，
+引擎落盘卡（detail 无 owner_item_id）同样保留字段；R66b 的「仅 owner」
+分支不可达，2026-12-01 删——第三测按现行语义断言。
 """
 
 from datetime import time
@@ -100,8 +101,12 @@ def test_projection_card_detail_survives_full_annotate():
     assert (_card_of(out).next_leg_detail or {}).get("owner_item_id") == "mt"
 
 
-def test_engine_card_without_owner_still_cleared():
-    """引擎落盘回城卡（detail 无 owner_item_id）不在豁免内：照旧清腿重推导。"""
+def test_engine_card_without_owner_kept_by_r70b_exemption():
+    """引擎落盘回城卡（detail 无 owner_item_id）按 R70b 全量豁免保留字段：
+
+    R66b 当年「照旧清腿」的断言已被 R70b 的行为变更取代（其分支不可达，
+    2026-12-01 删）；本测按现行语义钉：字段保留 + 景区卡收口重挂回城链。
+    """
     engine_card = VisitItem(
         item_id=f"{RETURN_CARD_PREFIX}mt",
         name="回城",
@@ -121,9 +126,9 @@ def test_engine_card_without_owner_still_cleared():
     card = next(
         i for i in plan.days[0].items if i.item_id.startswith(RETURN_CARD_PREFIX)
     )
-    assert card.next_leg_detail is None
-    assert card.distance_to_next_km is None
-    assert card.next_leg_minutes is None
+    assert card.next_leg_detail == {"mode": "access", "depart_time": "16:00"}
+    assert card.distance_to_next_km == 1.0
+    assert card.next_leg_mode == "taxi"
     # 景区卡照常经班次库重挂回城链（引擎卡不挡收口）
     wall = next(i for i in plan.days[0].items if i.item_id == "mt")
     assert (wall.next_leg_detail or {}).get("direction") == "return"
