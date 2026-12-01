@@ -2962,6 +2962,57 @@ def _city_leg_start_days(
     return out
 
 
+def _city_day_has_content(
+    items: list[VisitItem] | None, day_no: int, city: str
+) -> bool:
+    """进城腿窗的类级谓词（R76，2026-12-01）：指定城市在指定日是否有
+    「游玩内容」——非 TransferItem、非酒店卡、非结构卡（leg-bridge-/
+    taxi-board-/access-/xfer- 前缀）且城匹配。生成端出腿
+    （_arrival_leg_window）与 GET 读闸守卫（_heal_intercity_evening_stubs）
+    共用同一谓词：到达城当日有内容 → 上午班（整天归到达城）；仅出发城
+    有内容 → 午后窗（原城留守、傍晚进城）。酒店卡不算内容：到达城夜卡
+    在转场日恒在场，算内容会让傍晚窗永不触发；结构卡（接驳/班车/桥卡）
+    是排程管件，不是游玩安排。
+    """
+    _city = _norm_city(city)
+    for x in items or []:
+        if isinstance(x, TransferItem):
+            continue
+        if getattr(x, "day", None) != day_no:
+            continue
+        if str(getattr(x, "category", "") or "") == "hotel":
+            continue
+        iid = str(getattr(x, "item_id", "") or "")
+        if iid.startswith(("leg-bridge-", "taxi-board-", "access-", "xfer-")):
+            continue
+        if _norm_city(str(getattr(x, "city", "") or "")) != _city:
+            continue
+        return True
+    return False
+
+
+def _arrival_leg_window(
+    visits: list[VisitItem] | None,
+    leg_day: int,
+    from_city: str,
+    to_city: str,
+) -> tuple[int, tuple[time, time] | None]:
+    """R76 进城腿（去程/hop）窗决策（生成端，类级）：到达城当日有游玩
+    内容 → 上午班 (9, None)（整天归到达城——既有口径）；否则出发城当日
+    有内容 → 午后窗 (17, (12:00,21:00))（原城留守、傍晚进城，与 GET 读闸
+    _heal_intercity_evening_stubs/手动改乘同窗）；两城当日都无内容 →
+    上午班（默认整天归到达城）。返程腿窗不在此（既有拍板：早回上午窗/
+    末日傍晚窗）。出腿时决定=先验形状，溢出由排程链 untimed+警告诚实
+    降级（fallback 铁律4），不做事后挪卡——R72fp 实证「交付端挪已排卡」
+    三类破坏（跨城挪天/夜卡缓冲违约/编辑基线被改）的结构性替代；
+    「转场日当天还要玩到达城」的形状由内容判定天然保护（R57i 挂账）。"""
+    if _city_day_has_content(visits, leg_day, to_city):
+        return 9, None
+    if _city_day_has_content(visits, leg_day, from_city):
+        return 17, (time(12, 0), time(21, 0))
+    return 9, None
+
+
 def _schedule_text(ranges: dict[str, tuple[int, int]]) -> str:
     parts = []
     for city, (lo, hi) in ranges.items():
@@ -30373,6 +30424,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         dest_starts: list[int] | None = None,
         start_date: str | None = None,
         intercity_mode: str = "auto",
+        visits: list[VisitItem] | None = None,
     ) -> tuple[list[TransferItem], list[str]]:
         transfers: list[TransferItem] = []
         assumptions: list[str] = []
@@ -30399,7 +30451,13 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 # （2026-11-06：>600km 航班优先、≤600km 火车优先，见
                 # _build_transfers 主体）；腿别标签只用于 assumptions 措辞
                 # 与返程窗，距离未知时退回 11-04 旧口径（去程/返程航班优先）。
-                legs.append((origin, dests[0], min(starts[0], days), 9, None, "去程"))
+                # R76：出发时刻/窗按当日内容类级决定（_arrival_leg_window）
+                # ——到达城当日有内容=上午班（既有口径）；仅出发城有内容=
+                # 午后窗（原城留守、傍晚进城，首答即正确，不再靠 GET 读闸
+                # 事后挪卡）。
+                _d0_day = min(starts[0], days)
+                _d0_h, _d0_win = _arrival_leg_window(visits, _d0_day, origin, dests[0])
+                legs.append((origin, dests[0], _d0_day, _d0_h, _d0_win, "去程"))
             for k in range(1, len(dests)):
                 if _norm_city(dests[k - 1]) == _norm_city(dests[k]):
                     continue  # 同城腿无班次可查，不占转场
@@ -30416,17 +30474,25 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 # 回城日早于末日=尾城有真实停留：走上午窗（中午前到城，下午
                 # 起可用）；末日回城保持 15:00-21:00 傍晚窗（白天归末位目的地）。
                 early_return = bool(is_return and ret_day < days)
+                if is_return:
+                    _hop_h = 9 if early_return else 17
+                    _hop_win = (
+                        (time(7, 0), time(12, 0))
+                        if early_return
+                        else (time(15, 0), time(21, 0))
+                    )
+                else:
+                    # R76：hop=到达城进城腿，同去程口径按当日内容出窗。
+                    _hop_h, _hop_win = _arrival_leg_window(
+                        visits, ret_day, dests[k - 1], dests[k]
+                    )
                 legs.append(
                     (
                         dests[k - 1],
                         dests[k],
                         ret_day,
-                        9 if early_return else (17 if is_return else 9),
-                        (
-                            (time(7, 0), time(12, 0))
-                            if early_return
-                            else ((time(15, 0), time(21, 0)) if is_return else None)
-                        ),
+                        _hop_h,
+                        _hop_win,
                         "返程" if is_return else None,
                     )
                 )
@@ -31074,6 +31140,9 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             dest_starts=_city_leg_start_days(cities, days, city_days, origin_days),
             start_date=start_date,
             intercity_mode=intercity_mode,
+            # R76：visits 随腿决策进 _build_transfers——进城腿窗按「到达城/
+            # 出发城当日内容」类级判定（首答即正确，R57i 挂账治本第一步）。
+            visits=visits,
         )
 
         transfers_by_day: dict[int, list[TransferItem]] = {}

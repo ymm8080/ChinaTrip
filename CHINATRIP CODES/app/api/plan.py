@@ -76,6 +76,7 @@ from app.services.agent.plan import (
     PlanSessionStore,
     PoiStoreUnavailableError,
     _brief_is_route_declaration,
+    _city_day_has_content,
     _count_text_dates,
     _enforce_city_coherence,
     _extract_transport_numbers,
@@ -940,7 +941,7 @@ async def _heal_intercity_evening_stubs(
 ) -> list[str]:
     """R57 城际傍晚读闸（2026-11-29 用户令「城市交通腿放在下午/晚上
     到达，不要早上到达」）：存量会话的去程/中途城际腿还钉在早晨桩
-    （mock MU1001 09:00）上——按新口径改选傍晚班（15:00-21:00 窗内
+    （mock MU1001 09:00）上——按新口径改选傍晚班（12:00-21:00 窗内
     最早，mock=17:00），受影响天非钉重排（复用改乘链
     _apply_transfer_schedule）。只认「mode=flight 且 flight_no=MU1001
     且 09:00 出发且不到达出发城」的旧桩：早回上午窗（回城日早于末日
@@ -1007,6 +1008,26 @@ async def _heal_intercity_evening_stubs(
                         f"目的地当日有钉住景点在傍晚到达前，城际腿保留上午班（{frm}→{to}）",
                         f"Destination-day pinned sight precedes the evening arrival; "
                         f"intercity leg kept on the morning flight ({frm}→{to})",
+                    )
+                )
+            continue
+        # R76 守卫②（生成端意图 > 傍晚偏好）：到达城当日有任何游玩内容
+        # （非酒店/结构卡，与生成端 _arrival_leg_window 同一谓词）→ 保留
+        # 上午桩。傍晚化会把这批内容挪出当日，而挪天不看次日归属哪城
+        # （R72fp 类1「西湖挪第 2 天」）；上午班整天归到达城=首答即正确。
+        # 仅出发城有内容的天才傍晚化（R57 既有口径，_stub_session 形状）。
+        if _city_day_has_content(
+            (_day_plan.items if _day_plan else None) or [], day_no, to
+        ):
+            if not any(
+                "保留上午班" in str(a) and frm in str(a)
+                for a in session.plan.assumptions
+            ):
+                session.plan.assumptions.append(
+                    L(
+                        f"目的地当日已有游玩安排，城际腿保留上午班（{frm}→{to}）",
+                        f"Destination-day itinerary already set; intercity leg "
+                        f"kept on the morning flight ({frm}→{to})",
                     )
                 )
             continue
@@ -1133,8 +1154,6 @@ async def _heal_intercity_evening_stubs(
                     f"day-start window (day {_day.day})",
                 )
             )
-    return notes
-    return notes
     return notes
 
 
