@@ -707,6 +707,56 @@ def materialize_plan(
             # 返程腿殿后（列表序≈时间序）：白天游玩卡在前，傍晚回城收尾。
             _last_day.items.append(_ret_card)
 
+    # R75（2026-12-01 用户实报「上海→杭州 2 天，day1=杭州且全程无去程腿」
+    # 线上取证会话 ts-20261201091503192095）：上面的标签扫描从 day2 起——
+    # day1 标签≠出发城时（C-17 缺省零约束下目的地可被自由分到 day1），
+    # 行程从第一天起就「无来路」：用户第一天人在出发城，盘面却从目的地
+    # 开局且永远没有去程城际卡。按同一口径补 day1 去程腿（origin→day1
+    # 标签城，日始 8:30 同款）：compact 以其为固定屏障右推当天可动卡，
+    # push_after_intercity 同享；用户填了行前班次时 apply_intake_legs
+    # 会把真实班次钉到这张腿上（后于本段跑），班次号经
+    # /transfers/{item_id}/tno 回填（同 xfer-d%d）。守卫与上方循环同形：
+    # 单城 / day1 空盘 / day1 首卡已是腿 / day1 标签=出发城 → 零动作。
+    if (
+        len(_req_cities) > 1
+        and days
+        and days[0].items
+        and not isinstance(days[0].items[0], TransferItem)
+        and days[0].base_city
+        and _norm_city(days[0].base_city) != _norm_city(_req_cities[0])
+    ):
+        _o_from = _norm_city(_req_cities[0])
+        _o_to = days[0].base_city
+        _o_mode = "train"
+        _o_minutes = 120
+        try:
+            from ..inputs.travel import haversine_km
+
+            _a = _city_coord(_o_from)
+            _b = _city_coord(_o_to)
+            if _a and _b:
+                _km = haversine_km(_a[1], _a[0], _b[1], _b[0])
+                if _km > 600:
+                    _o_mode = "flight"
+                    _o_minutes = 150
+        except Exception:  # noqa: BLE001 - 距离判失败退火车口径
+            pass
+        _o_dep = 8 * 60 + 30  # 日始（DAY_START_MINUTES 同值）
+        days[0].items.insert(
+            0,
+            TransferItem(
+                item_id="xfer-d%d" % days[0].day,
+                day=days[0].day,
+                seq=0,
+                from_city=_o_from,
+                to_city=_o_to,
+                mode=_o_mode,
+                start_time=_hhmm(_o_dep),
+                end_time=_hhmm(_o_dep + _o_minutes),
+                duration_minutes=_o_minutes,
+            ),
+        )
+
     # R17（2026-11-22 用户实录「第四天西安→北京，酒店应该住北京，测试显示
     # 西安」）：夜卡/晨卡城市上面按 `_day_label`（当日多数城）落——跨城日到达
     # 城的卡还没排进来时多数城仍是出发城，夜卡于是写「西安」，次日晨卡继承它
