@@ -53,8 +53,10 @@ def test_seam_source_gates_untouched():
     """回归哨：R59b 的源码门测试不因本文件变化漂移。"""
     import io as _io
     import os as _os
+    from pathlib import Path as _Path
 
-    root = _os.environ.get("R63_REPO", r"D:\chinatrip\CHINATRIP CODES")
+    # 缺省走本仓根（跨平台），R63_REPO 仍可显式覆盖
+    root = _os.environ.get("R63_REPO", str(_Path(__file__).resolve().parents[1]))
     src = _io.open(
         _os.path.join(root, "app", "services", "agent", "plan.py"), encoding="utf-8"
     ).read()

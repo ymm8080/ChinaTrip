@@ -45,10 +45,10 @@ def test_plan_send_supports_preset_without_touching_input():
 
 
 def test_new_confirm_round_retires_old_boxes():
-    with (STATIC / "index.html").open(encoding="utf-8", newline="") as f:  # 保留 CRLF
-        html = f.read()
+    # 跨平台换行归一：Windows 检出 CRLF / CI(Linux) 检出 LF，同一片段两种形态都算
+    html = (STATIC / "index.html").read_text(encoding="utf-8").replace("\r\n", "\n")
     anchor = (
-        'if (body.state === "site_confirm" && (body.sites || []).length) {\r\n'
+        'if (body.state === "site_confirm" && (body.sites || []).length) {\n'
         "    closeSiteChipBoxes();"
     )
     assert anchor in html

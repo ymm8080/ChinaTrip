@@ -432,8 +432,10 @@ def test_demoted_must_carries_flags():
 def test_seam_disclosure_wiring_present():
     import io
     import os
+    from pathlib import Path
 
-    root = os.environ.get("R59B_REPO", r"D:\chinatrip\CHINATRIP CODES")
+    # 缺省走本仓根（跨平台），R59B_REPO 仍可显式覆盖
+    root = os.environ.get("R59B_REPO", str(Path(__file__).resolve().parents[1]))
     src = io.open(os.path.join(root, "app", "api", "plan.py"), encoding="utf-8").read()
     assert src.count("seam_attempted_local") >= 2, "缝尝试标记接线"
     assert "求解引擎未能承接本次生成" in src, "未承接必须披露"
