@@ -118,7 +118,9 @@ def _facts_reply(**kw) -> str:
 def _dec2() -> str:
     """Dec 02 of the current year, rolling over after it passes."""
     today = date.today()
-    year = today.year if (today.month, today.day) < (12, 2) else today.year + 1
+    # 当天（12-02）未过 → 今年；过了（12-03 起）→ 下一年，
+    # 与解析器 candidate < today 的滚年口径一致
+    year = today.year if (today.month, today.day) <= (12, 2) else today.year + 1
     return f"{year}-12-02"
 
 
