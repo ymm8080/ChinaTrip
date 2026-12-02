@@ -730,9 +730,18 @@ def snapshot_from_request(
         }
 
     else:
-        n_cities = max(1, len(city_list))
-
-        share = {c: (int(days or 1) / n_cities) for c in city_list}
+        # R82（2026-12-02）：缺省均分也按 C-17 语义排除出发城——
+        # origin_days=0 时出发城不占活动窗，把它的 fill 候选均进池会让
+        # 「上海→杭州 2 天」解出 day2=上海（出发城）的伪反序盘；闭合
+        # 尾城（==出发城，返程标记不占窗）同 norm 一并排除。
+        stay_list = list(city_list)
+        if len(city_list) > 1 and int(origin_days or 0) < 1:
+            origin_norm = _city_norm(city_list[0])
+            stay_list = [c for c in city_list if _city_norm(c) != origin_norm]
+            if not stay_list:
+                stay_list = [city_list[-1]]
+        n_cities = max(1, len(stay_list))
+        share = {c: (int(days or 1) / n_cities) for c in stay_list}
 
     total_w = sum(share.values()) or 1.0
 
@@ -2621,9 +2630,7 @@ def _align_site_days_to_windows(session, site_days: dict[str, int]) -> dict[str,
     if moved:
         session.sequence_notes = [
             "文字日程的天号与分城顺序冲突，已按路线顺序调整："
-            + "、".join(
-                "%s 第%d天→第%d天" % (n, d, nd) for n, d, nd in moved
-            ),
+            + "、".join("%s 第%d天→第%d天" % (n, d, nd) for n, d, nd in moved),
             "Text-itinerary days re-aligned to the route order: "
             + "; ".join("%s day %d -> %d" % (n, d, nd) for n, d, nd in moved),
         ]
