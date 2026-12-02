@@ -1790,29 +1790,52 @@ def _engine_declines(outcome, snapshot) -> bool:
     """R24/R25：是否仍需回落 legacy——非引擎/盘缺失/缩天盘/退化盘且必去不全在场。
 
 
-
     缩天盘先经 _recover_outcome 重试；重试仍缩天=真缺陷，回落安全网并披露
-
     （残缺盘绝不静默交付）。退化盘但「必去全在场」不回落（R19(1) 拍板：
-
     legacy 再丢必去，比空日引擎盘更差）；调用方放行引擎盘并补披露假设。
 
+    R79（2026-12-02）：回落必须留痕——生产 c04b81f7 案 decline 零日志、
+    telemetry fallback_reason 恒 null，归因耗一夜；本函数是唯一判定位，
+    带实测值打点后任何回落一眼可归因。
     """
 
     from .entry import ENGINE_CPSAT
 
     if outcome.engine != ENGINE_CPSAT:
+        logger.warning(
+            "trip_solver: engine declines (engine=%r)",
+            getattr(outcome, "engine", None),
+        )
         return True
 
     plan = getattr(outcome, "plan", None)
 
     if plan is None:
+        logger.warning("trip_solver: engine declines (plan is None)")
         return True
 
     if _plan_shrunk(plan, snapshot):
+        logger.warning(
+            "trip_solver: engine declines (shrunk: days=%r expected=%r)",
+            len(getattr(plan, "days", None) or []),
+            _expected_days(snapshot),
+        )
         return True
 
-    return bool(_degenerate_plan(plan)) and not _musts_all_placed(outcome, snapshot)
+    degenerate = bool(_degenerate_plan(plan))
+    musts_ok = _musts_all_placed(outcome, snapshot)
+    if degenerate and not musts_ok:
+        logger.warning(
+            "trip_solver: engine declines (degenerate=%r musts_all_placed=%r "
+            "days=%r expected=%r)",
+            degenerate,
+            musts_ok,
+            len(getattr(plan, "days", None) or []),
+            _expected_days(snapshot),
+        )
+        return True
+
+    return False
 
 
 def generate_session_via_trip_solver(

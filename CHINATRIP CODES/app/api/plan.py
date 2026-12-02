@@ -1911,6 +1911,43 @@ async def start_plan(
                     logger.warning("plan/start: leg backfill failed", exc_info=True)
     except Exception:
         logger.exception("plan/start trip_solver seam failed; legacy serves")
+    if trip_session is None:
+        # R79（2026-12-02）：缝未承接必须留痕——闸未过/引擎回落两路都要
+        # 能一眼归因（c04b81f7 生产实录 decline 零日志，归因耗一夜）。
+        # import 失败路径由上方 exception 日志归因，此处闸值取不到时
+        # 如实标 import-failed。
+        try:
+            _gate = (
+                engine_flag(),
+                serving_ready()[0],
+                seam_plain_shape(
+                    brief=start_brief,
+                    images=request.images,
+                    arrival_date=request.arrival_date,
+                    departure_date=request.departure_date,
+                    start_date=request.start_date,
+                    days=ts_days,
+                    cities=start_cities,
+                    origin_days=start_origin_days,
+                ),
+            )
+        except Exception:
+            _gate = ("import-failed", "-", "-")
+        logger.warning(
+            "plan/start: seam did not serve, legacy takes over "
+            "(gate_engine=%r gate_ready=%r gate_shape=%r attempted=%r "
+            "outcome_engine=%r outcome_fallback=%r disclosures=%r)",
+            _gate[0],
+            _gate[1],
+            _gate[2],
+            seam_attempted_local,
+            getattr(trip_outcome, "engine", None),
+            getattr(trip_outcome, "fallback", None),
+            [
+                str(d.get("zh", ""))[:40]
+                for d in (getattr(trip_outcome, "disclosures", None) or [])
+            ],
+        )
     if trip_session is not None:
         session = trip_session
     else:

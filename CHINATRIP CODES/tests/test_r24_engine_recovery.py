@@ -207,3 +207,25 @@ def test_engine_serves_healthy_plan():
     out = SimpleNamespace(engine=ENGINE_CPSAT, plan=_plan(_sight("c1")))
     out.solution = _placed("c1").solution
     assert live._engine_declines(out, snap) is False
+
+
+def test_engine_declines_degenerate_logs_reason(caplog):
+    # R79：回落必须留痕——decline 时带谓词与实测值打点（c04b81f7 案）。
+    import logging as _logging
+
+    snap = _snapshot([("c1", None)], [])
+    out = SimpleNamespace(engine=ENGINE_CPSAT, plan=_plan())
+    with caplog.at_level(_logging.WARNING, logger="app.services.trip_solver.live"):
+        assert live._engine_declines(out, snap) is True
+    assert any("engine declines" in r.getMessage() for r in caplog.records)
+
+
+def test_engine_serves_healthy_plan_no_decline_warning(caplog):
+    # 健康盘照常放行，不得打 decline 留痕（告警只归属真回落）。
+    import logging as _logging
+
+    snap = _snapshot([("c1", "r1")], ["r1"], days=1)
+    out = SimpleNamespace(engine=ENGINE_CPSAT, plan=_plan(_sight("c1")))
+    with caplog.at_level(_logging.WARNING, logger="app.services.trip_solver.live"):
+        assert live._engine_declines(out, snap) is False
+    assert not any("engine declines" in r.getMessage() for r in caplog.records)
