@@ -44,6 +44,7 @@ def _snapshot(days):
         request=SimpleNamespace(days=days, lang="zh", cities=("上海",)),
         candidates=(),
         weather=(),
+        schema_version=2,
     )
 
 
@@ -91,7 +92,7 @@ def test_escalation_rejected_when_not_better(monkeypatch):
     calls = []
 
     def fake_solve(enriched, budget_s=0.0, **kw):
-        calls.append((budget_s, kw.get("tier2_det")))
+        calls.append((budget_s, kw.get("tier_det"), kw.get("tier2_det")))
         return SimpleNamespace(status="FEASIBLE")
 
     monkeypatch.setattr(
@@ -105,7 +106,9 @@ def test_escalation_rejected_when_not_better(monkeypatch):
         live._escalate_degenerate(_snapshot(5), _Outcome(_plan(0, 2, 0, 0, 0)), 3.0)
         is None
     )
-    assert calls and calls[0][1] == live.LIVE_ESCALATION_TIER2_DET
+    assert calls and calls[0][2] == live.LIVE_ESCALATION_TIER2_DET
+    # 雨天卡点在 weather_days 层（1.2 地板）：升级必须同时抬基础层
+    assert calls[0][1] == live.LIVE_ESCALATION_TIER_DET
     assert calls[0][0] >= live.LIVE_ESCALATION_BUDGET_S
 
 
@@ -153,6 +156,14 @@ def _stub_seam(monkeypatch, first_plan, escalated):
         live, "_escalate_degenerate", lambda snap, out, budget: escalated
     )
     monkeypatch.setattr(live, "_fill_detail_from_store", lambda plan, store: 0)
+    # 回落遥测（R79b 接入）需要完整快照字段：测试桩把 emitters 打成恒真
+    monkeypatch.setattr(
+        "app.services.trip_solver.telemetry.fallback_telemetry",
+        lambda snap, reason="": {"reason": reason},
+    )
+    monkeypatch.setattr(
+        "app.services.trip_solver.telemetry.emit", lambda rec, tag=None: rec
+    )
 
 
 def test_seam_escalates_degenerate_plan(monkeypatch):

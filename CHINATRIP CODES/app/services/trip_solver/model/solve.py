@@ -493,6 +493,7 @@ def solve_snapshot(
     *,
     hint: Optional["Solution"] = None,
     use_ladder: bool = True,
+    tier_det: Optional[float] = None,
     tier2_det: Optional[float] = None,
 ) -> Solution:
     """F-24 entry: budgeted deterministic solve; optional previous-solution
@@ -509,12 +510,14 @@ def solve_snapshot(
     # 相应放宽（disclosed raise，F-62 收敛口径=预算内）
     extra = []
     solve_kwargs = {"hint": hint}
-    # R80（2026-12-02）：调用方显式提 tier② 确定性时限（空白日升级重解用）——
-    # 函数级生效（小池同样吃覆盖值），只抬不降：池规模定标值是下限。
+    # R80（2026-12-02）：调用方显式提层时限（空白日升级重解用）——函数级生效
+    # （小池同样吃覆盖值），只抬不降：池规模定标值 / weather_days 地板是下限。
+    if tier_det is not None and tier_det > 0:
+        solve_kwargs["tier_det"] = float(tier_det)
     if tier2_det is not None and tier2_det > 0:
         solve_kwargs["tier2_det"] = float(tier2_det)
     if len(enriched.snapshot.candidates) > 20:
-        solve_kwargs["tier_det"] = 0.5
+        solve_kwargs["tier_det"] = max(float(solve_kwargs.get("tier_det") or 0.0), 0.5)
         # R8-S4：tier② 按池规模再定标（×n/20、上限 4×；36 候选→0.9）；
         # 墙钟随 tier② 增量微提（满载下 dtime 的墙钟换算会放大，Q3 披露）
         solve_kwargs["tier2_det"] = max(

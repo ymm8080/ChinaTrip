@@ -50,8 +50,9 @@ logger = logging.getLogger(__name__)
 #: 搜不到更好就保留原 outcome（回落语义不变），搜到就由引擎承接。
 #: 6 天以上单次升级仍搜不满（需按日窗分解求解，另案）——此处不硬撑。
 LIVE_ESCALATION_MAX_DAYS = 5
+LIVE_ESCALATION_TIER_DET = 4.0
 LIVE_ESCALATION_TIER2_DET = 4.0
-LIVE_ESCALATION_BUDGET_S = 15.0
+LIVE_ESCALATION_BUDGET_S = 45.0
 
 
 POOL_LIMIT_PER_CITY = 30
@@ -2029,10 +2030,11 @@ def generate_session_via_trip_solver(
 
     outcome = _recover_outcome(snapshot, outcome, budget_s)
 
-    # R80：仍有整天空白 → 一次确定性升级重解（引擎翻盘，胜过回落 legacy）。
+    # R80：引擎盘退化（整天空白或无景点）→ 一次确定性升级重解（胜过回落 legacy）。
 
-    if _degenerate_plan(getattr(outcome, "plan", None)) and _empty_plan_days(
-        getattr(outcome, "plan", None)
+    if (
+        _degenerate_plan(getattr(outcome, "plan", None))
+        and getattr(outcome, "plan", None) is not None
     ):
         escalated = _escalate_degenerate(snapshot, outcome, budget_s)
 
@@ -2208,10 +2210,11 @@ def replan_session_via_trip_solver(
 
     outcome = _recover_outcome(snapshot, outcome, budget_s)
 
-    # R80：仍有整天空白 → 一次确定性升级重解（引擎翻盘，胜过回落 legacy）。
+    # R80：引擎盘退化（整天空白或无景点）→ 一次确定性升级重解（胜过回落 legacy）。
 
-    if _degenerate_plan(getattr(outcome, "plan", None)) and _empty_plan_days(
-        getattr(outcome, "plan", None)
+    if (
+        _degenerate_plan(getattr(outcome, "plan", None))
+        and getattr(outcome, "plan", None) is not None
     ):
         escalated = _escalate_degenerate(snapshot, outcome, budget_s)
 
@@ -3061,6 +3064,34 @@ def _empty_plan_days(plan) -> list:
     return out
 
 
+def _plan_day_signature(plan) -> tuple:
+    """退化程度签名（越小越好）：(整天空白日数, 无景点记 1)。
+
+    引擎自己的退化判定 `_degenerate_plan` 有两种形态——任一天全空、或全程观光
+    卡为零（只排了餐卡）——升级必须两种形态都算数（生产 HTTP 形状实测：盘面每天
+    只有餐卡时没有『空白日』，旧触发条件漏判）。
+
+    """
+
+    empty = len(_empty_plan_days(plan))
+
+    sights = 0
+
+    from app.services.itinerary.models import VisitItem
+
+    for day in list(getattr(plan, "days", None) or []):
+        for item in list(getattr(day, "items", None) or []):
+            if isinstance(item, VisitItem) and (item.category or "") not in (
+                "food",
+                "hotel",
+                "transport",
+                "transfer",
+            ):
+                sights += 1
+
+    return (empty, 0 if sights else 1)
+
+
 def _escalate_degenerate(snapshot, outcome, budget_s):
     """R80：退化盘（有整天空白）一次确定性升级重解——回落 legacy 前最后的
 
@@ -3097,7 +3128,10 @@ def _escalate_degenerate(snapshot, outcome, budget_s):
         enriched = enrich(snapshot, flag_times=_flag_times_for(snapshot))
 
         solution = solve_snapshot(
-            enriched, budget_s=raised, tier2_det=LIVE_ESCALATION_TIER2_DET
+            enriched,
+            budget_s=raised,
+            tier_det=LIVE_ESCALATION_TIER_DET,
+            tier2_det=LIVE_ESCALATION_TIER2_DET,
         )
 
         if solution.status not in ("OPTIMAL", "FEASIBLE"):
@@ -3109,7 +3143,7 @@ def _escalate_degenerate(snapshot, outcome, budget_s):
 
         remained = _empty_plan_days(new_plan)
 
-        if len(remained) >= len(empty):
+        if _plan_day_signature(new_plan) >= _plan_day_signature(plan):
             return None
 
         new_plan.assumptions = list(getattr(new_plan, "assumptions", None) or []) + [
