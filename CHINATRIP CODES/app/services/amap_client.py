@@ -700,6 +700,41 @@ class AmapClient:
             "polyline": [point for step in steps for point in step["polyline"]],
         }
 
+    async def driving_route(
+        self,
+        origin: str,
+        destination: str,
+        *,
+        origin_id: str | None = None,
+        destination_id: str | None = None,
+    ) -> dict:
+        """驾车路线（R58 2026-11-29）：打车腿的实测距离/时长来源。
+
+        /v3/direction/driving 只有 origin/destination（v5 才有 *_id 参数，
+        这里收下不用，保持与 walking_route 同构的鸭子类型签名）。返回与
+        walking_route 同形：{distance_m, duration_s, steps, polyline}——
+        腿富化只取前两个。"""
+        params = {
+            "key": self._key,
+            "origin": origin,
+            "destination": destination,
+            "output": "JSON",
+        }
+        data = await self._request_json(
+            "/direction/driving", params, timeout_seconds=self._route_timeout_seconds
+        )
+        route = data.get("route")
+        paths = route.get("paths") if isinstance(route, dict) else None
+        if not isinstance(paths, list) or not paths or not isinstance(paths[0], dict):
+            # 同起终点合法；图商可能回空 paths。
+            return {"distance_m": 0, "duration_s": None, "steps": [], "polyline": []}
+        return {
+            "distance_m": _parse_int(paths[0].get("distance")),
+            "duration_s": _parse_int(paths[0].get("duration")),
+            "steps": [],
+            "polyline": [],
+        }
+
     async def distance(
         self, origins: list[str], destination: str, *, type_: int = 1
     ) -> list[dict]:
