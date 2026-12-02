@@ -2252,8 +2252,10 @@ def replan_session_via_trip_solver(
 
     session.plan = outcome.plan
 
-    session.assumptions = list(getattr(outcome.plan, "assumptions", []) or []) + list(
-        extra_assumptions or []
+    session.assumptions = (
+        list(getattr(outcome.plan, "assumptions", []) or [])
+        + list(extra_assumptions or [])
+        + list(getattr(session, "sequence_notes", None) or [])
     )
 
     session.state = "ready"
@@ -2563,9 +2565,17 @@ def _overlay_chosen_departures(snapshot, session):
 
 
 def _sequence_must_days(session) -> dict[str, int] | None:
-    """R25：keep 选边时把文字日程的「第N天」带进快照（C-25 硬钉）。"""
+    """R25：keep 选边时把文字日程的「第N天」带进快照（C-25 钉天）。
 
-    if str(getattr(session, "sequence_choice", "") or "") not in ("keep", "both"):
+    R81（2026-12-02）：天号先与分城窗口（C-17 同源）对齐——文字日程把
+    后城写在前城之前时钳进该城窗口（城内相对序保留），任何改动经
+    session.sequence_notes 披露（keep 语义被改必须写明改了哪天）。
+    """
+
+    if str(getattr(session, "sequence_choice", "") or "") not in (
+        "keep",
+        "both",
+    ):
         return None
 
     out = {
@@ -2574,7 +2584,50 @@ def _sequence_must_days(session) -> dict[str, int] | None:
         if isinstance(d, int) and d > 0
     }
 
+    if out and len(list(getattr(session, "cities", None) or [])) >= 2:
+        out = _align_site_days_to_windows(session, out)
+
     return out or None
+
+
+def _align_site_days_to_windows(session, site_days: dict[str, int]) -> dict[str, int]:
+    """R81：文字日程天号按各城 C-17 窗口钳位（同源判定，不造窗外钉子）。
+
+    窗口外城市（离开城/池外）钳不了——原样保留交给绑定链兜底；有改动
+    时写 session.sequence_notes（zh/en 两行）随 replan assumptions 出站。
+    """
+    from .model.c17_city_days import _norm, city_day_windows
+
+    windows = city_day_windows(
+        list(getattr(session, "cities", None) or []),
+        int(getattr(session, "days", 0) or 1),
+        dict(getattr(session, "city_days", None) or {}),
+        int(getattr(session, "origin_days", 0) or 0),
+    )
+    site_cities = dict(getattr(session, "site_cities", None) or {})
+    moved: list[tuple[str, int, int]] = []
+    out: dict[str, int] = {}
+    for name, day in site_days.items():
+        city = str(site_cities.get(name) or "")
+        win = windows.get(_norm(city)) if city else None
+        if win is None:
+            out[name] = day
+            continue
+        lo, hi = win
+        new_day = min(max(int(day), lo), hi)
+        if new_day != day:
+            moved.append((name, int(day), int(new_day)))
+        out[name] = new_day
+    if moved:
+        session.sequence_notes = [
+            "文字日程的天号与分城顺序冲突，已按路线顺序调整："
+            + "、".join(
+                "%s 第%d天→第%d天" % (n, d, nd) for n, d, nd in moved
+            ),
+            "Text-itinerary days re-aligned to the route order: "
+            + "; ".join("%s day %d -> %d" % (n, d, nd) for n, d, nd in moved),
+        ]
+    return out
 
 
 def _session_snapshot(
