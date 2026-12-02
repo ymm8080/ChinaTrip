@@ -1786,6 +1786,39 @@ def _recover_outcome(snapshot, outcome, budget_s):
     return retry
 
 
+def _decline_reason(outcome, snapshot) -> Optional[str]:
+    """R79：回落归因串（None=不回落）。_engine_declines 与两处回落站
+    点共用，保证日志与 telemetry fallback 事件同源同值；串内带实测值。"""
+
+    from .entry import ENGINE_CPSAT
+
+    if getattr(outcome, "engine", "") != ENGINE_CPSAT:
+        return "engine=%r" % (getattr(outcome, "engine", None),)
+
+    plan = getattr(outcome, "plan", None)
+
+    if plan is None:
+        return "plan is None"
+
+    if _plan_shrunk(plan, snapshot):
+        return "shrunk: days=%r expected=%r" % (
+            len(getattr(plan, "days", None) or []),
+            _expected_days(snapshot),
+        )
+
+    degenerate = bool(_degenerate_plan(plan))
+    musts_ok = _musts_all_placed(outcome, snapshot)
+    if degenerate and not musts_ok:
+        return "degenerate=%r musts_all_placed=%r days=%r expected=%r" % (
+            degenerate,
+            musts_ok,
+            len(getattr(plan, "days", None) or []),
+            _expected_days(snapshot),
+        )
+
+    return None
+
+
 def _engine_declines(outcome, snapshot) -> bool:
     """R24/R25：是否仍需回落 legacy——非引擎/盘缺失/缩天盘/退化盘且必去不全在场。
 
@@ -1795,44 +1828,14 @@ def _engine_declines(outcome, snapshot) -> bool:
     legacy 再丢必去，比空日引擎盘更差）；调用方放行引擎盘并补披露假设。
 
     R79（2026-12-02）：回落必须留痕——生产 c04b81f7 案 decline 零日志、
-    telemetry fallback_reason 恒 null，归因耗一夜；本函数是唯一判定位，
-    带实测值打点后任何回落一眼可归因。
+    telemetry fallback_reason 恒 null，归因耗一夜；归因串抽到
+    _decline_reason，日志与 fallback 事件同源同值。
     """
 
-    from .entry import ENGINE_CPSAT
+    reason = _decline_reason(outcome, snapshot)
 
-    if outcome.engine != ENGINE_CPSAT:
-        logger.warning(
-            "trip_solver: engine declines (engine=%r)",
-            getattr(outcome, "engine", None),
-        )
-        return True
-
-    plan = getattr(outcome, "plan", None)
-
-    if plan is None:
-        logger.warning("trip_solver: engine declines (plan is None)")
-        return True
-
-    if _plan_shrunk(plan, snapshot):
-        logger.warning(
-            "trip_solver: engine declines (shrunk: days=%r expected=%r)",
-            len(getattr(plan, "days", None) or []),
-            _expected_days(snapshot),
-        )
-        return True
-
-    degenerate = bool(_degenerate_plan(plan))
-    musts_ok = _musts_all_placed(outcome, snapshot)
-    if degenerate and not musts_ok:
-        logger.warning(
-            "trip_solver: engine declines (degenerate=%r musts_all_placed=%r "
-            "days=%r expected=%r)",
-            degenerate,
-            musts_ok,
-            len(getattr(plan, "days", None) or []),
-            _expected_days(snapshot),
-        )
+    if reason is not None:
+        logger.warning("trip_solver: engine declines (%s)", reason)
         return True
 
     return False
@@ -2024,6 +2027,17 @@ def generate_session_via_trip_solver(
 
         outcome.disclosures = [dict(FALLBACK_DISCLOSURE)]
 
+        from .telemetry import emit as _telemetry_emit
+        from .telemetry import fallback_telemetry
+
+        _telemetry_emit(
+            fallback_telemetry(
+                snapshot,
+                reason=str(_decline_reason(outcome, snapshot) or "unknown"),
+            ),
+            tag="trip_solver.fallback",
+        )
+
         return None, outcome
 
     if _degenerate_plan(getattr(outcome, "plan", None)):
@@ -2181,6 +2195,17 @@ def replan_session_via_trip_solver(
         outcome.fallback = True
 
         outcome.disclosures = [dict(FALLBACK_DISCLOSURE)]
+
+        from .telemetry import emit as _telemetry_emit
+        from .telemetry import fallback_telemetry
+
+        _telemetry_emit(
+            fallback_telemetry(
+                snapshot,
+                reason=str(_decline_reason(outcome, snapshot) or "unknown"),
+            ),
+            tag="trip_solver.fallback",
+        )
 
         return outcome
 

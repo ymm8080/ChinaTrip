@@ -229,3 +229,42 @@ def test_engine_serves_healthy_plan_no_decline_warning(caplog):
     with caplog.at_level(_logging.WARNING, logger="app.services.trip_solver.live"):
         assert live._engine_declines(out, snap) is False
     assert not any("engine declines" in r.getMessage() for r in caplog.records)
+
+
+def test_decline_reason_degenerate_no_musts():
+    # R79：归因串与 _engine_declines 同源——退化盘+无必去=可读归因。
+    snap = _snapshot([("c1", None)], [])
+    out = SimpleNamespace(engine=ENGINE_CPSAT, plan=_plan())
+    reason = live._decline_reason(out, snap)
+    assert reason is not None
+    assert "degenerate=True" in reason
+    assert "musts_all_placed=False" in reason
+
+
+def test_decline_reason_none_when_healthy():
+    snap = _snapshot([("c1", "r1")], ["r1"], days=1)
+    out = SimpleNamespace(engine=ENGINE_CPSAT, plan=_plan(_sight("c1")))
+    assert live._decline_reason(out, snap) is None
+
+
+def test_fallback_telemetry_record_and_emit(caplog, monkeypatch):
+    # R79：回落事件自含归因——tag 独立于 solve，reason 进记录。
+    import logging as _logging
+
+    from app.services.trip_solver import snapshot as _snap_mod
+    from app.services.trip_solver import telemetry as _tel
+
+    monkeypatch.setattr(_snap_mod, "snapshot_hash", lambda s: "test-hash")
+    snap = SimpleNamespace(schema_version=2)
+    record = _tel.fallback_telemetry(snap, reason="degenerate=True")
+    assert record["status"] == "FALLBACK"
+    assert record["fallback_reason"] == "degenerate=True"
+    assert record["snapshot_hash"] == "test-hash"
+    with caplog.at_level(_logging.INFO, logger="app.services.trip_solver.telemetry"):
+        _tel.emit(record, tag="trip_solver.fallback")
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any(
+        m.startswith("trip_solver.fallback ")
+        and '"fallback_reason": "degenerate=True"' in m
+        for m in msgs
+    )
