@@ -129,6 +129,10 @@ def add_c17_city_days(bundle, enriched) -> None:
     # g10 零漂移守卫：city_days 与 origin_days 都缺省 = 零约束（自由
     # 分配，2026-11-18 口径 A 原样）；有任一才锁窗。
     if not request.city_days and origin_days < 1:
+        # R82（2026-12-03）：自由分配下仍禁「日-城索引回退」——只拦
+        # 「目的地在前、出发城在后天」类倒序（R73c 实录「上海→杭州 2 天
+        # 盘 day1=杭州/day2=上海」），不钉 day1=出发城（g10 现状已非降）。
+        add_c17_day_order(bundle, enriched)
         return
     windows = city_day_windows(
         request.cities,
@@ -143,3 +147,54 @@ def add_c17_city_days(bundle, enriched) -> None:
         for day in bundle.days:
             if win is None or not (win[0] <= day <= win[1]):
                 bundle.model.Add(bundle.presence[(cand.cid, day)] == 0)
+
+
+def add_c17_day_order(bundle, enriched) -> None:
+    """R82（2026-12-03）自由分配的日-城索引非降约束。
+
+    只作用于「city_days 与 origin_days 双缺省 + 开式多城」：任何城市的
+    天序沿请求城市序只进不退——禁止「后序城市（目的地）出现在更早的
+    天、前序城市（出发城）出现在更晚的天」的回退形态（R73c 实录：
+    上海→杭州 2 天盘 day1=杭州/day2=上海 的类级成因）。不钉 day1=
+    出发城（允许出发城与首目的地同日共处）；闭合行程排除（回城日
+    出发城出现在尾天是合法形态，C-05/C-09 承接）；单城无出发城语义。
+    逐 (城市, 天) 建「有候选在场」布尔（OR presence），城市对×天对
+    的小规模非降链（≤4 城 × ≤8 天）。
+    """
+    request = enriched.snapshot.request
+    city_list = [c for c in (request.cities or ()) if c]
+    if len(city_list) <= 1:
+        return
+    if _norm(city_list[0]) == _norm(city_list[-1]):
+        return  # 闭合行程：回城日的出发城合法
+    idx_by_city: dict[str, int] = {}
+    for i, c in enumerate(city_list):
+        idx_by_city.setdefault(_norm(c), i)
+    days = [int(d) for d in bundle.days]
+    used: dict[tuple[int, int], object] = {}
+    for city_norm, idx in idx_by_city.items():
+        cands = [
+            c
+            for c in enriched.snapshot.candidates
+            if _norm(getattr(c, "city", None)) == city_norm
+        ]
+        if not cands:
+            continue
+        for d in days:
+            lit = bundle.model.NewBoolVar("c17_used_%d_%d" % (idx, d))
+            bundle.model.AddMaxEquality(
+                lit, [bundle.presence[(c.cid, d)] for c in cands]
+            )
+            used[(idx, d)] = lit
+    idxs = sorted({i for i, _ in used})
+    for pos, d1 in enumerate(days):
+        for d2 in days[pos + 1 :]:
+            for ia in idxs:
+                for ib in idxs:
+                    if ia >= ib:
+                        continue
+                    a_late = used.get((ia, d2))
+                    b_early = used.get((ib, d1))
+                    if a_late is None or b_early is None:
+                        continue
+                    bundle.model.Add(a_late + b_early <= 1)
