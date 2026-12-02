@@ -42,6 +42,17 @@ from .types import (
 
 logger = logging.getLogger(__name__)
 
+#: R80（2026-12-02）：退化盘（整天空白）一次确定性升级重解。tier② 的时间
+#: 限额按池规模定标（40 候选 ≈1.0 dtime），长行程在该限额下停在「只排中间
+#: 几天」的次优 incumbent：上海 5 天实录 [0,3,0,0,0] preference 17594，而排满
+#: 盘 21855 明显更优却搜不到；同一快照把 tier② 提到 4.0 dtime 即排满
+#: （[1,4,1,2,3]，实测 ~14s 墙钟）。升级只发生在本来要回落 legacy 的盘上：
+#: 搜不到更好就保留原 outcome（回落语义不变），搜到就由引擎承接。
+#: 6 天以上单次升级仍搜不满（需按日窗分解求解，另案）——此处不硬撑。
+LIVE_ESCALATION_MAX_DAYS = 5
+LIVE_ESCALATION_TIER2_DET = 4.0
+LIVE_ESCALATION_BUDGET_S = 15.0
+
 
 POOL_LIMIT_PER_CITY = 30
 
@@ -2018,6 +2029,16 @@ def generate_session_via_trip_solver(
 
     outcome = _recover_outcome(snapshot, outcome, budget_s)
 
+    # R80：仍有整天空白 → 一次确定性升级重解（引擎翻盘，胜过回落 legacy）。
+
+    if _degenerate_plan(getattr(outcome, "plan", None)) and _empty_plan_days(
+        getattr(outcome, "plan", None)
+    ):
+        escalated = _escalate_degenerate(snapshot, outcome, budget_s)
+
+        if escalated is not None:
+            outcome = escalated
+
     if _engine_declines(outcome, snapshot):
         # R24：只有引擎真解不出/必去不全时才回落（安全网；F-35 披露语义不变）。
 
@@ -2186,6 +2207,16 @@ def replan_session_via_trip_solver(
     outcome = solve_trip(snapshot, flag=ENGINE_CPSAT, budget_s=budget_s)
 
     outcome = _recover_outcome(snapshot, outcome, budget_s)
+
+    # R80：仍有整天空白 → 一次确定性升级重解（引擎翻盘，胜过回落 legacy）。
+
+    if _degenerate_plan(getattr(outcome, "plan", None)) and _empty_plan_days(
+        getattr(outcome, "plan", None)
+    ):
+        escalated = _escalate_degenerate(snapshot, outcome, budget_s)
+
+        if escalated is not None:
+            outcome = escalated
 
     if _engine_declines(outcome, snapshot):
         # R24：只有引擎真解不出/必去不全时才回落（安全网；F-35 披露语义不变）。
@@ -3016,6 +3047,94 @@ def _seated_cards(session) -> list:
                     )
 
     return out
+
+
+def _empty_plan_days(plan) -> list:
+    """整天空白日（无任何卡的 day 号）——退化盘的可见形态。"""
+
+    out: list = []
+
+    for day in list(getattr(plan, "days", None) or []):
+        if not list(getattr(day, "items", None) or []):
+            out.append(int(getattr(day, "day", 0) or 0))
+
+    return out
+
+
+def _escalate_degenerate(snapshot, outcome, budget_s):
+    """R80：退化盘（有整天空白）一次确定性升级重解——回落 legacy 前最后的
+
+    引擎翻盘。只对 ≤LIVE_ESCALATION_MAX_DAYS 天的行程尝试（更长需分解求解）；
+
+    升级解的空白天数必须严格少于原解才采纳，否则原 outcome 原样返回（回落
+
+    语义与披露不变）。确定性：单线程 + 固定种子 + dtime 帽，结果与机器负载
+
+    无关。任何异常都吞掉 —— 升级是增益路径，绝不拦生成。
+
+    """
+
+    days = int(getattr(getattr(snapshot, "request", None), "days", 0) or 0)
+
+    if days <= 0 or days > LIVE_ESCALATION_MAX_DAYS:
+        return None
+
+    plan = getattr(outcome, "plan", None)
+
+    empty = _empty_plan_days(plan)
+
+    if not empty:
+        return None
+
+    try:
+        from .assembly import assemble
+        from .entry import ENGINE_CPSAT, SolveOutcome, _flag_times_for
+        from .inputs.enrich import enrich
+        from .model.solve import solve_snapshot
+
+        raised = max(float(budget_s or 0.0), LIVE_ESCALATION_BUDGET_S)
+
+        enriched = enrich(snapshot, flag_times=_flag_times_for(snapshot))
+
+        solution = solve_snapshot(
+            enriched, budget_s=raised, tier2_det=LIVE_ESCALATION_TIER2_DET
+        )
+
+        if solution.status not in ("OPTIMAL", "FEASIBLE"):
+            return None
+
+        new_plan = assemble(
+            solution, snapshot, lang=getattr(snapshot.request, "lang", "zh")
+        )
+
+        remained = _empty_plan_days(new_plan)
+
+        if len(remained) >= len(empty):
+            return None
+
+        new_plan.assumptions = list(getattr(new_plan, "assumptions", None) or []) + [
+            "行程较长，求解时间预算按 Q3 披露升级重解至 %.1fs（绝不回退顺序排列）"
+            % raised
+        ]
+
+        logger.info(
+            "trip_solver: empty-day escalation served days=%d empty=%d->%d",
+            days,
+            len(empty),
+            len(remained),
+        )
+
+        return SolveOutcome(
+            engine=ENGINE_CPSAT,
+            requested=getattr(outcome, "requested", ENGINE_CPSAT),
+            solution=solution,
+            plan=new_plan,
+        )
+
+    except Exception:
+        logger.warning("trip_solver: empty-day escalation failed", exc_info=True)
+
+        return None
 
 
 def _disclosed_fallback():
