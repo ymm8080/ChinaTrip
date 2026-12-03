@@ -931,6 +931,13 @@ def _visit_spec(
     # 区塞进中午（十二时辰 12:30-16:30 案）。无标的行 .get 落空=None，
     # 豁免语义不变。
     best = _BEST_VISIT_WINDOWS.get(str(item.best_visit_time or "").strip().lower())
+    if best is None and is_night_cruise_item(item):
+        # R80（2026-12-02，R60c 残留收口）：夜游/游船信号件（bvt=any/缺省
+        # 但名或营业含夜航证据，R60b 信号核收件）在 legacy CP 也吃 evening
+        # 硬晚窗——与引擎 enrich R60b 钉窗（17:00-21:00）同口径，防「兜底/
+        # 旧路径把珠江夜游排 15:35 早场」回潮。纯日间船被信号核挡在门外；
+        # 夜段缺失的数据照下方 multi 段相交判不可行（诚实 unplaced，不硬掰）。
+        best = _BEST_VISIT_WINDOWS["evening"]
     if best is not None:
         lo = max(lo, best[0])
         hi = min(hi, best[1] - dur)

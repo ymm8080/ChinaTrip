@@ -582,8 +582,12 @@ def test_replan_preserves_pinned_cards_exact_slot(monkeypatch):
 
 
 def test_degenerate_plan_falls_back_to_legacy(monkeypatch):
-    """R8b-2（成都空天事故）：池瞬态损坏导致空天/零观光 → 缝回落
-    legacy + 披露，绝不交付空行程。"""
+    """R8b-2（成都空天事故）/A-4：池瞬态损坏导致空天/零观光。
+
+    A-4 前无条件回落 legacy；A-4 后零必去视作「必去全排入」，退化盘由引擎
+    承接——但「绝不静默空行程」的底线转为强制带放行披露，且仍由 R80/R83
+    升级重解先兜底。
+    """
     from app.services.trip_solver.shadow.replay import SnapshotStore
     from app.services.trip_solver.types import CandidateItem
 
@@ -613,14 +617,14 @@ def test_degenerate_plan_falls_back_to_legacy(monkeypatch):
         musts=[],
         store=bad,
     )
-    # 缝要么因池形态回落（None+None），要么解出退化计划被闸回落——
-    # 两种合法形态都不得交付 session
-    if outcome is not None:
-        assert session is None
-        assert outcome.fallback is True
-        assert outcome.disclosures
+    # A-4：零必去退化盘由引擎承接（不再无条件回落），但不得静默——
+    # 必须带放行披露；若池形态先行被 validate_snapshot 拒掉则仍 None+None。
+    if session is not None:
+        assert not getattr(outcome, "fallback", False)
+        assert any("部分日期未排满" in a for a in session.assumptions)
     else:
-        assert session is None
+        # 池形态若先被 validate_snapshot 拒掉，仍是原有的 None+None 回落。
+        assert outcome is None or outcome.fallback is False
 
 
 def test_degenerate_plan_detector_unit():

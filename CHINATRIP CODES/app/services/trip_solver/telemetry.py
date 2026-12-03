@@ -70,11 +70,38 @@ def solve_telemetry(
     }
 
 
-def emit(record: dict[str, Any]) -> dict[str, Any]:
+def fallback_telemetry(
+    snapshot: "FactSnapshot", *, reason: str, engine: str = "cpsat"
+) -> dict[str, Any]:
+    """R79：回落事件（独立于 solve 记录）——solve 事件先于 decline 判
+    定发射，其 fallback_reason 恒 null；本记录让任何回落单条自含归因。
+    status=FALLBACK 与 solve 记录的 ERROR/OPTIMAL 明确区分。
+
+    R79b：遥测绝不崩回落路径——异形/假快照上 snapshot_hash 抛异常时
+    记 None（归因字段缺失可容忍，回落本身不可被遥测打断）。"""
+    record: dict[str, Any] = {
+        "schema_version": getattr(snapshot, "schema_version", None),
+        "engine": engine,
+        "status": "FALLBACK",
+        "fallback_reason": reason,
+        "emitted_at": datetime.datetime.now().isoformat(timespec="milliseconds"),
+    }
+    try:
+        from .snapshot import snapshot_hash
+
+        record["snapshot_hash"] = snapshot_hash(snapshot)
+    except Exception:
+        record["snapshot_hash"] = None
+    return record
+
+
+def emit(record: dict[str, Any], tag: str = "trip_solver.solve") -> dict[str, Any]:
     """Log the record as one JSON line (structured sink of record is the
-    caller's choice — the P2 report reads replayed corpus runs, not this)."""
+    caller's choice — the P2 report reads replayed corpus runs, not this).
+    R79: tag 参数区分 solve 与 fallback 事件，默认保持原形态。"""
     logger.info(
-        "trip_solver.solve %s",
+        "%s %s",
+        tag,
         json.dumps(record, ensure_ascii=False, sort_keys=True, default=str),
     )
     return record

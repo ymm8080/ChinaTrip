@@ -142,6 +142,9 @@ class PlanSession(BaseModel):
     # R28：双趋切换——引擎版会话标 alt_role="engine"，
     # alt_session_id 回链主（写明顺序）会话；H5 据此渲染「回到我写的顺序」。
     alt_role: str | None = None
+    # R81（2026-12-02）：keep 文字日程天号与分城窗口冲突时的重排披露
+    # （zh/en 两行）——_sequence_must_days 写、replan assumptions 合并出站。
+    sequence_notes: list[str] = Field(default_factory=list)
     # 自由输入点名的排除项（2026-11-14 北京小众案）：「尽量避开故宫、长城」
     # 里的地点不是必去，是排除项——不进 must_visits，选点池同名候选直接出局。
     avoid_sites: list[str] = Field(default_factory=list)

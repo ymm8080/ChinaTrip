@@ -42,6 +42,18 @@ from .types import (
 
 logger = logging.getLogger(__name__)
 
+#: R80（2026-12-02）：退化盘（整天空白）一次确定性升级重解。tier② 的时间
+#: 限额按池规模定标（40 候选 ≈1.0 dtime），长行程在该限额下停在「只排中间
+#: 几天」的次优 incumbent：上海 5 天实录 [0,3,0,0,0] preference 17594，而排满
+#: 盘 21855 明显更优却搜不到；同一快照把 tier② 提到 4.0 dtime 即排满
+#: （[1,4,1,2,3]，实测 ~14s 墙钟）。升级只发生在本来要回落 legacy 的盘上：
+#: 搜不到更好就保留原 outcome（回落语义不变），搜到就由引擎承接。
+#: 6 天以上单次升级仍搜不满（需按日窗分解求解，另案）——此处不硬撑。
+LIVE_ESCALATION_MAX_DAYS = 5
+LIVE_ESCALATION_TIER_DET = 4.0
+LIVE_ESCALATION_TIER2_DET = 4.0
+LIVE_ESCALATION_BUDGET_S = 45.0
+
 
 POOL_LIMIT_PER_CITY = 30
 
@@ -718,9 +730,18 @@ def snapshot_from_request(
         }
 
     else:
-        n_cities = max(1, len(city_list))
-
-        share = {c: (int(days or 1) / n_cities) for c in city_list}
+        # R82（2026-12-02）：缺省均分也按 C-17 语义排除出发城——
+        # origin_days=0 时出发城不占活动窗，把它的 fill 候选均进池会让
+        # 「上海→杭州 2 天」解出 day2=上海（出发城）的伪反序盘；闭合
+        # 尾城（==出发城，返程标记不占窗）同 norm 一并排除。
+        stay_list = list(city_list)
+        if len(city_list) > 1 and int(origin_days or 0) < 1:
+            origin_norm = _city_norm(city_list[0])
+            stay_list = [c for c in city_list if _city_norm(c) != origin_norm]
+            if not stay_list:
+                stay_list = [city_list[-1]]
+        n_cities = max(1, len(stay_list))
+        share = {c: (int(days or 1) / n_cities) for c in stay_list}
 
     total_w = sum(share.values()) or 1.0
 
@@ -1320,9 +1341,9 @@ def _degenerate_plan(plan) -> bool:
 def _musts_all_placed(outcome, snapshot) -> bool:
     """R24：引擎盘全部必去在场（rid 键；无候选的必去不参与判定）。
 
-
-
-    空池/未绑定的必去引擎同样排不了，不能据此把盘判死（legacy 也排不了）。
+    A-4（2026-12-03）：零必去视作「必去全排入」——退化盘不再因无必可核
+    而回落 legacy。空池/未绑定的必去引擎同样排不了，不能据此把盘判死
+    （legacy 也排不了）；有必去但未排入仍判 False。
 
     """
 
@@ -1338,9 +1359,15 @@ def _musts_all_placed(outcome, snapshot) -> bool:
         if rid:
             by_rid.setdefault(str(rid), set()).add(cand.cid)
 
+    reqs = getattr(getattr(snapshot, "request", None), "musts", ()) or ()
+    if not reqs:
+        # A-4（2026-12-03）：零必去=无必可核，视作「必去全排入」——退化盘
+        # 不再无条件回落 legacy；空白日风险仍由 R80/R83 升级重解兜底。
+        return True
+
     resolved = 0
 
-    for req in getattr(getattr(snapshot, "request", None), "musts", ()) or ():
+    for req in reqs:
         cids = by_rid.get(str(getattr(req, "rid", "") or ""))
 
         if not cids:
@@ -1786,33 +1813,59 @@ def _recover_outcome(snapshot, outcome, budget_s):
     return retry
 
 
-def _engine_declines(outcome, snapshot) -> bool:
-    """R24/R25：是否仍需回落 legacy——非引擎/盘缺失/缩天盘/退化盘且必去不全在场。
-
-
-
-    缩天盘先经 _recover_outcome 重试；重试仍缩天=真缺陷，回落安全网并披露
-
-    （残缺盘绝不静默交付）。退化盘但「必去全在场」不回落（R19(1) 拍板：
-
-    legacy 再丢必去，比空日引擎盘更差）；调用方放行引擎盘并补披露假设。
-
-    """
+def _decline_reason(outcome, snapshot) -> Optional[str]:
+    """R79：回落归因串（None=不回落）。_engine_declines 与两处回落站
+    点共用，保证日志与 telemetry fallback 事件同源同值；串内带实测值。"""
 
     from .entry import ENGINE_CPSAT
 
-    if outcome.engine != ENGINE_CPSAT:
-        return True
+    if getattr(outcome, "engine", "") != ENGINE_CPSAT:
+        return "engine=%r" % (getattr(outcome, "engine", None),)
 
     plan = getattr(outcome, "plan", None)
 
     if plan is None:
-        return True
+        return "plan is None"
 
     if _plan_shrunk(plan, snapshot):
+        return "shrunk: days=%r expected=%r" % (
+            len(getattr(plan, "days", None) or []),
+            _expected_days(snapshot),
+        )
+
+    degenerate = bool(_degenerate_plan(plan))
+    musts_ok = _musts_all_placed(outcome, snapshot)
+    if degenerate and not musts_ok:
+        return "degenerate=%r musts_all_placed=%r days=%r expected=%r" % (
+            degenerate,
+            musts_ok,
+            len(getattr(plan, "days", None) or []),
+            _expected_days(snapshot),
+        )
+
+    return None
+
+
+def _engine_declines(outcome, snapshot) -> bool:
+    """R24/R25：是否仍需回落 legacy——非引擎/盘缺失/缩天盘/退化盘且必去不全在场。
+
+
+    缩天盘先经 _recover_outcome 重试；重试仍缩天=真缺陷，回落安全网并披露
+    （残缺盘绝不静默交付）。退化盘但「必去全在场」不回落（R19(1) 拍板：
+    legacy 再丢必去，比空日引擎盘更差）；调用方放行引擎盘并补披露假设。
+
+    R79（2026-12-02）：回落必须留痕——生产 c04b81f7 案 decline 零日志、
+    telemetry fallback_reason 恒 null，归因耗一夜；归因串抽到
+    _decline_reason，日志与 fallback 事件同源同值。
+    """
+
+    reason = _decline_reason(outcome, snapshot)
+
+    if reason is not None:
+        logger.warning("trip_solver: engine declines (%s)", reason)
         return True
 
-    return bool(_degenerate_plan(plan)) and not _musts_all_placed(outcome, snapshot)
+    return False
 
 
 def generate_session_via_trip_solver(
@@ -1992,6 +2045,17 @@ def generate_session_via_trip_solver(
 
     outcome = _recover_outcome(snapshot, outcome, budget_s)
 
+    # R80：引擎盘退化（整天空白或无景点）→ 一次确定性升级重解（胜过回落 legacy）。
+
+    if (
+        _degenerate_plan(getattr(outcome, "plan", None))
+        and getattr(outcome, "plan", None) is not None
+    ):
+        escalated = _escalate_degenerate(snapshot, outcome, budget_s)
+
+        if escalated is not None:
+            outcome = escalated
+
     if _engine_declines(outcome, snapshot):
         # R24：只有引擎真解不出/必去不全时才回落（安全网；F-35 披露语义不变）。
 
@@ -2000,6 +2064,17 @@ def generate_session_via_trip_solver(
         outcome.fallback = True
 
         outcome.disclosures = [dict(FALLBACK_DISCLOSURE)]
+
+        from .telemetry import emit as _telemetry_emit
+        from .telemetry import fallback_telemetry
+
+        _telemetry_emit(
+            fallback_telemetry(
+                snapshot,
+                reason=str(_decline_reason(outcome, snapshot) or "unknown"),
+            ),
+            tag="trip_solver.fallback",
+        )
 
         return None, outcome
 
@@ -2150,6 +2225,17 @@ def replan_session_via_trip_solver(
 
     outcome = _recover_outcome(snapshot, outcome, budget_s)
 
+    # R80：引擎盘退化（整天空白或无景点）→ 一次确定性升级重解（胜过回落 legacy）。
+
+    if (
+        _degenerate_plan(getattr(outcome, "plan", None))
+        and getattr(outcome, "plan", None) is not None
+    ):
+        escalated = _escalate_degenerate(snapshot, outcome, budget_s)
+
+        if escalated is not None:
+            outcome = escalated
+
     if _engine_declines(outcome, snapshot):
         # R24：只有引擎真解不出/必去不全时才回落（安全网；F-35 披露语义不变）。
 
@@ -2158,6 +2244,17 @@ def replan_session_via_trip_solver(
         outcome.fallback = True
 
         outcome.disclosures = [dict(FALLBACK_DISCLOSURE)]
+
+        from .telemetry import emit as _telemetry_emit
+        from .telemetry import fallback_telemetry
+
+        _telemetry_emit(
+            fallback_telemetry(
+                snapshot,
+                reason=str(_decline_reason(outcome, snapshot) or "unknown"),
+            ),
+            tag="trip_solver.fallback",
+        )
 
         return outcome
 
@@ -2170,8 +2267,10 @@ def replan_session_via_trip_solver(
 
     session.plan = outcome.plan
 
-    session.assumptions = list(getattr(outcome.plan, "assumptions", []) or []) + list(
-        extra_assumptions or []
+    session.assumptions = (
+        list(getattr(outcome.plan, "assumptions", []) or [])
+        + list(extra_assumptions or [])
+        + list(getattr(session, "sequence_notes", None) or [])
     )
 
     session.state = "ready"
@@ -2481,9 +2580,17 @@ def _overlay_chosen_departures(snapshot, session):
 
 
 def _sequence_must_days(session) -> dict[str, int] | None:
-    """R25：keep 选边时把文字日程的「第N天」带进快照（C-25 硬钉）。"""
+    """R25：keep 选边时把文字日程的「第N天」带进快照（C-25 钉天）。
 
-    if str(getattr(session, "sequence_choice", "") or "") not in ("keep", "both"):
+    R81（2026-12-02）：天号先与分城窗口（C-17 同源）对齐——文字日程把
+    后城写在前城之前时钳进该城窗口（城内相对序保留），任何改动经
+    session.sequence_notes 披露（keep 语义被改必须写明改了哪天）。
+    """
+
+    if str(getattr(session, "sequence_choice", "") or "") not in (
+        "keep",
+        "both",
+    ):
         return None
 
     out = {
@@ -2492,7 +2599,48 @@ def _sequence_must_days(session) -> dict[str, int] | None:
         if isinstance(d, int) and d > 0
     }
 
+    if out and len(list(getattr(session, "cities", None) or [])) >= 2:
+        out = _align_site_days_to_windows(session, out)
+
     return out or None
+
+
+def _align_site_days_to_windows(session, site_days: dict[str, int]) -> dict[str, int]:
+    """R81：文字日程天号按各城 C-17 窗口钳位（同源判定，不造窗外钉子）。
+
+    窗口外城市（离开城/池外）钳不了——原样保留交给绑定链兜底；有改动
+    时写 session.sequence_notes（zh/en 两行）随 replan assumptions 出站。
+    """
+    from .model.c17_city_days import _norm, city_day_windows
+
+    windows = city_day_windows(
+        list(getattr(session, "cities", None) or []),
+        int(getattr(session, "days", 0) or 1),
+        dict(getattr(session, "city_days", None) or {}),
+        int(getattr(session, "origin_days", 0) or 0),
+    )
+    site_cities = dict(getattr(session, "site_cities", None) or {})
+    moved: list[tuple[str, int, int]] = []
+    out: dict[str, int] = {}
+    for name, day in site_days.items():
+        city = str(site_cities.get(name) or "")
+        win = windows.get(_norm(city)) if city else None
+        if win is None:
+            out[name] = day
+            continue
+        lo, hi = win
+        new_day = min(max(int(day), lo), hi)
+        if new_day != day:
+            moved.append((name, int(day), int(new_day)))
+        out[name] = new_day
+    if moved:
+        session.sequence_notes = [
+            "文字日程的天号与分城顺序冲突，已按路线顺序调整："
+            + "、".join("%s 第%d天→第%d天" % (n, d, nd) for n, d, nd in moved),
+            "Text-itinerary days re-aligned to the route order: "
+            + "; ".join("%s day %d -> %d" % (n, d, nd) for n, d, nd in moved),
+        ]
+    return out
 
 
 def _session_snapshot(
@@ -2968,6 +3116,125 @@ def _seated_cards(session) -> list:
                     )
 
     return out
+
+
+def _empty_plan_days(plan) -> list:
+    """整天空白日（无任何卡的 day 号）——退化盘的可见形态。"""
+
+    out: list = []
+
+    for day in list(getattr(plan, "days", None) or []):
+        if not list(getattr(day, "items", None) or []):
+            out.append(int(getattr(day, "day", 0) or 0))
+
+    return out
+
+
+def _plan_day_signature(plan) -> tuple:
+    """退化程度签名（越小越好）：(整天空白日数, 无景点记 1)。
+
+    引擎自己的退化判定 `_degenerate_plan` 有两种形态——任一天全空、或全程观光
+    卡为零（只排了餐卡）——升级必须两种形态都算数（生产 HTTP 形状实测：盘面每天
+    只有餐卡时没有『空白日』，旧触发条件漏判）。
+
+    """
+
+    empty = len(_empty_plan_days(plan))
+
+    sights = 0
+
+    from app.services.itinerary.models import VisitItem
+
+    for day in list(getattr(plan, "days", None) or []):
+        for item in list(getattr(day, "items", None) or []):
+            if isinstance(item, VisitItem) and (item.category or "") not in (
+                "food",
+                "hotel",
+                "transport",
+                "transfer",
+            ):
+                sights += 1
+
+    return (empty, 0 if sights else 1)
+
+
+def _escalate_degenerate(snapshot, outcome, budget_s):
+    """R80：退化盘（有整天空白）一次确定性升级重解——回落 legacy 前最后的
+
+    引擎翻盘。只对 ≤LIVE_ESCALATION_MAX_DAYS 天的行程尝试（更长需分解求解）；
+
+    升级解的空白天数必须严格少于原解才采纳，否则原 outcome 原样返回（回落
+
+    语义与披露不变）。确定性：单线程 + 固定种子 + dtime 帽，结果与机器负载
+
+    无关。任何异常都吞掉 —— 升级是增益路径，绝不拦生成。
+
+    """
+
+    days = int(getattr(getattr(snapshot, "request", None), "days", 0) or 0)
+
+    if days <= 0 or days > LIVE_ESCALATION_MAX_DAYS:
+        return None
+
+    plan = getattr(outcome, "plan", None)
+
+    empty = _empty_plan_days(plan)
+
+    if not empty:
+        return None
+
+    try:
+        from .assembly import assemble
+        from .entry import ENGINE_CPSAT, SolveOutcome, _flag_times_for
+        from .inputs.enrich import enrich
+        from .model.solve import solve_snapshot
+
+        raised = max(float(budget_s or 0.0), LIVE_ESCALATION_BUDGET_S)
+
+        enriched = enrich(snapshot, flag_times=_flag_times_for(snapshot))
+
+        solution = solve_snapshot(
+            enriched,
+            budget_s=raised,
+            tier_det=LIVE_ESCALATION_TIER_DET,
+            tier2_det=LIVE_ESCALATION_TIER2_DET,
+        )
+
+        if solution.status not in ("OPTIMAL", "FEASIBLE"):
+            return None
+
+        new_plan = assemble(
+            solution, snapshot, lang=getattr(snapshot.request, "lang", "zh")
+        )
+
+        remained = _empty_plan_days(new_plan)
+
+        if _plan_day_signature(new_plan) >= _plan_day_signature(plan):
+            return None
+
+        new_plan.assumptions = list(getattr(new_plan, "assumptions", None) or []) + [
+            "行程较长，求解时间预算按 Q3 披露升级重解至 %.1fs（绝不回退顺序排列）"
+            % raised
+        ]
+
+        logger.info(
+            "trip_solver: empty-day escalation served days=%d empty=%d->%d",
+            days,
+            len(empty),
+            len(remained),
+        )
+
+        return SolveOutcome(
+            engine=ENGINE_CPSAT,
+            requested=getattr(outcome, "requested", ENGINE_CPSAT),
+            solution=solution,
+            plan=new_plan,
+        )
+
+    except Exception:
+        logger.warning("trip_solver: empty-day escalation failed", exc_info=True)
+
+        return None
 
 
 def _disclosed_fallback():

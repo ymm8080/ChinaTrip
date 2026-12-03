@@ -280,3 +280,47 @@ def test_alt_plan_backlinks_to_primary():
     body = _plan_turn_body(primary, None, None)
     assert body["alt_session_id"] == alt.session_id
     assert body["alt_role"] == "primary"
+
+
+def test_sequence_keep_days_aligned_to_city_windows():
+    # R81：文字日程把后城写在前城之前——钳进各城 C-17 窗口且留披露。
+    from app.services.trip_solver.live import _sequence_must_days
+
+    sess = _sess(
+        cities=["上海", "杭州", "苏州"],
+        days=4,
+        sequence_choice="keep",
+        site_days={"金鸡湖": 1, "西湖": 3},
+        site_cities={"金鸡湖": "苏州", "西湖": "杭州"},
+    )
+    out = _sequence_must_days(sess)
+    # 杭州窗 (1,1)、苏州窗 (2,4)：金鸡湖 1→2、西湖 3→1。
+    assert out == {"金鸡湖": 2, "西湖": 1}
+    notes = getattr(sess, "sequence_notes", None) or []
+    assert notes and "第1天→第2天" in notes[0]
+    assert "第3天→第1天" in notes[0]
+
+
+def test_sequence_keep_days_in_window_untouched():
+    # R81：窗内天号原样保留，不产生披露。
+    from app.services.trip_solver.live import _sequence_must_days
+
+    sess = _sess(
+        cities=["上海", "杭州", "苏州"],
+        days=4,
+        sequence_choice="keep",
+        site_days={"西湖": 1, "金鸡湖": 3},
+        site_cities={"西湖": "杭州", "金鸡湖": "苏州"},
+    )
+    assert _sequence_must_days(sess) == {"西湖": 1, "金鸡湖": 3}
+    assert not (getattr(sess, "sequence_notes", None) or [])
+
+
+def test_replan_merges_sequence_notes_into_assumptions():
+    # R81 源码门：replan 的 assumptions 合并必须带 sequence_notes（披露出站）。
+    import inspect
+
+    from app.services.trip_solver import live as _live
+
+    src = inspect.getsource(_live.replan_session_via_trip_solver)
+    assert 'getattr(session, "sequence_notes", None) or []' in src

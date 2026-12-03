@@ -124,6 +124,7 @@ from app.services.itinerary.solver import (
     effective_show_sessions,
     fusion_food_nested,
     generic_entry_cap,
+    is_night_cruise_item,
     is_same_venue_food_pair,
     is_sessionless_show,
     is_show_banquet_item,
@@ -12971,6 +12972,18 @@ def _meal_id_siblings(item_id: str) -> list[str]:
     return out
 
 
+def _best_visit_window(visit: VisitItem) -> tuple[int, int] | None:
+    """时段标窗单源（R80，2026-12-02）：显式 bvt 照吃 _BEST_VISIT_WINDOWS；
+    夜游/游船信号件（R60b 信号核：bvt=any/缺省但名或营业含夜航证据）无
+    显式时段标时回落 evening 硬晚窗——与引擎 enrich R60b 钉窗（17:00-
+    21:00）同口径。兜底排序 rivet 窗/④ 分支与 _probe_visit_slot 三处同源，
+    防「广州珠江夜游 15:35 早场」类回潮。"""
+    window = _BEST_VISIT_WINDOWS.get(str(visit.best_visit_time or "").strip().lower())
+    if window is None and is_night_cruise_item(visit):
+        return _BEST_VISIT_WINDOWS["evening"]
+    return window
+
+
 def _fallback_sequence_times(
     plan: ItineraryPlan, *, keep_list_order: bool = False
 ) -> None:
@@ -13026,9 +13039,7 @@ def _fallback_sequence_times(
         # 天安门（sunrise 08:30-10:00）会一路漂到 15:19（实录）。
         if not keep_list_order:
             for _v in list(untimed):
-                _w = _BEST_VISIT_WINDOWS.get(
-                    str(_v.best_visit_time or "").strip().lower()
-                )
+                _w = _best_visit_window(_v)
                 if (
                     not _w
                     or _is_show_item(_v)
@@ -13459,9 +13470,7 @@ def _fallback_sequence_times(
                 # （2026-11-11 拍板）：自中午起探，不回落日始 9 点。
                 # 显式时段标照吃窗（2026-11-12 修，同 solver._visit_spec）：
                 # 无标的主题街区 .get 落空=None，「可夜可昼」语义不变。
-                wlo = _BEST_VISIT_WINDOWS.get(
-                    str(visit.best_visit_time or "").strip().lower()
-                )
+                wlo = _best_visit_window(visit)
                 _floor = wlo[0] if wlo else DAY_START_MINUTES
                 if is_sessionless_show(visit.best_visit_time, visit.opening_hours):
                     _floor = max(_floor, SHOW_AFTERNOON_START_MINUTES)
@@ -15279,8 +15288,9 @@ def _probe_visit_slot(
     if _win_hi is not None:
         cap_max = _win_hi if cap_max is None else min(cap_max, _win_hi)
     dur = visit.duration_minutes or DEFAULT_VISIT_MINUTES
-    # 同 _fallback_sequence_times 口径（2026-11-12 修）：显式时段标照吃窗。
-    wlo = _BEST_VISIT_WINDOWS.get(str(visit.best_visit_time or "").strip().lower())
+    # 同 _fallback_sequence_times 口径（2026-11-12 修）：显式时段标照吃窗；
+    # R80 起夜游/游船信号件同源回落 evening 硬晚窗（_best_visit_window）。
+    wlo = _best_visit_window(visit)
     t = max(floor, wlo[0] if wlo else DAY_START_MINUTES)
     for tr, _ts, te in xfer_windows:
         if _city_side(visit, tr) == "after":

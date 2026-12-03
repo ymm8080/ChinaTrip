@@ -6274,3 +6274,208 @@ def test_long_text_sites_with_date_no_intake_card():
         assert resp.json()["state"] != "intake"
     finally:
         monkeypatch.undo()
+
+
+# ---------------------------------------------------------------------------
+# D-12（2026-12-03）：开局 brief 点名必去进引擎缝。
+# 双道守门：legacy/引擎同 brief 对照；引擎态钉死 musts 入参 + 披露 +
+# 否定语义 + 心愿单去重。引擎回归必须跑 cpsat 态（三连返工铁律）。
+# ---------------------------------------------------------------------------
+
+
+def _brief_must_spy(calls, *, cities=("上海",), sid="ts-spy-brief"):
+    """返回一个 ready 会话 spy：记录引擎缝 musts 入参，出合法 ts- 会话。"""
+    from app.services.trip_solver import live as _live
+
+    def _spy(**kw):
+        calls.append(kw)
+        plan = ItineraryPlan(
+            itinerary_id="it-brief",
+            cities=list(cities),
+            days=[
+                DayPlan(
+                    day=1,
+                    base_city=cities[0],
+                    items=[
+                        VisitItem(
+                            item_id="v1",
+                            name="外滩",
+                            city="上海",
+                            day=1,
+                            duration_minutes=90,
+                            category="attraction",
+                        )
+                    ],
+                )
+            ],
+        )
+        s = PlanSession(
+            session_id=sid, device_id="device-1", cities=list(cities), days=2
+        )
+        s.plan = plan
+        s.state = "ready"
+        s.assumptions = list(plan.assumptions)
+        return s, None
+
+    return _live, _spy
+
+
+def test_engine_seam_brief_named_musts_reach_musts_and_disclosed(monkeypatch):
+    """引擎道：brief-only「必去外滩、西湖」入缝 musts + 上卡披露。
+
+    R60 闸翻转后 brief 直达缝、preferences 不再折入——此前 live 只在
+    preferences 通道收点名，brief 必去静默丢失（外滩/西湖案）。
+    """
+    monkeypatch.setenv("TRIP_SOLVER", "cpsat")
+    calls = []
+    _live, _spy = _brief_must_spy(calls)
+    monkeypatch.setattr(_live, "generate_session_via_trip_solver", _spy)
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", _engine_seam_store)
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    resp = start(
+        client_for(agent),
+        {
+            "cities": ["上海"],
+            "days": 2,
+            "start_date": "2026-11-25",
+            "brief": "必去外滩和西湖",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["session_id"].startswith("ts-")
+    assert len(calls) == 1
+    # 点名必去进引擎 musts（不再是空/只心愿单）
+    assert "外滩" in calls[0]["musts"]
+    assert "西湖" in calls[0]["musts"]
+    # 带入披露上卡（日志铁律：不许静默）
+    assert any("已从简报带入必去" in a for a in body["assumptions"])
+    assert any(
+        "已从简报带入必去" in a and "外滩" in a and "西湖" in a
+        for a in body["assumptions"]
+    )
+
+
+def test_engine_seam_brief_named_musts_negation(monkeypatch):
+    """引擎道否定语义：「必去外滩、不去西湖」只收外滩。
+
+    解析器会把「不去西湖」连否定词一起捞出；D-12 用现成否定闸剔除。
+    """
+    monkeypatch.setenv("TRIP_SOLVER", "cpsat")
+    from app.services.trip_solver import live as _live
+
+    calls = []
+    _live, _spy = _brief_must_spy(calls)
+    monkeypatch.setattr(_live, "generate_session_via_trip_solver", _spy)
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", _engine_seam_store)
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    resp = start(
+        client_for(agent),
+        {
+            "cities": ["上海"],
+            "days": 2,
+            "start_date": "2026-11-25",
+            "brief": "必去外滩、不去西湖",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert len(calls) == 1
+    musts = calls[0]["musts"]
+    assert "外滩" in musts
+    # 否定的西湖不进；连否定词的短语也不进
+    assert "西湖" not in musts
+    assert "不去西湖" not in musts
+    body = resp.json()
+    assert any("已从简报带入必去" in a and "外滩" in a for a in body["assumptions"])
+
+
+def test_engine_seam_brief_named_musts_dedup_wishlist(monkeypatch):
+    """引擎道心愿单去重：brief 与心愿单同名只进一次 musts；该名已被
+    心愿单披露覆盖，不再重复出「已从简报带入必去」（R19 反重复锚口径）。"""
+    monkeypatch.setenv("TRIP_SOLVER", "cpsat")
+    from app.services.trip_items import TripItemService
+    from app.services.trip_solver import live as _live
+
+    calls = []
+    _live, _spy = _brief_must_spy(calls)
+    monkeypatch.setattr(_live, "generate_session_via_trip_solver", _spy)
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", _engine_seam_store)
+    svc = TripItemService()
+    svc.create("外滩", source="chat", city="上海", owner_device_id="device-1")
+    agent = PlanningAgent(StubAdapter([V0_JSON]), trip_items=svc)
+    resp = start(
+        client_for(agent),
+        {
+            "cities": ["上海"],
+            "days": 2,
+            "start_date": "2026-11-25",
+            "brief": "必去外滩和豫园",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert len(calls) == 1
+    musts = calls[0]["musts"]
+    assert musts.count("外滩") == 1  # 心愿单已有，brief 不重复进
+    assert "豫园" in musts  # brief 独有的仍进
+    body = resp.json()
+    # brief 独有的豫园上「已从简报带入必去」；外滩只由心愿单披露
+    assert any("已从简报带入必去" in a and "豫园" in a for a in body["assumptions"])
+    assert any("已从行程中心心愿单带入必去" in a for a in body["assumptions"])
+
+
+def test_legacy_lane_brief_named_musts_unchanged(monkeypatch):
+    """legacy 道对照：同 brief 不被 D-12 改动影响——引擎缝未尝试、无
+    「已从简报带入必去」披露（该披露属引擎承接路径），会话照常 200。"""
+    monkeypatch.setenv("TRIP_SOLVER", "legacy")
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", _engine_seam_store)
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    resp = start(
+        client_for(agent),
+        {
+            "cities": ["上海"],
+            "days": 1,
+            "start_date": "2026-11-25",
+            "brief": "必去外滩和豫园",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    # legacy 道（1 天）可能无 assumptions 键——用 .get 兜底
+    assert not any(
+        "已从简报带入必去" in a for a in resp.json().get("assumptions", [])
+    )
+
+
+def test_engine_seam_brief_vs_preferences_equivalent(monkeypatch):
+    """同源对照：brief 与 preferences 两条点名通道都不静默丢。
+
+    live.py:1974 在缝内从 preferences 收点名（spy 替换掉该函数后拿不到其
+    内部解析，故 preferences 道只钉缝入参一致 + 状态 200，不重复断言
+    spy 的 musts）；D-12 补 brief 通道在 api 层入 musts——两道对照防
+    R60 闸翻转产生行为分叉。
+    """
+    for field in ("brief", "preferences"):
+        monkeypatch.setenv("TRIP_SOLVER", "cpsat")
+        calls = []
+        _live, _spy = _brief_must_spy(calls, sid=f"ts-spy-{field}")
+        monkeypatch.setattr(_live, "generate_session_via_trip_solver", _spy)
+        monkeypatch.setattr("app.api.plan.get_poi_detail_store", _engine_seam_store)
+        agent = PlanningAgent(StubAdapter([V0_JSON]))
+        resp = start(
+            client_for(agent),
+            {
+                "cities": ["上海"],
+                "days": 2,
+                "start_date": "2026-11-25",
+                field: "必去外滩和豫园",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert len(calls) == 1
+        assert calls[0]["brief"] == ("必去外滩和豫园" if field == "brief" else "")
+        assert calls[0]["preferences"] == (
+            "必去外滩和豫园" if field == "preferences" else ""
+        )
+        if field == "brief":
+            assert "外滩" in calls[0]["musts"]
+            assert "豫园" in calls[0]["musts"]
+        monkeypatch.undo()
