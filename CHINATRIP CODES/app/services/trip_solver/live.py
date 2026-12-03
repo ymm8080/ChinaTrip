@@ -1341,9 +1341,9 @@ def _degenerate_plan(plan) -> bool:
 def _musts_all_placed(outcome, snapshot) -> bool:
     """R24：引擎盘全部必去在场（rid 键；无候选的必去不参与判定）。
 
-
-
-    空池/未绑定的必去引擎同样排不了，不能据此把盘判死（legacy 也排不了）。
+    A-4（2026-12-03）：零必去视作「必去全排入」——退化盘不再因无必可核
+    而回落 legacy。空池/未绑定的必去引擎同样排不了，不能据此把盘判死
+    （legacy 也排不了）；有必去但未排入仍判 False。
 
     """
 
@@ -1359,9 +1359,15 @@ def _musts_all_placed(outcome, snapshot) -> bool:
         if rid:
             by_rid.setdefault(str(rid), set()).add(cand.cid)
 
+    reqs = getattr(getattr(snapshot, "request", None), "musts", ()) or ()
+    if not reqs:
+        # A-4（2026-12-03）：零必去=无必可核，视作「必去全排入」——退化盘
+        # 不再无条件回落 legacy；空白日风险仍由 R80/R83 升级重解兜底。
+        return True
+
     resolved = 0
 
-    for req in getattr(getattr(snapshot, "request", None), "musts", ()) or ():
+    for req in reqs:
         cids = by_rid.get(str(getattr(req, "rid", "") or ""))
 
         if not cids:

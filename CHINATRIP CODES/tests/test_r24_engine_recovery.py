@@ -63,9 +63,10 @@ def test_musts_all_placed_skips_unbound_must():
     assert live._musts_all_placed(_placed("c1"), snap) is True
 
 
-def test_musts_all_placed_requires_one_resolved_must():
+def test_musts_all_placed_zero_musts_treated_as_placed():
+    # A-4：零必去=无必可核，视作「必去全排入」——退化盘不再无条件回落。
     snap = _snapshot([("c1", None)], [])
-    assert live._musts_all_placed(_placed("c1"), snap) is False
+    assert live._musts_all_placed(_placed("c1"), snap) is True
 
 
 def test_recover_retries_planless_cpsat_with_doubled_budget(monkeypatch):
@@ -213,8 +214,10 @@ def test_engine_declines_degenerate_logs_reason(caplog):
     # R79：回落必须留痕——decline 时带谓词与实测值打点（c04b81f7 案）。
     import logging as _logging
 
-    snap = _snapshot([("c1", None)], [])
+    # A-4 后零必去已放行；改用「有必去未排」触发同一条 decline 留痕。
+    snap = _snapshot([("c1", "r1")], ["r1"])
     out = SimpleNamespace(engine=ENGINE_CPSAT, plan=_plan())
+    out.solution = _placed().solution
     with caplog.at_level(_logging.WARNING, logger="app.services.trip_solver.live"):
         assert live._engine_declines(out, snap) is True
     assert any("engine declines" in r.getMessage() for r in caplog.records)
@@ -231,14 +234,23 @@ def test_engine_serves_healthy_plan_no_decline_warning(caplog):
     assert not any("engine declines" in r.getMessage() for r in caplog.records)
 
 
-def test_decline_reason_degenerate_no_musts():
-    # R79：归因串与 _engine_declines 同源——退化盘+无必去=可读归因。
-    snap = _snapshot([("c1", None)], [])
+def test_decline_reason_degenerate_unplaced_must():
+    # R79：归因串与 _engine_declines 同源——退化盘+必去未排=可读归因。
+    # A-4：零必去改判放行，故用「有必去未排」保住原归因串断言。
+    snap = _snapshot([("c1", "r1")], ["r1"])
     out = SimpleNamespace(engine=ENGINE_CPSAT, plan=_plan())
+    out.solution = _placed().solution
     reason = live._decline_reason(out, snap)
     assert reason is not None
     assert "degenerate=True" in reason
     assert "musts_all_placed=False" in reason
+
+
+def test_decline_reason_none_for_zero_musts_degenerate():
+    # A-4：零必去退化盘放行——归因串必须为 None，与 _engine_declines 同源。
+    snap = _snapshot([("c1", None)], [])
+    out = SimpleNamespace(engine=ENGINE_CPSAT, plan=_plan())
+    assert live._decline_reason(out, snap) is None
 
 
 def test_decline_reason_none_when_healthy():
@@ -279,3 +291,84 @@ def test_fallback_telemetry_survives_odd_snapshot():
     assert record["status"] == "FALLBACK"
     assert record["snapshot_hash"] is None
     assert record["schema_version"] is None
+
+
+def _a4_store():
+    from app.services.trip_solver.shadow.replay import SnapshotStore
+    from app.services.trip_solver.types import CandidateItem
+
+    return SnapshotStore(
+        [
+            CandidateItem(
+                cid="c1",
+                name="外滩",
+                poi_id="p1",
+                city="北京",
+                category="sight",
+                tier=1,
+                lon=116.4,
+                lat=39.9,
+                opening_hours="09:00-21:00",
+                suggested_duration_min=90,
+            )
+        ]
+    )
+
+
+def test_a4_zero_musts_degenerate_served_with_disclosure(monkeypatch):
+    """A-4：零必去的退化盘不再回落 legacy——引擎承接且带放行披露。"""
+    from app.services.trip_solver import entry as entry_mod
+    from app.services.trip_solver import live as live_mod
+
+    monkeypatch.setenv("TRIP_SOLVER", "cpsat")
+    degenerate = SimpleNamespace(
+        engine=ENGINE_CPSAT,
+        requested=ENGINE_CPSAT,
+        plan=_plan(),
+        solution=_placed().solution,
+        fallback=False,
+        disclosures=[],
+    )
+    monkeypatch.setattr(entry_mod, "solve_trip", lambda *a, **kw: degenerate)
+    monkeypatch.setattr(live_mod, "_escalate_degenerate", lambda *a, **kw: None)
+
+    session, outcome = live_mod.generate_session_via_trip_solver(
+        device_id="t",
+        cities=["北京"],
+        days=1,
+        start_date="2026-12-10",
+        musts=[],
+        store=_a4_store(),
+    )
+    assert session is not None
+    assert not getattr(outcome, "fallback", False)
+    assert "部分日期未排满（必去已全部排入，可继续补点）" in session.assumptions
+
+
+def test_a4_unplaced_must_still_falls_back(monkeypatch):
+    """A-4 反例：有必去但未排入的退化盘仍然回落（安全网不撤）。"""
+    from app.services.trip_solver import entry as entry_mod
+    from app.services.trip_solver import live as live_mod
+
+    monkeypatch.setenv("TRIP_SOLVER", "cpsat")
+    degenerate = SimpleNamespace(
+        engine=ENGINE_CPSAT,
+        requested=ENGINE_CPSAT,
+        plan=_plan(),
+        solution=_placed().solution,
+        fallback=False,
+        disclosures=[],
+    )
+    monkeypatch.setattr(entry_mod, "solve_trip", lambda *a, **kw: degenerate)
+    monkeypatch.setattr(live_mod, "_escalate_degenerate", lambda *a, **kw: None)
+
+    session, outcome = live_mod.generate_session_via_trip_solver(
+        device_id="t",
+        cities=["北京"],
+        days=1,
+        start_date="2026-12-10",
+        musts=["外滩"],
+        store=_a4_store(),
+    )
+    assert session is None
+    assert outcome.fallback is True
