@@ -537,6 +537,7 @@ def snapshot_from_request(
     departure_day: Optional[int] = None,
     pool_limit: int = POOL_LIMIT_PER_CITY,
     food_rows: Optional[list[dict]] = None,
+    leg_overrides: Optional[dict] = None,
 ) -> FactSnapshot:
     """Build a schema-v2 FactSnapshot from request fields + live stores."""
     # R71b: destination strings canonicalized at intake ("西安市"→"西安") —
@@ -1269,6 +1270,21 @@ def snapshot_from_request(
 
     return FactSnapshot(
         schema_version=2,
+        # R84：dict → 可哈希元组编码（键排序保确定性）。
+        leg_overrides=tuple(
+            sorted(
+                (
+                    str(_k),
+                    tuple(
+                        sorted(
+                            (str(_ik), str(_iv)) for _ik, _iv in (_v or {}).items()
+                        )
+                    ),
+                )
+                for _k, _v in (leg_overrides or {}).items()
+                if _k and _v
+            )
+        ),
         request=TripRequest(
             days=max(1, days),
             cities=tuple(cities),
@@ -2720,6 +2736,8 @@ def _session_snapshot(
             int(getattr(session, "days", 1) or 1),
         ),
         food_rows=food_rows,
+        # R84：per-leg 手动改乘权威随重解缝透传——物化建腿时应用。
+        leg_overrides=dict(getattr(session, "leg_overrides", None) or {}),
     )
 
     # R19: chosen-shuttle overlay before validation; a no-chosen

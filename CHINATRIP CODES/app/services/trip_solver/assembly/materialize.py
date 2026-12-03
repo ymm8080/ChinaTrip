@@ -388,6 +388,39 @@ def _xfer_depart_minutes(items, day_no: int, from_city: str, to_city: str) -> in
     return 8 * 60 + 30
 
 
+
+
+def _leg_override(snapshot, from_city: str, to_city: str) -> dict:
+    """R84：查 per-leg 手动改乘权威（OD 键，去「市」归一；快照内为可哈希
+    元组编码）。无记录 → 空 dict。"""
+    key = "%s>%s" % (_xfer_norm_city(from_city), _xfer_norm_city(to_city))
+    for _k, _pairs in getattr(snapshot, "leg_overrides", ()) or ():
+        if _k == key:
+            return dict(_pairs)
+    return {}
+
+
+def _apply_leg_override(snapshot, leg) -> None:
+    """R84：session 级手动改乘权威应用到新建城际腿（铁律19 用户权威跨
+    replan 存活）——mode 改写则时长按拍板口径重算（train 120/flight 150）
+    并同步 end_time；班次号按腿别落 train_no/flight_no。"""
+    ov = _leg_override(snapshot, leg.from_city, leg.to_city)
+    if not ov:
+        return
+    _m = str(ov.get("mode") or "").strip()
+    if _m in ("train", "flight") and _m != leg.mode:
+        leg.mode = _m
+        leg.duration_minutes = 150 if _m == "flight" else 120
+        if leg.start_time is not None:
+            _s = leg.start_time.hour * 60 + leg.start_time.minute
+            leg.end_time = _hhmm(_s + int(leg.duration_minutes))
+    _no = str(ov.get("number") or "").strip()
+    if _no:
+        if leg.mode == "flight":
+            leg.flight_no = _no
+        else:
+            leg.train_no = _no
+
 def materialize_plan(
     solution: "Solution",
     snapshot: "FactSnapshot",
@@ -718,6 +751,8 @@ def materialize_plan(
                 duration_minutes=_minutes,
             ),
         )
+        # R84：session 级手动改乘权威（mode/班次号）落到新腿。
+        _apply_leg_override(snapshot, days[_i].items[_pos])
 
     # 闭合行程返程腿（2026-11-22，北京→西安→北京 不再回不了家）：城市序
     # 首尾同名时，末日必须有一条尾城→出发城的返程腿。上面的标签扫描只在
@@ -768,6 +803,8 @@ def materialize_plan(
             )
             # 返程腿殿后（列表序≈时间序）：白天游玩卡在前，傍晚回城收尾。
             _last_day.items.append(_ret_card)
+            # R84：session 级手动改乘权威（mode/班次号）落到返程腿。
+            _apply_leg_override(snapshot, _ret_card)
 
     # R75（2026-12-01 用户实报「上海→杭州 2 天，day1=杭州且全程无去程腿」
     # 线上取证会话 ts-20261201091503192095）：上面的标签扫描从 day2 起——
@@ -826,6 +863,8 @@ def materialize_plan(
                 duration_minutes=_o_minutes,
             ),
         )
+        # R84：session 级手动改乘权威（mode/班次号）落到 day1 去程腿。
+        _apply_leg_override(snapshot, days[0].items[_o_pos])
 
     # R17（2026-11-22 用户实录「第四天西安→北京，酒店应该住北京，测试显示
     # 西安」）：夜卡/晨卡城市上面按 `_day_label`（当日多数城）落——跨城日到达

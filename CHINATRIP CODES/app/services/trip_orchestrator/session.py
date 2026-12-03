@@ -55,6 +55,11 @@ class PlanSession(BaseModel):
     departure_time: str | None = None  # 当地离开（起飞/发车）时刻「HH:MM」
     arrival_date: str | None = None  # 到达日 ISO（缺省=首日）
     departure_date: str | None = None  # 离开日 ISO（缺省=末日）
+    # R84（2026-12-04）：per-leg 手动改乘权威——OD 键（"北京>上海"，去「市」
+    # 归一）→ {"mode": train|flight, "number": 班次号}。改乘/填班次号端点落
+    # 此；引擎重解物化建腿时应用，跨 replan 存活（此前只活在旧 plan 的
+    # TransferItem 上，重解重建腿即丢）。缺省空 = 零行为变化。
+    leg_overrides: dict[str, dict[str, str]] = Field(default_factory=dict)
     # 文字里读出的「第一天出发时刻」（2026-11-17「LEAVE HOTEL ON 11AM」
     # 案）：v0 生成后把第 1 天第一张景点卡 retime 到该时刻（酒店晨卡跟
     # 随），不建交通腿；落位一次即清，不跨回合重放。

@@ -3856,6 +3856,45 @@ def _intercity_manual_change_notes(session: PlanSession) -> list[str]:
     return notes
 
 
+def _record_leg_override(session, item_id: str) -> None:
+    """R84（2026-12-04）：手动改乘/班次号落 session 级 per-leg 权威（OD 键）。
+
+    此前手动选择只活在旧 plan 的 TransferItem 上——引擎重解（replan）由
+    materialize 重建全部腿，逐腿选择即丢。落 session 后由重解缝透传进
+    快照、物化建腿时应用（铁律19 用户权威跨 replan 存活）。OD 键去「市」
+    归一；A→B 与 B→A 各自独立。
+    """
+    plan = getattr(session, "plan", None)
+    if plan is None:
+        return
+    for _day in plan.days or []:
+        for _it in _day.items or []:
+            if getattr(_it, "item_id", None) != item_id:
+                continue
+            if not isinstance(_it, TransferItem):
+                return
+            _frm = _normalize_city(getattr(_it, "from_city", "") or "")
+            _frm = _frm.removesuffix("市")
+            _to = _normalize_city(getattr(_it, "to_city", "") or "")
+            _to = _to.removesuffix("市")
+            if not _frm or not _to:
+                return
+            ov: dict[str, str] = {}
+            _mode = str(getattr(_it, "mode", "") or "").strip()
+            if _mode in ("train", "flight"):
+                ov["mode"] = _mode
+            _no = (
+                getattr(_it, "flight_no", None) or getattr(_it, "train_no", None) or ""
+            ).strip()
+            if _no:
+                ov["number"] = _no
+            if ov:
+                _overrides = dict(getattr(session, "leg_overrides", None) or {})
+                _overrides["%s>%s" % (_frm, _to)] = ov
+                session.leg_overrides = _overrides
+            return
+
+
 @router.post("/plan/{session_id}/transfers/{item_id}/mode")
 async def switch_transfer_mode(
     session_id: str,
@@ -3899,6 +3938,8 @@ async def switch_transfer_mode(
         + _reseat_arrival_hotel_after_intercity(session, agent)
         + _intercity_manual_change_notes(session)
     )
+    # R84：改乘权威落 session（跨引擎重解存活）。
+    _record_leg_override(session, item_id)
     store.save(session)
     base = (
         summary.change_summary[0]
@@ -3956,6 +3997,8 @@ async def set_transfer_number(
         + _reseat_arrival_hotel_after_intercity(session, agent)
         + _intercity_manual_change_notes(session)
     )
+    # R84：班次号权威落 session（跨引擎重解存活）。
+    _record_leg_override(session, item_id)
     store.save(session)
     base = (
         summary.change_summary[0]
