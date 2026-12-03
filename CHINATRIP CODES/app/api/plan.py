@@ -1762,6 +1762,9 @@ async def start_plan(
     # 在 _generate_v0 里吸收），这里只在引擎缝分支生效。
     seam_wish_musts: list[str] = []
     seam_wish_notes: list[str] = []
+    # D-12（2026-12-03）：开局 brief 点名必去（在下方引擎缝内同源解析，
+    # 与 musts/披露同生命周期；不进缝时恒空）。
+    seam_brief_musts: list[str] = []
     try:
         from app.services.trip_solver.entry import (
             ENGINE_CPSAT,
@@ -1816,6 +1819,42 @@ async def start_plan(
                 logger.warning("plan/start seam wishlist absorb failed", exc_info=True)
                 seam_wish_musts, seam_wish_notes = [], []
 
+            # D-12（2026-12-03）：开局 brief 点名必去进引擎缝。此前点名解析
+            # 只在 live.py 从 preferences 收（:1974），R60 闸翻转后 brief 直
+            # 达缝、preferences 不再折入——brief-only 的「必去外滩、西湖」
+            # 静默丢失。同源调现成 _restart_named_musts（不新写解析逻辑），
+            # 与心愿单去重；「不去 X」否定短语（解析会连否定词一起捞出，
+            # 如「必去外滩、不去西湖」→ 不去西湖）用现成否定闸剔除。
+            try:
+                from app.services.agent.plan import (
+                    _NEGATION_CUES,
+                    _negated_brief_sites,
+                )
+
+                _brief_named = _restart_named_musts(
+                    start_brief or "",
+                    store=get_poi_detail_store(),
+                    cities=list(start_cities or []),
+                )
+                _brief_canon = [
+                    s
+                    for s in (str(n or "").strip() for n in _brief_named)
+                    if s and not any(s.startswith(cue) for cue in _NEGATION_CUES)
+                ]
+                # 同一名字在别处又被否定（如「必去西湖，但不去西湖」）也剔除
+                _brief_neg = set(_negated_brief_sites(start_brief or "", _brief_canon))
+                _wish_have = {str(m or "").strip() for m in seam_wish_musts}
+                seam_brief_musts = [
+                    n
+                    for n in dict.fromkeys(_brief_canon)
+                    if n not in _brief_neg and n not in _wish_have
+                ]
+            except Exception:
+                logger.warning(
+                    "plan/start seam brief named-must parse failed", exc_info=True
+                )
+                seam_brief_musts = []
+
             # R13q（gap #1）：引擎侧餐饮候选搜索补位——legacy `_assemble_plan`
             # 按餐窗调 recommend_restaurants，CP-SAT 此前只顶已有 food 行。
             # async 侧预取（DB 荐点 + amap，legacy 同源、默认关），随缝入
@@ -1839,7 +1878,9 @@ async def start_plan(
                     cities=list(start_cities or []),
                     days=ts_days or 0,
                     start_date=request.start_date,
-                    musts=list(seam_wish_musts),
+                    # D-12：心愿单必去 + brief 点名必去同源并入（dict.fromkeys
+                    # 去重，顺序心愿单优先、brief 追加；引擎绑定链按名落卡）。
+                    musts=list(dict.fromkeys([*seam_wish_musts, *seam_brief_musts])),
                     store=get_poi_detail_store(),
                     # R13j：live 引擎雨天约束接线（此前两缝均不传
                     # weather_lookup——legacy 有天气/corpus 有 baked 天气、
@@ -2051,6 +2092,16 @@ async def start_plan(
             )
         if seam_wish_notes:
             session.assumptions.extend(seam_wish_notes)
+    # D-12：brief 点名必去的带入披露（仿上方心愿单披露；仅引擎承接时出，
+    # 回落分支由 R19 的 _restart_named_musts 折叠另行负责，不重复）。
+    # must_visits 引擎已随 musts 入快照会话（live.py:2088），此处只补披露。
+    if trip_session is not None and seam_brief_musts:
+        session.assumptions.append(
+            L(
+                "已从简报带入必去：" + "、".join(seam_brief_musts),
+                "Must-visits brought in from the brief: " + "、".join(seam_brief_musts),
+            )
+        )
     # R13o③（R13n 审计）：升旗锚接 start 缝尾——旗时最高优先（2026-11-14
     # UAT 拍板）此前只接在 save/from-itinerary 开档缝，全新引擎会话首屏
     # 不跑升旗链（北京新单天安门排 12:00 中午场）。幂等（R12-G 重叠推平
