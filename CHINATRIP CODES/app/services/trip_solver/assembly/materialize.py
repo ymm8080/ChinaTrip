@@ -337,6 +337,57 @@ def _apply_flag_anchors(days, snapshot: "FactSnapshot") -> None:
             item.fixed_sessions = [anchor]
 
 
+_XFER_STRUCT_PREFIXES = ("leg-bridge-", "taxi-board-", "access-", "xfer-")
+
+
+def _xfer_norm_city(c) -> str:
+    return str(c or "").strip().removesuffix("市")
+
+
+def _city_day_has_content(items, day_no: int, city: str) -> bool:
+    """R84：指定城市在指定日是否有「游玩内容」（类级谓词）。
+
+    与 legacy R76 谓词（agent/plan.py ``_city_day_has_content``）同源语义；
+    装配层不 import agent/plan（模块边界），此为本层同源实现：非
+    TransferItem、非酒店卡、非结构卡（leg-bridge-/taxi-board-/access-/
+    xfer- 前缀）且城匹配。酒店卡不算内容——到达城夜卡在转场日恒在场，
+    算内容会让午后窗永不触发；结构卡是排程管件不是游玩安排。
+    """
+    _city = _xfer_norm_city(city)
+    if not _city:
+        return False
+    for x in items or []:
+        if isinstance(x, TransferItem):
+            continue
+        if getattr(x, "day", None) != day_no:
+            continue
+        if str(getattr(x, "category", "") or "") == "hotel":
+            continue
+        iid = str(getattr(x, "item_id", "") or "")
+        if iid.startswith(_XFER_STRUCT_PREFIXES):
+            continue
+        if _xfer_norm_city(getattr(x, "city", "")) != _city:
+            continue
+        return True
+    return False
+
+
+def _xfer_depart_minutes(items, day_no: int, from_city: str, to_city: str) -> int:
+    """R84：城际腿出发时刻的内容感知窗（R76 语义移植到引擎装配层）。
+
+    到达城当日有游玩内容 → 8:30 上午班（整天归到达城，DAY_START_MINUTES
+    同值）；仅出发城有内容 → 17:00 午后窗（原城留守白天、傍晚进城，与
+    legacy 午后窗及闭合返程腿同口径）；两城皆无 → 8:30。出腿时先验形状
+    （R76 同哲学）；下游 push_after_intercity 对 ≥12:00 的腿自动不右推，
+    apply_intake_legs 后跑仍保用户班次权威；闭合返程腿（17:00）不在此。
+    """
+    if _city_day_has_content(items, day_no, to_city):
+        return 8 * 60 + 30
+    if _city_day_has_content(items, day_no, from_city):
+        return 17 * 60
+    return 8 * 60 + 30
+
+
 def materialize_plan(
     solution: "Solution",
     snapshot: "FactSnapshot",
@@ -641,9 +692,20 @@ def materialize_plan(
                     _minutes = 150
         except Exception:  # noqa: BLE001 - 距离判失败退火车口径
             pass
-        _dep = 8 * 60 + 30  # 日始（DAY_START_MINUTES 同值）
+        # R84（R76 语义移植）：内容感知出发窗——到达城当日有内容 8:30
+        # 上午班；仅出发城有内容 17:00 午后窗（原城留守、傍晚进城），腿插到
+        # 夜卡之前保持列表序≈时间序；两城皆无 8:30。判定跑在物化后的当日
+        # 实物卡上（出腿时先验形状）。
+        _dep = _xfer_depart_minutes(days[_i].items, days[_i].day, _prev_city, _cur_city)
+        _pos = 0
+        if _dep >= 12 * 60:
+            _pos = len(days[_i].items)
+            for _j, _it in enumerate(days[_i].items):
+                if str(getattr(_it, "category", "") or "") == "hotel":
+                    _pos = _j
+                    break
         days[_i].items.insert(
-            0,
+            _pos,
             TransferItem(
                 item_id="xfer-d%d" % days[_i].day,
                 day=days[_i].day,
@@ -741,9 +803,17 @@ def materialize_plan(
                     _o_minutes = 150
         except Exception:  # noqa: BLE001 - 距离判失败退火车口径
             pass
-        _o_dep = 8 * 60 + 30  # 日始（DAY_START_MINUTES 同值）
+        # R84：与中途腿同口径的内容感知窗（R76 语义移植）。
+        _o_dep = _xfer_depart_minutes(days[0].items, days[0].day, _o_from, _o_to)
+        _o_pos = 0
+        if _o_dep >= 12 * 60:
+            _o_pos = len(days[0].items)
+            for _j, _it in enumerate(days[0].items):
+                if str(getattr(_it, "category", "") or "") == "hotel":
+                    _o_pos = _j
+                    break
         days[0].items.insert(
-            0,
+            _o_pos,
             TransferItem(
                 item_id="xfer-d%d" % days[0].day,
                 day=days[0].day,
