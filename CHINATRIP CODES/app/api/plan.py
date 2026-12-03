@@ -1312,6 +1312,26 @@ async def get_plan_session(
     if not _keep_seq:
         for note in heal_leg_gaps(session.plan):
             logger.warning("plan/session %s leg-gap heal: %s", session_id, note)
+    # R87 腿窗让位读闸：城际腿禁窗（腿始−90~腿末+90）内的卡（含钉卡）
+    # 重排到腿前/落地后——存量会话打开即自愈；引擎原生语义（keep/both
+    # 同跑：keep 锁天不锁时刻，物理不可行时刻不属于用户权威），幂等。
+    from app.services.trip_solver.assembly.materialize import (
+        enforce_travel_gaps,
+        reseat_cards_inside_transfer_window,
+    )
+
+    for note in reseat_cards_inside_transfer_window(session.plan):
+        logger.warning("plan/session %s xfer-window reseat: %s", session_id, note)
+        if note not in (session.plan.assumptions or []):
+            session.plan.assumptions.append(note)
+    # R87 级联收口：reseat 挪出的卡可能撞上后一张卡（0 分钟贴排）——
+    # 同一读闸内按铁律 7 顺延后续卡（钉卡挪不动则整日回滚，交校验器
+    # 诚实点名），与装配出口同一函数，幂等（生产会话 ts-20261203225021
+    # 探针实证：reseat 单跑治 2×rule4 造 2×rule7，组合后 0 errors）。
+    for note in enforce_travel_gaps(session.plan):
+        logger.warning("plan/session %s travel-gap enforce: %s", session_id, note)
+        if note not in (session.plan.assumptions or []):
+            session.plan.assumptions.append(note)
     # 无时刻卡读闸（2026-11-03 Day4 太平森林公园案）：旧会话混合日的
     # None-None 参访卡（垫在 19:30 演出之后、腿标注画巨腿）打开即清
     # ——非钉移除留痕；钉（build 期必打钉）铁律 19 不动；整日全未排

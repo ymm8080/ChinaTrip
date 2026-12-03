@@ -245,16 +245,98 @@ def compact_days(plan, snapshot):
     return plan
 
 
+def _hhmm_of(item) -> int:
+    return item.start_time.hour * 60 + item.start_time.minute
+
+
+def _end_hhmm_of(item) -> int:
+    end = item.end_time or item.start_time
+    return end.hour * 60 + end.minute
+
+
+def _set_hhmm(card, start: int, dur: int) -> None:
+    from datetime import time as _time
+
+    card.start_time = _time(start // 60 % 24, start % 60)
+    card.end_time = _time((start + dur) // 60 % 24, (start + dur) % 60)
+
+
+def _is_morning_card(item) -> bool:
+    return str(getattr(item, "item_id", "") or "").startswith("hotel-morning")
+
+
+def reseat_cards_inside_transfer_window(plan: ItineraryPlan) -> list[str]:
+    """铁律 4 窗口让位（R87）：落在上午城际腿禁窗（腿始−90 ~ 腿末+90，
+    rules._check_transfer_buffer 同口径）内的卡重排——酒店晨卡钳回腿前
+    （「从酒店出发」语义上在腿前），其余卡（含钉卡）改到腿末+90 落地后，
+    均留披露。钉卡让位依据=「钉住是别让引擎随便挪我，不是允许物理不可行」
+    （agent.plan._ripple_after_duration 同原则）：人还在城际腿上，窗口内的
+    时刻不是用户真实意思（钉时刻多为上一版盘面的残值）。
+
+    只处理上午去程腿（<12:00）；傍晚返程腿的离城侧由 C-05 顶盖保证，
+    不在此回拉（回拉会撞前面的卡）。幂等：窗口内无卡即零动作。
+    装配（push_after_intercity）与 GET 读闸共用本函数。"""
+    from ...itinerary.models import INTERCITY_BUFFER_MINUTES
+
+    notes: list[str] = []
+    for day in plan.days:
+        xfer = next(
+            (
+                i
+                for i in day.items
+                if isinstance(i, TransferItem)
+                and str(i.item_id or "").startswith("xfer-")
+                and i.start_time is not None
+            ),
+            None,
+        )
+        if xfer is None or _hhmm_of(xfer) >= 12 * 60:
+            continue
+        tr_start = _hhmm_of(xfer)
+        floor = tr_start + int(xfer.duration_minutes or 120) + INTERCITY_BUFFER_MINUTES
+        for card in day.items:
+            if not isinstance(card, VisitItem) or card.start_time is None:
+                continue
+            vs, ve = _hhmm_of(card), _end_hhmm_of(card)
+            if not (vs < floor and ve > tr_start - INTERCITY_BUFFER_MINUTES):
+                continue  # 铁律 4 合法：腿前收工或落地后开工
+            dur = int(card.duration_minutes or (ve - vs) or 60)
+            if _is_morning_card(card):
+                new_start = max(0, tr_start - INTERCITY_BUFFER_MINUTES - dur)
+                if new_start == vs:
+                    continue
+                _set_hhmm(card, new_start, dur)
+                notes.append(
+                    f"第{day.day}天「{card.name}」与城际腿"
+                    f"{xfer.from_city}→{xfer.to_city}衔接缓冲不足，"
+                    f"已调整到腿前 {new_start // 60:02d}:{new_start % 60:02d}"
+                )
+                continue
+            _set_hhmm(card, floor, dur)
+            notes.append(
+                f"第{day.day}天「{card.name}」原时刻在抵达{xfer.to_city}之前"
+                f"（腿窗内），已改为落地后 {floor // 60:02d}:{floor % 60:02d} 起"
+            )
+    return notes
+
+
 def push_after_intercity(plan: ItineraryPlan) -> ItineraryPlan:
     """R13o①：城际腿屏障日的右推级联——compact_days 只向左压实不推右，
     而城际卡是装配期新增屏障（引擎解不知道它），腿到时刻前开工的卡要
-    顺次右推保序。钉住卡（铁律 19）不推；推完游标连续（30 分钟接驳地板）。
-    幂等：卡已在腿后即零位移。"""
-    from datetime import time as _time
+    顺次右推保序。幂等：卡已在腿后即零位移。
 
-    def _m(item):
-        return item.start_time.hour * 60 + item.start_time.minute
+    R87 三处类级修正（此前装配出口必带铁律 4/7 硬伤）：
+    ①首卡地板 30 → INTERCITY_BUFFER_MINUTES（90，铁律 4 口径——30 地板
+      推出来的首卡必吃「衔接缓冲不足 90 分钟」）；
+    ②连续被推卡之间按 travel_gap_needed 保腿（旧游标 cursor=cur+dur
+      打包=两两 0 分钟贴排，铁律 7 必违规）；
+    ③酒店晨卡不进右推游标——晨卡由 reseat_cards_inside_transfer_window
+      钳在腿前（旧口径把晨卡推过腿=晨卡铁律 4 违规）；窗口内钉卡同函数
+      落地重排（旧口径「钉住不推」把物理不可行时刻原样交付）。"""
+    from ...itinerary.models import INTERCITY_BUFFER_MINUTES
+    from ...itinerary.rules import travel_gap_needed
 
+    reseat_notes = reseat_cards_inside_transfer_window(plan)
     for day in plan.days:
         if not day.items:
             continue
@@ -275,30 +357,162 @@ def push_after_intercity(plan: ItineraryPlan) -> ItineraryPlan:
         # （卡推到「到达之后」）；返程腿是「白天游玩 + 傍晚回城」——
         # 把全天卡推到 19:30 之后 = 返程日全灭（闭合返程顶盖 C-05 已
         # 保证模型卡在腿前收尾，无需推）。
-        if _m(xfer) >= 12 * 60:
+        if _hhmm_of(xfer) >= 12 * 60:
             continue
-        arrive = _m(xfer) + int(xfer.duration_minutes or 120)
-        cursor = arrive + 30
+        arrive = _hhmm_of(xfer) + int(xfer.duration_minutes or 120)
+        cursor = arrive + INTERCITY_BUFFER_MINUTES
+        prev_placed: VisitItem | None = None
         for card in day.items:
             if card is xfer:
                 continue
             if not isinstance(card, VisitItem) or card.start_time is None:
                 continue
-            if getattr(card, "pinned", False):
-                cursor = max(cursor, _m(card) + int(card.duration_minutes or 60))
-                continue
-            cur = _m(card)
+            if _is_morning_card(card):
+                continue  # 晨卡已在 reseat 钳到腿前，不进右推游标
             dur = int(card.duration_minutes or 60)
-            if cur < cursor:
-                shift = cursor - cur
-                new_start = cur + shift
-                card.start_time = _time(new_start // 60 % 24, new_start % 60)
-                card.end_time = _time(
-                    (new_start + dur) // 60 % 24, (new_start + dur) % 60
-                )
-                cur = new_start
+            cur = _hhmm_of(card)
+            if getattr(card, "pinned", False):
+                # 钉卡（reseat 后仍在腿后）不挪，只推进游标（铁律 19）。
+                cursor = max(cursor, cur + dur)
+                prev_placed = card
+                continue
+            gap = 0
+            if prev_placed is not None:
+                _g = travel_gap_needed(prev_placed, card)
+                gap = int(_g) if _g else 0
+            target = max(cur, cursor + gap if prev_placed is not None else cursor)
+            if target > cur:
+                _set_hhmm(card, target, dur)
+                cur = target
             cursor = max(cursor, cur + dur)
+            prev_placed = card
+    if reseat_notes:
+        plan.assumptions = list(getattr(plan, "assumptions", []) or []) + reseat_notes
     return plan
+
+
+def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
+    """R87 装配出口铁律 7 收口：与 rules.travel_gap_violations 逐对同口径
+    （同一条 travel_gap_needed 腿公式、同样的透明/断链语义），把间隔不足
+    的卡顺延到合法位置——装配链（attach_meal_cards 贴缝插餐、push 游标、
+    模型分钟级漂移）造成的 0 分钟贴排在此归零，不再靠读闸/校验披露兜底。
+
+    语义：
+    * 前向单遍=级联：被推移的卡后续按「不早于原时刻、不早于前件尾+腿」
+      最小重排；无坐标非换乘卡（餐占位等）与校验器同口径断链（不卡腿）。
+    * 用户手钉/场次锚不挪（铁律 19）——挪不动就整日回滚，把违规留给
+      校验器诚实点名（不制造更差的时刻表）。
+    * 日终：可选卡（非必去/非钉/非餐酒/无场次）顶过 21:30 让位留痕；
+      必去/餐/酒店可顺延到 23:00 硬顶，再超=整日回滚。
+    * 改动后夜卡按「末件尾+30」重贴（_clamp_chain_gaps 同口径）。
+    幂等：间隔已合法即零动作。"""
+    from ...itinerary.rules import travel_gap_needed
+
+    notes: list[str] = []
+    day_end_soft = 21 * 60 + 30
+    day_end_hard = 23 * 60
+    for day in plan.days:
+        timed = [
+            i
+            for i in day.items
+            if isinstance(i, VisitItem)
+            and i.start_time is not None
+            and i.end_time is not None
+        ]
+        timed.sort(key=lambda i: (i.start_time, i.end_time))
+        orig = {id(i): (i.start_time, i.end_time) for i in timed}
+        dropped: list = []
+        moved: list[str] = []
+        aborted = False
+
+        def _revert() -> None:
+            for it in timed:
+                if id(it) in orig:
+                    it.start_time, it.end_time = orig[id(it)]
+            for it in dropped:
+                if it not in day.items:
+                    day.items.append(it)
+            dropped.clear()
+
+        last_real: VisitItem | None = None  # 校验器同口径：上一张已定位卡
+        any_prev_end = 0
+        for cur in timed:
+            cat = cur.category or ""
+            if cat in ("transfer", "transport"):
+                continue  # 合成接驳卡透明（R38 口径）：不挪、不断链
+            dur = (
+                int(cur.duration_minutes or 0)
+                or max(0, _end_hhmm_of(cur) - _hhmm_of(cur))
+                or 60
+            )
+            required = any_prev_end
+            if cur.location is not None and last_real is not None:
+                _g = travel_gap_needed(last_real, cur)
+                if _g:
+                    required = max(required, _end_hhmm_of(last_real) + int(_g))
+            if _hhmm_of(cur) < required:
+                if (
+                    cur.pinned
+                    and not getattr(cur, "must", False)
+                    and not getattr(cur, "soft_pin", False)
+                ) or getattr(cur, "fixed_sessions", None):
+                    aborted = True  # 钉/场次锚不挪——整日回滚，交校验点名
+                    break
+                _set_hhmm(cur, required, dur)
+                moved.append(str(cur.name or cur.item_id))
+            end = _hhmm_of(cur) + dur
+            orig_start = orig[id(cur)][0].hour * 60 + orig[id(cur)][0].minute
+            if end > day_end_soft and _hhmm_of(cur) != orig_start:
+                # 被本 pass 推过日终软线：可选卡让位，保护卡走硬顶
+                if (
+                    not getattr(cur, "must", False)
+                    and not cur.pinned
+                    and not getattr(cur, "fixed_sessions", None)
+                    and cat not in ("food", "hotel")
+                ):
+                    day.items.remove(cur)
+                    dropped.append(cur)
+                    notes.append(
+                        f"第{day.day}天「{cur.name}」按车程间隔顺延后超出"
+                        "日终 21:30，已让位"
+                    )
+                    continue  # 不更新链（视同此卡不存在）
+                if end > day_end_hard:
+                    aborted = True
+                    break
+            if cur.location is not None:
+                last_real = cur
+            else:
+                last_real = None
+            any_prev_end = max(any_prev_end, end)
+        if aborted:
+            _revert()
+            continue
+        if not moved and not dropped:
+            continue
+        # 夜卡按「末件尾 +30」重贴（与 _clamp_chain_gaps 同口径）
+        rests = [
+            i
+            for i in timed
+            if all(i is not d for d in dropped) and not _is_night_card(i)
+        ]
+        last_end = max((_end_hhmm_of(i) for i in rests), default=None)
+        if last_end is not None:
+            for card in timed:
+                if any(card is d for d in dropped) or not _is_night_card(card):
+                    continue
+                _set_hhmm(card, min(last_end + 30, day_end_hard), 60)
+        shown = "、".join(moved[:3])
+        notes.append(
+            f"第{day.day}天 {shown} 等 {len(moved)} 处已按车程间隔顺延"
+            if moved
+            else f"第{day.day}天 {len(dropped)} 张卡按车程间隔收口"
+        )
+    return notes
+
+
+def _is_night_card(item) -> bool:
+    return str(getattr(item, "item_id", "") or "").startswith("hotel-night")
 
 
 def _apply_flag_anchors(days, snapshot: "FactSnapshot") -> None:
@@ -388,8 +602,6 @@ def _xfer_depart_minutes(items, day_no: int, from_city: str, to_city: str) -> in
     return 8 * 60 + 30
 
 
-
-
 def _leg_override(snapshot, from_city: str, to_city: str) -> dict:
     """R84：查 per-leg 手动改乘权威（OD 键，去「市」归一；快照内为可哈希
     元组编码）。无记录 → 空 dict。"""
@@ -420,6 +632,7 @@ def _apply_leg_override(snapshot, leg) -> None:
             leg.flight_no = _no
         else:
             leg.train_no = _no
+
 
 def materialize_plan(
     solution: "Solution",
@@ -942,6 +1155,10 @@ def assemble(
     plan = compact_days(plan, snapshot)
     # R13o①：城际腿屏障日右推（compact 只拉左；腿卡是装配期屏障）。
     plan = push_after_intercity(plan)
+    # R87：装配出口铁律 7 收口（attach_meal_cards 贴缝/push 游标/模型
+    # 分钟级漂移造成的 0 分钟贴排在此归零，与校验器同一腿公式）。
+    gap_notes = enforce_travel_gaps(plan)
+    _assembly_notes = list(getattr(plan, "assumptions", []) or [])
     plan = attach_alternatives(plan, snapshot)
     from ...itinerary.legs import annotate_legs
 
@@ -952,4 +1169,8 @@ def assemble(
     plan.assumptions = render_disclosures(solution, snapshot, lang=lang)
     if intake_notes:
         plan.assumptions.extend(intake_notes)
+    if _assembly_notes:
+        plan.assumptions.extend(_assembly_notes)
+    if gap_notes:
+        plan.assumptions.extend(gap_notes)
     return plan

@@ -99,7 +99,10 @@ async def fill_structural_leg_numbers(
                         else (_dt.time(12, 0), _dt.time(21, 0))
                     )
                 opt = await pick_best_train(
-                    trains, item.from_city, item.to_city, iso,
+                    trains,
+                    item.from_city,
+                    item.to_city,
+                    iso,
                     preferred_window=window,
                 )
                 if opt is None:
@@ -117,13 +120,19 @@ async def fill_structural_leg_numbers(
                     )
                 elif leg_start < _dt.time(12, 0):
                     opt = await pick_best_flight(
-                        flights, item.from_city, item.to_city, iso,
+                        flights,
+                        item.from_city,
+                        item.to_city,
+                        iso,
                         preferred_window=(_dt.time(8, 0), _dt.time(12, 0)),
                     )
                 else:
                     # 傍晚窗（与读闸 _heal_intercity_evening_stubs 同口径）
                     opt = await pick_best_flight(
-                        flights, item.from_city, item.to_city, iso,
+                        flights,
+                        item.from_city,
+                        item.to_city,
+                        iso,
                         preferred_window=(_dt.time(12, 0), _dt.time(21, 0)),
                     )
                 if opt is None:
@@ -133,8 +142,7 @@ async def fill_structural_leg_numbers(
                 is_closing_return = (
                     item.day > max(d.day for d in plan.days)
                     and origin_city
-                    and _normalize_city(item.to_city)
-                    == _normalize_city(origin_city)
+                    and _normalize_city(item.to_city) == _normalize_city(origin_city)
                 )
                 if not is_closing_return and item.day == dp.day:
                     item.start_time = opt.dep_time
@@ -169,6 +177,15 @@ async def fill_structural_leg_numbers(
     )
     notes = _reconcile_transfer_days(plan, protect=protected, user_edit=False)
     _fallback_sequence_times(plan, keep_list_order=False)
+    # R87：真实班次盖过腿时刻后按装配口径重收口——腿窗内卡（含钉卡）
+    # 落地重排 + 铁律 7 间隔顺延（与 assemble 同一对函数，幂等）；
+    # 此前回填只 reconcile 离城侧，到达侧窗内卡/贴排原样交付。
+    from .assembly.materialize import enforce_travel_gaps, push_after_intercity
+
+    plan = push_after_intercity(plan)
+    gap_notes = enforce_travel_gaps(plan)
+    if gap_notes:
+        plan.assumptions = list(getattr(plan, "assumptions", []) or []) + gap_notes
     annotate_legs(plan)
     return changed + list(notes or [])
 
