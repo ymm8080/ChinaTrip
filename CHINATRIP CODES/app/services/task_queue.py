@@ -24,6 +24,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from app.services.trip_orchestrator.session import ChatMessage
+
 logger = logging.getLogger(__name__)
 
 STATUS_QUEUED = "queued"
@@ -233,9 +235,20 @@ class TaskWorker:
         self._store = store
         self._poll_seconds = poll_seconds
         self._handlers: dict[str, TaskHandler] = {}
+        # R87: 任务失败的用户回执钩子（kind -> async hook(task, exc)）。
+        # 类级机制：worker 不认识任何具体任务类型，谁注册 kind 谁负责
+        # 把失败翻译给用户；异常吞掉，绝不影响 fail() 落库与 worker 存活。
+        self._failure_hooks: dict[
+            str, Callable[[TaskRecord, BaseException], Awaitable[None]]
+        ] = {}
 
     def register(self, kind: str, handler: TaskHandler) -> None:
         self._handlers[kind] = handler
+
+    def register_failure_hook(
+        self, kind: str, hook: Callable[[TaskRecord, BaseException], Awaitable[None]]
+    ) -> None:
+        self._failure_hooks[kind] = hook
 
     @property
     def kinds(self) -> list[str]:
@@ -256,6 +269,17 @@ class TaskWorker:
                 "slow-lane task %s (%s) failed: %s", task.task_id, task.kind, exc
             )
             self._store.fail(task.task_id, str(exc) or type(exc).__name__)
+            hook = self._failure_hooks.get(task.kind)
+            if hook is not None:
+                try:
+                    await hook(task, exc)
+                except Exception:  # noqa: BLE001 — 回执失败不掩盖原始失败
+                    logger.warning(
+                        "slow-lane task %s (%s) failure hook errored",
+                        task.task_id,
+                        task.kind,
+                        exc_info=True,
+                    )
         else:
             self._store.finish(task.task_id, result or {})
             logger.info("slow-lane task %s (%s) done", task.task_id, task.kind)
@@ -432,9 +456,58 @@ async def _replan_handler(payload: dict, _task: TaskRecord) -> dict:
     return result
 
 
+def _failure_user_note(exc: BaseException) -> str:
+    """把慢车道失败翻译成用户可懂的双语附言（类级映射，按异常类型不按
+    任务/POI 名）。配额死照实给恢复时间（与主车道 conversation 口径一致）。"""
+    from app.services.llm import LLMQuotaError
+
+    if isinstance(exc, LLMQuotaError):
+        recover = getattr(exc, "recover_at", None)
+        if recover:
+            return (
+                f"模型额度已用尽（服务商预计 {recover} 恢复），"
+                "恢复后再发一次即可。"
+                f" The model quota is exhausted (recovers at {recover}); "
+                "please send your request again after that time."
+            )
+        return (
+            "模型额度已用尽，请稍后再发一次。"
+            " The model quota is exhausted; please try again later."
+        )
+    return (
+        "后台处理出了点问题，这次没有改动行程，可换个说法再试。"
+        " Something went wrong in the background; the itinerary is "
+        "unchanged — please try again."
+    )
+
+
+async def _replan_failure_note(task: TaskRecord, exc: BaseException) -> None:
+    """R87: 慢车道重排失败 → 往会话历史写一条用户可见回执。
+
+    此前失败只有 GET /tasks/{id} 的 error 字段——用户关页/超时/换设备
+    就永远看不到失败（2026-12-03 「ADD 慕田峪长城」无响应案的残留面）。
+    回执落 session.history（双语一条），与配额死主车道回复同形态，
+    下次打开会话即可见。会话已不在（重启清内存）时静默跳过。
+    """
+    from app.api.plan import get_plan_sessions
+
+    session_id = (task.payload or {}).get("session_id") or ""
+    device_id = (task.payload or {}).get("device_id") or ""
+    if not (session_id and device_id):
+        return
+    sessions = get_plan_sessions()
+    session = sessions.get(session_id, device_id=device_id)
+    if session is None:
+        return
+    note = _failure_user_note(exc)
+    session.history.append(ChatMessage(role="assistant", content=note))
+    sessions.save(session)
+
+
 def register_default_handlers(worker: TaskWorker) -> None:
     worker.register("bulk_extract", _bulk_extract_handler)
     worker.register("replan", _replan_handler)
+    worker.register_failure_hook("replan", _replan_failure_note)
 
 
 _store_singleton: TaskStore | None = None

@@ -1053,11 +1053,20 @@ async function api(path, body, method) {
   const headers = { "Content-Type": "application/json", "X-Device-ID": DEVICE_ID, "X-Lang": I18N.locale() };
   const token = localStorage.getItem("chinatrip_token");
   if (token) headers["Authorization"] = "Bearer " + token; // 登录后行程等接口按账号返回
-  const doFetch = () => fetch(apiBase() + path, {
-    method: method || "POST",
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  // R87: 无超时 fetch 挂起 = 用户侧「无响应」（2026-12-03 案:93s 慢请求
+  // 占住会话串行锁,后续发送全部干等）。150s 看门狗:超时按连接错误处理,
+  // 走既有退避重试/错误提示链;慢车道请求服务端已改「先回执后重排」,正常
+  // 远低于此阈值。
+  const doFetch = () => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 150000);
+    return fetch(apiBase() + path, {
+      method: method || "POST",
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: ctl.signal,
+    }).finally(() => clearTimeout(timer));
+  };
   try {
     res = await doFetch();
   } catch (e) {
@@ -4625,7 +4634,9 @@ async function planSend(presetText) {
 // §6.12 慢车道任务轮询：每 3s 查一次 /tasks/{id}，done 渲染结果，
 // failed/超时降级为提示（重排失败不改已存行程，会话不受影响）。
 async function planPollSlowTask(holder, taskId) {
-  const MAX_POLLS = 40; // 3s × 40 = 2 分钟
+  // R87: 与慢车道服务端上限对齐（LLM 重试+实测腿最坏 ~10 分钟）;此前 2 分钟
+  // 封顶会在任务仍健康运行时提前放弃,用户误以为无响应。
+  const MAX_POLLS = 200; // 3s × 200 = 10 分钟
   for (let i = 0; i < MAX_POLLS; i++) {
     holder.textContent = I18N.tf("plan.slow.waiting","⏳ 重排后台进行中（已受理，完成后自动展示）…") + " (" + (i + 1) + ")";
     let task = null;
@@ -4644,7 +4655,7 @@ async function planPollSlowTask(holder, taskId) {
     }
     await new Promise(r => setTimeout(r, 3000));
   }
-  holder.textContent = I18N.tf("plan.slow.timeout","⚠ 后台重排仍在进行（超过 2 分钟）；稍后回到本页刷新，或到「行程」页查看最新保存版本。");
+  holder.textContent = I18N.tf("plan.slow.timeout","⚠ 后台重排仍在进行（超过 10 分钟）；稍后回到本页刷新，或到「行程」页查看最新保存版本。");
 }
 // 会话存后端进程内存，服务重启即丢；此处按原参数重建会话并自动重发本轮消息。
 async function planResendAfterRestart(holder, text, input) {
