@@ -118,8 +118,9 @@ def test_prepare_shifts_dates_hints_and_weather():
             ("p20", "2026-12-11", "rain"),
         ),
     )
-    prepared = chunked._prepare_blocks(snap, chunked._route_blocks(snap))
-    assert prepared is not None and len(prepared) == 2
+    prepared, forced = chunked._prepare_blocks(snap, chunked._route_blocks(snap))
+    assert forced == []
+    assert len(prepared) == 2
     first, second = prepared
     assert first[1].request.start_date == "2026-12-07"
     assert first[1].request.arrival_time == "10:00"
@@ -207,7 +208,9 @@ def test_chunked_escalation_serves_strictly_better_plan(monkeypatch):
     assert any("分 2 段重解" in a for a in out.plan.assumptions)
 
 
-def test_chunked_escalation_rejects_origin_must_without_window():
+def test_chunked_escalation_discloses_origin_must_without_window(monkeypatch):
+    # An origin-city must with no activity window is unplaceable in the
+    # full model too: the chunked plan must disclose it, never drop it.
     requested = _cand(20, city="上海", kind="requested", rid="r1")
     snap = _snapshot(
         days=6,
@@ -215,10 +218,36 @@ def test_chunked_escalation_rejects_origin_must_without_window():
         candidates=[*_snapshot(days=6, cities=("杭州",)).candidates, requested],
         musts=(RequestedItem(rid="r1", name="景点20"),),
     )
-    assert (
-        chunked.try_chunked_escalation(snap, _outcome(_plan([0, 1, 0, 0, 0, 0])), 3.0)
-        is None
+
+    def fake_solve(rows, _budget):
+        return [
+            (
+                block,
+                sub,
+                Solution(
+                    status="FEASIBLE",
+                    items=[
+                        SolutionItem(
+                            cid=sub.candidates[0].cid,
+                            day=1,
+                            start_min=540,
+                            end_min=630,
+                        )
+                    ],
+                ),
+            )
+            for block, sub in rows
+        ]
+
+    monkeypatch.setattr(chunked, "_solve_prepared", fake_solve)
+    monkeypatch.setattr(
+        "app.services.trip_solver.assembly.assemble",
+        lambda solution, snapshot, lang="zh": _plan([1] * 6),
     )
+    out = chunked.try_chunked_escalation(snap, _outcome(_plan([0, 1, 0, 0, 0, 0])), 3.0)
+    assert out is not None
+    assert {"rid": "r1", "name": "景点20"} in out.solution.unplaced
+    assert all(item.cid != "c20" for item in out.solution.items)
 
 
 def test_strictly_better_never_trades_one_axis_for_worse_other():
@@ -239,7 +268,8 @@ def test_prepare_distributes_same_city_requests():
             RequestedItem(rid="r2", name="景点21"),
         ),
     )
-    prepared = chunked._prepare_blocks(snap, chunked._route_blocks(snap))
+    prepared, forced = chunked._prepare_blocks(snap, chunked._route_blocks(snap))
+    assert forced == []
     assert [block.start for block, _sub in prepared] == [1, 5]
     assert [len(sub.request.musts) for _block, sub in prepared] == [1, 1]
 

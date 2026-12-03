@@ -126,7 +126,13 @@ def _shift_requested(items, block: _Block):
 
 
 def _prepare_blocks(snapshot: FactSnapshot, blocks: list[_Block]):
-    """Assign each requested rid to exactly one block and build sub-snapshots."""
+    """Assign each requested rid to one block and build sub-snapshots.
+
+    Returns ``(prepared, forced_unplaced)`` or ``None``. Items whose
+    candidates fit no block window (e.g. an origin-city wish while the
+    origin has no activity days) are reported as unplaced -- exactly
+    what the full model would do -- instead of aborting the attempt.
+    """
     request = snapshot.request
     if request.pins:
         # NEVER_RELAX pins are safer in the single full model than in a merge.
@@ -139,6 +145,7 @@ def _prepare_blocks(snapshot: FactSnapshot, blocks: list[_Block]):
 
     rid_block: dict[str, int] = {}
     loads = [0] * len(blocks)
+    forced_unplaced: list[dict] = []
     for item in requested:
         rid = str(item.rid)
         candidates = candidates_by_rid.get(rid, [])
@@ -148,8 +155,8 @@ def _prepare_blocks(snapshot: FactSnapshot, blocks: list[_Block]):
                 if not cand.city or _norm(cand.city) == _norm(block.city):
                     possible.add(idx)
         if candidates and not possible:
-            # Includes origin-city musts when the origin has no activity window.
-            return None
+            forced_unplaced.append({"rid": item.rid, "name": item.name})
+            continue
         if item.day_hint is not None:
             hinted = {
                 idx
@@ -243,7 +250,7 @@ def _prepare_blocks(snapshot: FactSnapshot, blocks: list[_Block]):
         if validate_snapshot(sub):
             return None
         prepared.append((block, sub))
-    return prepared
+    return prepared, forced_unplaced
 
 
 def _block_budget(count: int, budget_s) -> float:
@@ -380,13 +387,15 @@ def try_chunked_escalation(snapshot, outcome, budget_s):
         blocks = _route_blocks(snapshot)
         if not blocks:
             return skip("route")
-        prepared = _prepare_blocks(snapshot, blocks)
-        if not prepared:
+        prepared_result = _prepare_blocks(snapshot, blocks)
+        if not prepared_result:
             return skip("prepare")
+        prepared, forced_unplaced = prepared_result
         solved = _solve_prepared(prepared, budget_s)
         if not solved:
             return skip("solve")
         solution = _merge_solutions(solved)
+        solution.unplaced.extend(forced_unplaced)
 
         # A requested rid may be placed or honestly unplaced, never disappear.
         cid_rid = {
