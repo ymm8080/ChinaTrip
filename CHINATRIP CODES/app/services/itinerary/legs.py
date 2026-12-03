@@ -502,6 +502,38 @@ def _heal_return_card_details(plan: ItineraryPlan) -> None:
             item.next_leg_detail = card_detail
 
 
+def _engine_outbound_owned_sites(plan: ItineraryPlan) -> set[int]:
+    """R85 去程接驳链单例闸的站点集合（按对象身份键控）。
+
+    当日存在引擎去程卡（``access-out-<景区卡id>``，R13-#3）且景区卡带
+    班次档案（与 :func:`_attach_engine_outbound_legs` 的挂链闸同口径）
+    时，该站的去程链明细由去程卡独家持有——晨卡/前站不得再挂第二份
+    （2026-12-03 用户实报「慕田峪去程连续两个 SHUTTLE BUS ARRANGEMENT，
+    一个 8:30 一个 9:30」：晨卡链按最早可乘班 8:30、去程卡按求解器
+    选定班 9:30，两块两时刻同屏）。legacy 盘无去程卡=集合为空=零影响。
+    """
+    owned: set[int] = set()
+    for day in plan.days:
+        by_id = {
+            str(getattr(i, "item_id", "") or ""): i
+            for i in day.items
+            if isinstance(i, VisitItem) and i.item_id
+        }
+        for item in day.items:
+            iid = str(getattr(item, "item_id", "") or "")
+            if not iid.startswith(OUTBOUND_CARD_PREFIX):
+                continue
+            site = by_id.get(iid[len(OUTBOUND_CARD_PREFIX) :])
+            if site is None or site is item:
+                continue
+            if (getattr(site, "access_mode", None) or "") not in (
+                SCHEDULED_ACCESS_MODES
+            ):
+                continue  # 无档案/非班次点：去程卡挂不了链，前站链仍是唯一块
+            owned.add(id(site))
+    return owned
+
+
 def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> ItineraryPlan:
     """Fill/clear the leg fields of every day in ``plan`` (in place).
 
@@ -516,6 +548,7 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
     # 空餐卡先贴前一站（地址 + 锚点），腿链才能算出「餐 → 下一站」
     resolve_meal_anchors(plan)
     _heal_return_card_details(plan)  # R70b：库存裸回城卡补明细（幂等）
+    outbound_owned = _engine_outbound_owned_sites(plan)  # R85 单例闸
     for day in plan.days:
         for item in day.items:
             if not isinstance(item, TransferItem):
@@ -557,11 +590,18 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
             a.next_leg_cost_note = L(
                 "含接驳票价估算", "includes an estimated shuttle fare"
             )
-            a.next_leg_detail = (
-                _access_return_detail(a, b, br)
-                if br.get("direction") == "return"
-                else _access_detail(a, b, br)
-            )
+            if br.get("direction") == "return":
+                a.next_leg_detail = _access_return_detail(a, b, br)
+            elif id(b) in outbound_owned:
+                # R85（2026-12-03 用户实报「慕田峪去程连续两个 SHUTTLE BUS
+                # ARRANGEMENT，一个 8:30 一个 9:30」）：引擎去程卡是该站去程
+                # 接驳链的唯一权威——晨卡/前站不再挂第二份去程链明细（双链
+                # 各选一班：晨卡链=最早可乘班、去程卡=求解器选定班，同屏两
+                # 块两时刻）。腿字段（mode/分钟/费用）照常保留，页脚统一腿
+                # 行不受影响；legacy 盘无去程卡=owned 空集=零影响。
+                pass
+            else:
+                a.next_leg_detail = _access_detail(a, b, br)
         elif km <= TAXI_WALK_MAX_KM:
             a.next_leg_mode = "walk"
             a.next_leg_minutes = max(1, round(km * TRAVEL_MIN_PER_KM))
