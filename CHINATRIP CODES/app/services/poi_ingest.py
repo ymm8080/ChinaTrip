@@ -51,7 +51,7 @@ from app.services.map_provider import build_client_chain
 from app.services.poi_access import summarize
 from app.services.poi_classify import classify
 from app.services.poi_names import place_core
-from app.services.poi_seed import mark_status, normalize_category, seed_upsert
+from app.services.poi_seed import normalize_category, seed_upsert
 from app.services.vendor_chain import run_vendor_chain
 from app.services.weather_open_meteo import CITY_COORDS
 
@@ -721,10 +721,16 @@ def merge_place(
                     if key not in filled
                 ]
                 filled_from.append(other.name)
+            # R84（2026-12-04 坏池写侧）：loser 退役并入 keeper 同一事务——
+            # 原实现 keeper 先 commit、loser 事后逐行 mark_status（各自独立
+            # 小事务），两步之间「keeper 已填空、loser 仍 active」重复行
+            # 同池可见。同一 session 一次 commit：要么全成、要么全不成。
+            for other in retired:
+                if other.source and other.source_poi_id:
+                    loser = session.get(Poi, other.id)
+                    if loser is not None:
+                        loser.status = "inactive"
             session.commit()
-        for other in retired:
-            if other.source and other.source_poi_id:
-                mark_status(factory, Poi, other.source, other.source_poi_id, "inactive")
         snapshot = None
         with factory() as session:
             snapshot = _snapshot_after(session, keeper.id)
