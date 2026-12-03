@@ -74,11 +74,21 @@ def test_empty_plan_days_reports_blank_days():
     assert live._empty_plan_days(None) == []
 
 
-def test_escalation_skipped_beyond_day_cap():
-    # 6 天以上单次升级搜不满（需按日窗分解，另案）：不做无谓的 15s 求解。
+def test_escalation_uses_chunks_beyond_single_solve_cap(monkeypatch):
+    # R83：>5 天不再直接放弃，进入路线日窗分块；分块失败才维持回落。
+    calls = []
+
+    def reject(snapshot, outcome, budget_s):
+        calls.append((snapshot.request.days, budget_s))
+        return None
+
+    monkeypatch.setattr(
+        "app.services.trip_solver.chunked.try_chunked_escalation", reject
+    )
     assert (
         live._escalate_degenerate(_snapshot(6), _Outcome(_plan(0, 2, 0)), 3.0) is None
     )
+    assert calls == [(6, 3.0)]
 
 
 def test_escalation_skipped_when_plan_healthy():

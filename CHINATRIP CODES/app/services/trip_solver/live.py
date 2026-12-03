@@ -3155,7 +3155,7 @@ def _plan_day_signature(plan) -> tuple:
 def _escalate_degenerate(snapshot, outcome, budget_s):
     """R80：退化盘（有整天空白）一次确定性升级重解——回落 legacy 前最后的
 
-    引擎翻盘。只对 ≤LIVE_ESCALATION_MAX_DAYS 天的行程尝试（更长需分解求解）；
+    引擎翻盘。≤LIVE_ESCALATION_MAX_DAYS 天单次升级，更长走分块重解；
 
     升级解的空白天数必须严格少于原解才采纳，否则原 outcome 原样返回（回落
 
@@ -3167,10 +3167,16 @@ def _escalate_degenerate(snapshot, outcome, budget_s):
 
     days = int(getattr(getattr(snapshot, "request", None), "days", 0) or 0)
 
-    if days <= 0 or days > LIVE_ESCALATION_MAX_DAYS:
+    if days <= 0:
         return None
 
     plan = getattr(outcome, "plan", None)
+
+    if days > LIVE_ESCALATION_MAX_DAYS:
+        # R83：长行程改走路线日窗分块重解；失败仍原样回落。
+        from .chunked import try_chunked_escalation
+
+        return try_chunked_escalation(snapshot, outcome, budget_s)
 
     empty = _empty_plan_days(plan)
 
