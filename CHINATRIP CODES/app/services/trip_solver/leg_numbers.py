@@ -49,6 +49,7 @@ async def fill_structural_leg_numbers(
     """
     from app.services.agent.plan import (
         _fallback_sequence_times,
+        _normalize_city,
         _reconcile_transfer_days,
     )
     from app.services.flights import pick_best_flight
@@ -79,24 +80,66 @@ async def fill_structural_leg_numbers(
         if not iso:
             continue
         try:
+            # R84b（2026-12-04）：选班尊重腿自身窗口——装配层（R84）
+            # 给腿的占位时刻就是窗口语义（上午腿 <12:00，R76 仅出发城
+            # 有内容日 / 闭合返程腿 = 17:00 傍晚窗）；此前无窗挑全天最早
+            # 班并无条件盖时刻，把 17:00 午后窗腿掰回 08:00 早班，窗口
+            # 语义在班次回填层丢失。窗内无班诚实保留占位卡（pick_best_*
+            # 窗外班返回 None 的既有口径）。闭合返程腿（落在末日后、回
+            # 出发城）与宿主日不一致的腿只填班次号、不盖时刻——它们的
+            # 时刻属于 dp.day 那一天，盖到 dp.day 会把卡片串天。
+            origin_city = (getattr(plan, "cities", None) or [""])[0]
+            leg_start = item.start_time
             if item.mode == "train" and trains is not None:
-                opt = await pick_best_train(trains, item.from_city, item.to_city, iso)
+                window = None
+                if leg_start is not None:
+                    window = (
+                        (_dt.time(8, 0), _dt.time(12, 0))
+                        if leg_start < _dt.time(12, 0)
+                        else (_dt.time(12, 0), _dt.time(21, 0))
+                    )
+                opt = await pick_best_train(
+                    trains, item.from_city, item.to_city, iso,
+                    preferred_window=window,
+                )
                 if opt is None:
                     continue
                 item.train_no = opt.train_no
                 item.flight_no = None
-                item.start_time = opt.dep_time
-                item.end_time = opt.arr_time
-                item.duration_minutes = opt.duration_minutes
+                if item.day == dp.day:
+                    item.start_time = opt.dep_time
+                    item.end_time = opt.arr_time
+                    item.duration_minutes = opt.duration_minutes
             elif item.mode == "flight" and flights is not None:
-                opt = await pick_best_flight(flights, item.from_city, item.to_city, iso)
+                if leg_start is None:
+                    opt = await pick_best_flight(
+                        flights, item.from_city, item.to_city, iso
+                    )
+                elif leg_start < _dt.time(12, 0):
+                    opt = await pick_best_flight(
+                        flights, item.from_city, item.to_city, iso,
+                        preferred_window=(_dt.time(8, 0), _dt.time(12, 0)),
+                    )
+                else:
+                    # 傍晚窗（与读闸 _heal_intercity_evening_stubs 同口径）
+                    opt = await pick_best_flight(
+                        flights, item.from_city, item.to_city, iso,
+                        preferred_window=(_dt.time(12, 0), _dt.time(21, 0)),
+                    )
                 if opt is None:
                     continue
                 item.flight_no = opt.flight_no
                 item.train_no = None
-                item.start_time = opt.dep_time
-                item.end_time = opt.arr_time
-                item.duration_minutes = opt.duration_minutes
+                is_closing_return = (
+                    item.day > max(d.day for d in plan.days)
+                    and origin_city
+                    and _normalize_city(item.to_city)
+                    == _normalize_city(origin_city)
+                )
+                if not is_closing_return and item.day == dp.day:
+                    item.start_time = opt.dep_time
+                    item.end_time = opt.arr_time
+                    item.duration_minutes = opt.duration_minutes
             else:
                 continue
             no = item.train_no or item.flight_no
