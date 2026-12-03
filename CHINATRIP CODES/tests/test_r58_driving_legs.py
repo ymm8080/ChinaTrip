@@ -20,7 +20,7 @@ from app.api.plan import _measured_leg_snapshot, _restore_measured_legs
 from app.services.agent.plan import PlanningAgent
 from app.services.amap_client import AmapClient
 from app.services.baidu_client import BaiduClient
-from app.services.itinerary.fares import estimate_taxi_fare
+from app.services.itinerary.fares import TAXI_DETOUR_FACTOR, estimate_taxi_fare
 from app.services.itinerary.legs import annotate_legs
 from app.services.itinerary.models import DayPlan, GeoPoint, ItineraryPlan, VisitItem
 from app.services.itinerary.rules import TAXI_HAIL_MINUTES, taxi_leg_min
@@ -134,7 +134,12 @@ def test_bug_reproduction_estimate_shape():
     assert a.next_leg_mode == "taxi"
     assert a.distance_to_next_km == pytest.approx(20.18, abs=0.02)
     assert a.next_leg_minutes == taxi_leg_min(a.distance_to_next_km)
-    assert a.next_leg_cost_cny == estimate_taxi_fare("上海", 20.18) == 57
+    # R84：estimate 腿按计价里程（直线×1.2=24.2km）；远途档生效 → 79
+    assert (
+        a.next_leg_cost_cny
+        == estimate_taxi_fare("上海", 20.18 * TAXI_DETOUR_FACTOR)
+        == 79
+    )
     assert a.leg_source == "estimate"
     b = plan.days[0].items[1]
     assert b.next_leg_detail["direction"] == "return"

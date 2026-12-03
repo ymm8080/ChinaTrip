@@ -272,6 +272,8 @@ def test_return_card_carries_tail_leg_fields():
     assert card.next_leg_mode == "taxi"
     assert card.next_leg_minutes == 28
     assert card.distance_to_next_km == pytest.approx(11.75, abs=0.01)
+    # R84：access 回城链的 taxi_km 是档案/城心代理口径（R38/R15 拍板链值域），
+    # 不走直线估算的 TAXI_DETOUR_FACTOR 折算——本卡成本不受远途档/绕行影响。
     assert card.next_leg_cost_cny == 35
     # The origin site keeps its hint (with the tail spelled out); the next
     # stop itself is untouched (its own legs belong to the annotate chain).

@@ -19,6 +19,8 @@ from datetime import time as dt_time
 from pathlib import Path
 
 from app.services.itinerary.fares import (
+    LONG_HAUL_NOTE_KM,
+    TAXI_DETOUR_FACTOR,
     access_fare_estimate,
     estimate_taxi_fare,
 )
@@ -568,7 +570,15 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
             a.next_leg_mode = "taxi"
             need = travel_gap_needed(a, b)
             a.next_leg_minutes = int(need) if need is not None else taxi_leg_min(km)
-            a.next_leg_cost_cny = estimate_taxi_fare(city, km)
+            # R84：直线 km × 车行绕行系数 = 计价里程（fares 文档口径）；
+            # 远途档在估价函数内生效，长途腿附议价/专线提示。
+            _bill_km = km * TAXI_DETOUR_FACTOR
+            a.next_leg_cost_cny = estimate_taxi_fare(city, _bill_km)
+            if _bill_km > LONG_HAUL_NOTE_KM:
+                a.next_leg_cost_note = L(
+                    "远郊/跨城长途，建议议价或专线",
+                    "long-haul trip — consider a shuttle or negotiated fare",
+                )
     _lift_return_over_placeholders(plan)
     _attach_leg_returns(plan)
     _attach_engine_outbound_legs(plan)  # R13m: 引擎去程卡班次显示链
@@ -848,8 +858,19 @@ def _attach_plain_tail_return(day: DayPlan, timed: list[VisitItem]) -> None:
     last.leg_source = "estimate"
     last.next_leg_mode = "taxi"
     last.next_leg_minutes = int(minutes)
-    last.next_leg_cost_cny = estimate_taxi_fare(last.city or day.base_city, km)
-    last.next_leg_cost_note = None
+    # R84：直线 km × 车行绕行系数计价；长途回城附议价/专线提示。
+    _tail_bill_km = km * TAXI_DETOUR_FACTOR
+    last.next_leg_cost_cny = estimate_taxi_fare(
+        last.city or day.base_city, _tail_bill_km
+    )
+    last.next_leg_cost_note = (
+        L(
+            "远郊/跨城长途，建议议价或专线",
+            "long-haul trip — consider a shuttle or negotiated fare",
+        )
+        if _tail_bill_km > LONG_HAUL_NOTE_KM
+        else None
+    )
     # R49：纯打车回城不伪造接驳空槽——统一 schema 曾把 gateway/alight/
     # service_name/operator/departures/returns/fare_text 写成空串/空表、
     # access_cost 写成 0，线上无法区分「没有接驳段」和「有一段 ¥0 接驳」，
@@ -882,7 +903,9 @@ def _attach_plain_tail_return(day: DayPlan, timed: list[VisitItem]) -> None:
         "arrive_time": (
             _clock(start_min + int(minutes)) if start_min is not None else None
         ),
-        "taxi_cost": estimate_taxi_fare(last.city or day.base_city, km),
+        "taxi_cost": estimate_taxi_fare(
+            last.city or day.base_city, km * TAXI_DETOUR_FACTOR
+        ),
         "access_cost": None,
         "booking_url": None,
         "official_url": None,

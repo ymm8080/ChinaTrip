@@ -293,11 +293,11 @@ def _unified_leg_fields(
         out["next_leg_minutes"] = int(minutes)
         cost = getattr(prev, "next_leg_cost_cny", None)
         if not isinstance(cost, (int, float)) and mode == "taxi" and km:
-            from ...itinerary.fares import estimate_taxi_fare
+            from ...itinerary.fares import TAXI_DETOUR_FACTOR, estimate_taxi_fare
 
             cost = estimate_taxi_fare(
                 getattr(nxt, "city", None) or getattr(prev, "city", None) or "",
-                float(km),
+                float(km) * TAXI_DETOUR_FACTOR,  # R84：直线→计价里程
             )
         if isinstance(cost, (int, float)):
             out["next_leg_cost_cny"] = cost

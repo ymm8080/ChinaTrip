@@ -16,7 +16,7 @@ from datetime import time
 from pathlib import Path
 
 from app.services.itinerary import legs as legs_mod
-from app.services.itinerary.fares import estimate_taxi_fare
+from app.services.itinerary.fares import TAXI_DETOUR_FACTOR, estimate_taxi_fare
 from app.services.itinerary.legs import annotate_legs
 from app.services.itinerary.models import (
     DayPlan,
@@ -71,7 +71,12 @@ def test_plain_tail_return_shuttle_slots_are_none():
     # 打车事实保留
     assert detail.get("mode") == "taxi"
     assert detail.get("taxi_km") and detail.get("taxi_km") >= 10.0
-    assert detail.get("taxi_cost") == estimate_taxi_fare("北京", detail["taxi_km"]) > 0
+    # R84：估价按计价里程（直线 ×1.2 车行绕行）
+    assert (
+        detail.get("taxi_cost")
+        == estimate_taxi_fare("北京", detail["taxi_km"] * TAXI_DETOUR_FACTOR)
+        > 0
+    )
     assert far.next_leg_cost_cny == detail.get("taxi_cost")
     # 接驳空槽一律 None（不再伪造「有一段 ¥0 接驳」）
     for key in (
