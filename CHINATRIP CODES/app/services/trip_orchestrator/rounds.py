@@ -347,6 +347,88 @@ class RoundsMixin:
         if groups:
             self._write_site_list(session, groups)
 
+    def open_site_list_preconfirm(self, session: PlanSession) -> bool:
+        """生成前清单确认轮（2026-12-04 用户令「PLANNING ENGINE RUNS 3
+        MINUTES TO RESPOND SITE CANDIDATES LIST FOR EACH CITY — FIX」）：
+        开局请求带 confirm_sites 时不再等首版行程排完（引擎全链 ~3 分钟）
+        才弹各城景点候选卡——候选直接取引擎候选主池（top_pois_in_city，
+        头部景点优先，与引擎选点同源）秒级出卡；用户确认后由
+        _confirm_plan_sites 的 plan=None 分支按确认结果跑完整生成。
+
+        预选数=每城容量（城基准天数×4，与卡面「还能排几个」同一口径）；
+        「未纳入」备选继续往后取。开轮失败（库不可用/无候选/信息不全）
+        返回 False，调用方回落原路径（先出首版行程再开轮）。"""
+        if session.state == "site_confirm" or getattr(session, "sites_confirmed", False):
+            return False
+        if session.plan is not None or not session.cities or session.days <= 0:
+            return False
+        store = self._poi_details
+        if store is None or not hasattr(store, "top_pois_in_city"):
+            return False
+        from app.services.agent.plan import _same_site
+
+        cap = self._site_capacity_by_city(session)
+        blocked_named = [*(session.must_visits or []), *(session.avoid_sites or [])]
+        pending: list[str] = []
+        for city in session.cities:
+            key = _canonical_city(city)
+            limit = max(cap.get(key, _SITE_CAP_PER_DAY), 0)
+            try:
+                rows = store.top_pois_in_city(city, limit=_SITE_LIST_ALT_POOL) or []
+            except Exception:
+                rows = []
+            head: list[str] = []
+            rest: list[str] = []
+            for row in rows:
+                name = str(row.get("name") or "").strip()
+                if not name or (row.get("category") or "") == "food":
+                    continue
+                if name in head or name in rest:
+                    continue
+                if any(_same_site(name, b) for b in blocked_named if b):
+                    continue
+                is_head = self._is_headliner_row(store, row)
+                (head if is_head else rest).append(name)
+            take = (head + rest)[:limit]
+            if not take:
+                continue
+            alt_take = (head + rest)[limit : limit + _SITE_LIST_MAX_ALTS]
+            for name in take:
+                if name in pending:
+                    continue
+                pending.append(name)
+                session.site_cities.setdefault(name, key)
+            if alt_take:
+                session.pending_site_alts[key] = alt_take
+        if not pending:
+            return False
+        session.pending_sites = pending
+        # 心愿单面：按预选结果当「已排」对账（心愿与预选同点不重复出两行）
+        groups_like: dict[str, list[str]] = {}
+        for name in pending:
+            groups_like.setdefault(
+                _canonical_city(session.site_cities.get(name) or ""), []
+            ).append(name)
+        session.pending_site_wishes = self._site_list_wishes(session, groups_like)
+        for mapping in (session.pending_site_wishes, session.pending_site_alts):
+            for city, names in mapping.items():
+                for name in names:
+                    if not session.site_cities.get(name):
+                        session.site_cities[name] = city
+        for name in {
+            *pending,
+            *[n for names in session.pending_site_wishes.values() for n in names],
+            *[n for names in session.pending_site_alts.values() for n in names],
+        }:
+            session.site_kinds.setdefault(name, "sight")
+        session.pending_sites_source = "plan"
+        session.state = "site_confirm"
+        session.confirm_sites = True
+        session.site_list_preconfirm = True
+        question = self._site_confirm_question(session, source="preplan")
+        session.history.append(ChatMessage(role="assistant", content=question))
+        return True
+
     @staticmethod
     def _write_site_list(session: PlanSession, groups: dict[str, list[str]]) -> None:
         session.pending_sites = [n for names in groups.values() for n in names]
@@ -627,6 +709,16 @@ class RoundsMixin:
         kept = [s for s in pending if s in picked]
         unchecked = [s for s in pending if s not in picked]
         added = [s for s in pool if s in picked and s not in pending]
+        if session.plan is None and getattr(
+            session, "site_list_preconfirm", False
+        ):
+            # 生成前清单轮（open_site_list_preconfirm 开的秒级候选卡）：
+            # 首版行程还没排——确认 = 定必去名单 + 未勾的预选点记「不想去」
+            # （预选与引擎候选池同源，不排除会被自动选回），然后此刻才跑
+            # 完整生成。卡是秒级出的，引擎的 3 分钟留给确认之后。
+            return await self._confirm_preplan(
+                session, picked, unchecked, unmatched, echo=echo
+            )
         # 容量扣减（2026-12-04 用户令「不是，按以下优先级取景点」）：同城按
         # 优先级排名取前 cap 个——手填先占位，其次心愿单，再次已排，最后备选；
         # 已排景点位子不够时同样让位（只删卡，不记「不想去」——用户没拒绝
@@ -864,6 +956,74 @@ class RoundsMixin:
             reply += L(f"（{'；'.join(notes)}）", f" ({'; '.join(notes)})")
         session.history.append(ChatMessage(role="assistant", content=reply))
         return session, reply, change
+
+    async def _confirm_preplan(
+        self,
+        session: PlanSession,
+        picked: list[str],
+        unchecked: list[str],
+        unmatched: list[str],
+        *,
+        echo: bool = False,
+    ) -> tuple[PlanSession, str, ChangeSummary | None]:
+        """生成前清单轮的落点（plan=None）：确认名单整份并入必去（心愿/
+        备选/手填都在 picked 里），未勾的预选点记入排除项防选点自动选回；
+        清单关闸后此刻才跑完整生成——首屏回复=生成结果或生成期披露。"""
+        from app.services.agent.plan import _same_site
+
+        if echo:
+            session.history.append(
+                ChatMessage(
+                    role="user",
+                    content="景点清单确认："
+                    + "；".join(
+                        part
+                        for part in (
+                            "保留 " + ("、".join(picked) or "无"),
+                            "去掉 " + "、".join(unchecked) if unchecked else "",
+                        )
+                        if part
+                    ),
+                )
+            )
+        if unchecked:
+            avoid = list(session.avoid_sites or [])
+            for name in unchecked:
+                if not any(_same_site(name, a) for a in avoid):
+                    avoid.append(name)
+            session.avoid_sites = avoid
+        session.must_visits = list(
+            dict.fromkeys([*(session.must_visits or []), *picked])
+        )
+        session.pending_sites = []
+        session.pending_site_alts = {}
+        session.pending_site_wishes = {}
+        session.pending_sites_source = "link"
+        session.sites_confirmed = True
+        session.site_list_preconfirm = False
+        session.state = "ready"
+        session = await self._generate_v0(session)
+        if session.state == "resto_confirm":
+            return session, session.history[-1].content, None
+        notes = [
+            L(
+                f"「{_w}」不在这次清单里，未做调整",
+                f"'{_w}' isn't in this list; nothing changed for it",
+            )
+            for _w in unmatched
+        ]
+        reply = L(
+            f"已按你确认的景点生成行程（{session.days} 天，"
+            f"{'、'.join(session.cities)}），下面的假设标注可以直接告诉我"
+            "要改哪里。",
+            f"Itinerary ready for {session.days} days in "
+            f"{', '.join(session.cities)} based on the sights you confirmed — "
+            "tell me what to change under the assumptions below.",
+        )
+        if notes:
+            reply += L(f"（{'；'.join(notes)}）", f" ({'; '.join(notes)})")
+        session.history.append(ChatMessage(role="assistant", content=reply))
+        return session, reply, None
 
     def _drop_sites_from_plan(
         self, session: PlanSession, names: list[str], *, record: bool = True

@@ -176,6 +176,11 @@ class PlanSession(BaseModel):
     confirm_sites: bool = False
     sites_confirmed: bool = False
     pending_site_alts: dict[str, list[str]] = Field(default_factory=dict)
+    # 生成前清单确认轮标记（2026-12-04 用户令「引擎别让各城候选卡等 3 分钟」）：
+    # open_site_list_preconfirm 开的秒级候选轮——首版行程还没排，确认时按
+    # 「定必去 + 排除未勾预选 → 跑完整生成」收口（_confirm_preplan），
+    # 与行程已排好的 plan 版清单轮（_confirm_plan_sites 原路径）区分开。
+    site_list_preconfirm: bool = False
     # 会话修订号（2026-11-23 R20③ 异步重排基线竞态）：每次 PlanSessionStore.save
     # 单调 +1。慢车道重排入队时把它作 baseline_rev 记进 payload，执行时/落盘前
     # 重读会话比对——用户在此期间的手排操作会让 rev 前进，据此丢弃过期重排，

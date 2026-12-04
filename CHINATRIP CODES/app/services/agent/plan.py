@@ -15610,8 +15610,9 @@ def _place_with_flex(
     单次全时长探针。返回 (开场分钟, 实际时长, 披露文案)；放不下 None。
 
     ① 原时长能放就放（口径与 `_probe_visit_slot` 完全一致）；
-    ② 放不下 → 非强约束景点按档收缩（先小档后大档），**贴着下一张硬锚
-       倒排**（end = 锚前沿），剩余空隙留在前面；
+    ② 放不下 → 非强约束景点按档收缩，**保持探针最早可行档前排**——
+       2026-12-04 用户拍板「有空档排景点后面，不排景点前面」：余量留在
+       卡后（下一站硬锚前），不再贴锚倒排收口；
     ③ 仍放不下且只差 ≤30 分钟 → 容忍（只吃下一站的车程缓冲，不压任何卡）；
     ④ 都不行返回 None（调用方保持原行程 / 跳过该候选）。
     """
@@ -15669,15 +15670,6 @@ def _place_with_flex(
         None,
     )
     lo, hi = _shrink_band(visit)
-    #: 白天入场闸（generic_entry_cap，2026-11-17 上海中心大厦案）：硬锚
-    #: 倒排的收口起点同样不得越过闸——闸是政策墙，30 分钟容忍与收缩
-    #: 都无权推迟开场；越闸时保留探针给出的闸前起点。
-    #: 候选件尚未入 plan 时 hours 地图查不到（poi_id 键缺席）——回退
-    #: _hours_from_visit 自产窗，否则开放形态豁免会误放封闭大点贴锚
-    #: （2026-11-17 晚闸口径 v2 三修）。
-    snap_cap = generic_entry_cap(
-        visit, hours_by_poi.get(visit.poi_id) or _hours_from_visit(visit)
-    )
     if hi:
         for cut in sorted({lo, hi}):
             dur = max(30, dur0 - cut)
@@ -15686,17 +15678,18 @@ def _place_with_flex(
             start = probe(dur, walls)
             if start is None:
                 continue
-            if (
-                limit is not None
-                and limit - dur >= arrive
-                and (snap_cap is None or limit - dur <= snap_cap)
-            ):
-                start = limit - dur  # 从硬锚倒排：贴着下一站前沿收口
+            # 2026-12-04 用户拍板「有空档就排在景点后面，不排景点前面」：
+            # 收缩落位保持探针的最早可行档（紧贴前站），余量留在卡后。
+            # 旧口径贴下一站硬锚倒排收口（start=锚前沿−时长），把整个
+            # 空档丢在景点前面——北京 Day1 实录：午饭 12:45 收尾后出现
+            # 「自由活动 125 分钟」，圆明园被倒排贴 17:00 晚饭前沿 14:50
+            # 才开场。倒排收口作废，探针起点即最终落点。
             note = L(
                 f"「{visit.name}」{dur0}→{dur} 分钟"
-                f"（非强约束景点，按下一站硬锚倒排收缩）",
-                f'"{visit.name}" {dur0}→{dur} min (flexible stop, '
-                "trimmed to fit before the next anchor)",
+                f"（非强约束景点收缩时长，按最早可行档前排，空档留在卡后）",
+                f'"{visit.name}" {dur0}→{dur} min (flexible stop trimmed; '
+                "placed at the earliest feasible slot so the spare time "
+                "stays after the visit, not before it)",
             )
             return (start, dur, note)
 
@@ -21070,7 +21063,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 for i, site in enumerate(session.pending_sites, 1)
             ),
         )
-        if source == "plan":
+        if source in ("plan", "preplan"):
             # 景点清单确认轮（2026-11-29）：首版行程已排好，卡面按城市分组，
             # 引导语只讲规则——清单本体在前端卡片上。
             if reask:
@@ -21082,6 +21075,23 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     "to adjust, untick the ones to drop, tick backups under "
                     '"Not included", add names in a city\'s input box, or reply '
                     'like "must: ..." (unmentioned ones are dropped).',
+                )
+            if source == "preplan":
+                # 生成前清单轮（2026-12-04 用户令「引擎别让候选卡等 3 分钟」）：
+                # 行程还没排——候选先出卡秒选，确认后才生成。
+                return L(
+                    "还没排行程——先给你各城市可安排的景点候选（头部推荐在前，"
+                    "行序即优先级）：点一下取消不要的、点选「未纳入」里想加的、"
+                    "每城输入框可补名字；确认后我再按你的天数生成完整行程。"
+                    "每城每天最多排 4 个景点，勾多了按这条优先级取，"
+                    "排不下的会点名告诉你。",
+                    "No itinerary drafted yet — here are the candidate sights "
+                    "for each city (headliners first, rows in priority order): "
+                    'untick the ones to drop, tick backups under "Not included", '
+                    "or type extra names per city. Once you confirm, I'll "
+                    "generate the full itinerary for your dates. Up to 4 sights "
+                    "per city per day — beyond that we keep them by that "
+                    "priority and tell you exactly what didn't fit.",
                 )
             return L(
                 "先按你的天数排了一版行程，请确认各城市要去的景点：行序即优先级"
@@ -34539,6 +34549,11 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         walk_next: dict = {}  # R87：walk 对的下一站（实测超域改判要用 b）
         reclass_jobs: list = []  # R87：实测改判打车、待补驾车实测的腿
         for a, b, _km in leg_pairs(plan)[:LEG_ENRICH_MAX_PAIRS]:
+            # 2026-12-04 用户令：酒店缺失上限腿（next_leg_hotel_missing）不实测
+            # ——起点是未知酒店，测出来的是「城心→下一站」的假精度，与上限
+            # 口径冲突；点击走高德实时路线，不需要这边预先测。
+            if getattr(a, "next_leg_hotel_missing", False):
+                continue
             # 占位餐卡无 location（锚在 anchor_location）：口径同 legs
             a_pt = _leg_point(a)
             b_pt = _leg_point(b)
@@ -35026,6 +35041,10 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             getattr(self._amap, "vendor", "amap") if self._amap is not None else "amap"
         )
         for a, _b, _km in leg_pairs(plan):
+            # 2026-12-04 用户令：酒店缺失上限腿不回放实测（假起点缓存对
+            # 会顶掉「最多约 1 小时」口径）；回城明细回放不受影响。
+            if getattr(a, "next_leg_hotel_missing", False):
+                continue
             a_pt = _leg_point(a)
             b_pt = _leg_point(_b)
             if a_pt is None or b_pt is None:

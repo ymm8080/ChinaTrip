@@ -56,6 +56,7 @@ class StartNluMixin:
         departure_no_override: str | None = None,
         images: list[tuple[bytes, str]] | None = None,
         account_id: str | None = None,
+        confirm_sites_first: bool = False,
     ) -> PlanSession:
         # legacy 共享名：顶层反向 import agent.plan 会循环——运行时取同一对象
         from app.services.agent.plan import (
@@ -262,6 +263,21 @@ class StartNluMixin:
                 return session
             if notes:
                 session.brief_notes = [*session.brief_notes, *notes]
+        session = await self._generate_v0(session)
+        # 生成前清单确认轮（2026-12-04 用户令「PLANNING ENGINE RUNS 3
+        # MINUTES TO RESPOND SITE CANDIDATES LIST FOR EACH CITY — FIX」）：
+        # confirm_sites_first=True 时不再先跑 ~3 分钟的完整生成才弹各城
+        # 景点候选卡——候选直接取引擎候选主池秒级出卡；用户确认后由
+        # _confirm_plan_sites 的 plan=None 分支按确认结果跑完整生成。
+        # 开轮失败（库不可用/无候选/信息不全）回落原路径：先出首版行程。
+        if confirm_sites_first and session.plan is None:
+            try:
+                if self.open_site_list_preconfirm(session):
+                    return session
+            except Exception:
+                logger.warning(
+                    "plan: preconfirm site list open failed", exc_info=True
+                )
         session = await self._generate_v0(session)
         # R11（intake 双重应用守卫，2026-11-19）：引擎服务的会话不再跑
         # legacy 落位——引擎快照已含到达/离开时刻与日序，

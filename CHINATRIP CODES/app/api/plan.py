@@ -2127,6 +2127,10 @@ async def start_plan(
                 # 换设备登录心愿归属：会话创建即带账号，legacy
                 # _generate_v0 → _absorb_wishlist 能按 owner_account_id 读行
                 account_id=account,
+                # 生成前清单确认轮（2026-12-04 用户令「引擎别让各城景点
+                # 候选卡等 3 分钟」）：开局带 confirm_sites 时先秒级出候选
+                # 卡，完整生成推迟到用户确认之后。
+                confirm_sites_first=bool(request.confirm_sites),
             )
         except PoiStoreUnavailableError:
             # 库降级（DB 锁存+空内存）不出占位假行程——干净 503 让前端
@@ -2844,6 +2848,10 @@ def _restore_measured_legs(plan, snap):
     restored = 0
     days = list(getattr(plan, "days", ()) or ())
     for a, b, _km in leg_pairs(plan):
+        # 2026-12-04 用户令：酒店缺失上限腿不回灌实测（起点=未知酒店，
+        # 缓存对是城心假起点——回灌会顶掉「最多约 1 小时」口径）。
+        if getattr(a, "next_leg_hotel_missing", False):
+            continue
         src = getattr(a, "leg_source", None)
         if src and src != "estimate":
             continue
@@ -3376,6 +3384,14 @@ def _site_capacity_payload(session) -> dict[str, int]:
                 key = _cc(day.base_city or "")
                 if key:
                     cap[key] = cap.get(key, 0) + _SITE_CAP_PER_DAY
+        else:
+            # 生成前清单轮（2026-12-04 生成前候选卡）：行程还没排，按总天数
+            # 均摊给每城——与 _site_capacity_by_city 的无盘兜底同一口径。
+            keys = [_cc(c) for c in (session.cities or []) if c]
+            keys = [k for k in keys if k]
+            if keys:
+                per = max(1, (session.days or 1) * _SITE_CAP_PER_DAY // len(keys))
+                cap = {k: per for k in keys}
         return cap
     except Exception:
         logger.warning("plan: site capacity payload failed", exc_info=True)
