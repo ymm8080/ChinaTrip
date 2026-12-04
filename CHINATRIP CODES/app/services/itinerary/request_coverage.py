@@ -198,7 +198,7 @@ def demote_untimed_musts(
     R-3：``must_order``（点名必去原始顺序）给定时，本轮新增的 unplaced
     按点名序排（未点名的排后，保持出现序）；不改动既有 unplaced 条目。"""
     notes: list[str] = []
-    base_len = len(plan.unplaced or [])
+    len(plan.unplaced or [])
     # ---- must_order  ordering support (R-3) ----
     if must_order:
         order_rank: dict[str, int] = {}

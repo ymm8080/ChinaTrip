@@ -100,7 +100,14 @@ _INTL_PICKS: list[tuple[str, str, str, list[str], list[str], str | None]] = [
         ["lp"],
         ["中国共产党一大·二大·四大纪念馆景区"],
     ),
-    ("上海", "朱家角古镇", "Zhujiajiao Water Town", ["lp"], ["朱家角古镇景区"], "evening"),
+    (
+        "上海",
+        "朱家角古镇",
+        "Zhujiajiao Water Town",
+        ["lp"],
+        ["朱家角古镇景区"],
+        "evening",
+    ),
     (
         "上海",
         "黄浦江游览",

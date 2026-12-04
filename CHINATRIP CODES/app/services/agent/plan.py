@@ -14413,10 +14413,12 @@ def _leg_minutes_estimate(a: VisitItem, b: VisitItem) -> int | None:
     pb = getattr(b, "location", None) or getattr(b, "anchor_location", None)
     if pa is None or pb is None:
         # 引擎主动回填：走 Amap text_search 补坐标，写入底库后重算
-        from app.services.amap_client import AmapClient
-        from app.config import get_settings
         from sqlalchemy import create_engine
         from sqlalchemy.orm import sessionmaker
+
+        from app.config import get_settings
+        from app.services.amap_client import AmapClient
+
         settings = get_settings()
         # 建立会话并尝试搜索
         engine = create_engine(settings.database_url)
@@ -14424,31 +14426,38 @@ def _leg_minutes_estimate(a: VisitItem, b: VisitItem) -> int | None:
         db = SessionLocal()
         try:
             from app.models import Poi
+
             # 先尝试从底库按名称+城市检索 POI
-            row = db.query(Poi).filter(
-                Poi.name_zh == a.name,
-                Poi.city == getattr(a, "city", None)
-            ).first()
+            row = (
+                db.query(Poi)
+                .filter(Poi.name_zh == a.name, Poi.city == getattr(a, "city", None))
+                .first()
+            )
             if row and row.location:
                 # 库里已有坐标，直接用
                 pa = row.location
-                pb = db.query(Poi).filter(
-                    Poi.name_zh == b.name,
-                    Poi.city == getattr(b, "city", None)
-                ).first().location if db.query(Poi).filter(
-                    Poi.name_zh == b.name,
-                    Poi.city == getattr(b, "city", None)
-                ).first() else None
+                pb = (
+                    db.query(Poi)
+                    .filter(Poi.name_zh == b.name, Poi.city == getattr(b, "city", None))
+                    .first()
+                    .location
+                    if db.query(Poi)
+                    .filter(Poi.name_zh == b.name, Poi.city == getattr(b, "city", None))
+                    .first()
+                    else None
+                )
             if pa is None or pb is None:
                 # 仍无坐标：走 Amap text_search
                 if isinstance(a, VisitItem) and a.name:
                     client = AmapClient(key=settings.amap_key)
-                    hits = asyncio.run(client.search_poi(a.name, city=getattr(a, "city", None)))
+                    hits = asyncio.run(
+                        client.search_poi(a.name, city=getattr(a, "city", None))
+                    )
                     if hits:
                         hit = hits[0]
                         loc = hit.get("location", {})
                         if isinstance(loc, dict) and loc.get("lon") and loc.get("lat"):
-                            import json
+
                             lon, lat = float(loc["lon"]), float(loc["lat"])
                             # 新建行或更新现有行的坐标
                             if row:
