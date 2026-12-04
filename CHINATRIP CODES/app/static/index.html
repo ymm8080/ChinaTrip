@@ -3517,7 +3517,6 @@ function planSaveBar(plan) {
   if (planSession && planSession.origin) {
     const re = el('<button class="btn" data-role="plan-replan">' + I18N.tf("plan.replan","🔄 重新规划") + "</button>");
     re.onclick = () => {
-      planTouch(); // 用户明确要重开一局：在途的自动载入立即作废
       planSetSession(null);
       document.getElementById("flow-plan").textContent = ""; // 旧对话流整段清掉，才是真·全新页
       planFormReset(); // 重新规划不再预填（2026-11-15 用户拍板）：表单回初始默认值
@@ -3534,7 +3533,6 @@ function planSaveBar(plan) {
     const re = el('<button class="btn" data-role="plan-replan">' + I18N.tf("plan.replan","🔄 重新规划") + "</button>");
     re.onclick = () => {
       if (!confirm(I18N.tf("plan.replan.confirm","回到全新规划？当前未保存的修改会丢弃。"))) return;
-      planTouch(); // 重新规划=真·全新一局：在途自动载入作废
       planSetSession(null);
       document.getElementById("flow-plan").textContent = ""; // 旧行程消息流整段清掉，才是真·全新页
       planFormReset(); // 重新规划不再预填（2026-11-15 用户拍板，覆写 2026-10-28「带上次输入」）：表单回初始默认值
@@ -3556,7 +3554,6 @@ function planSaveBar(plan) {
   if (!planSession || (!planSession.origin && !planSession.itin_id)) {
     const re = el('<button class="btn" data-role="plan-replan">' + I18N.tf("plan.replan","🔄 重新规划") + "</button>");
     re.onclick = () => {
-      planTouch(); // 用户明确要重开一局：在途的自动载入立即作废
       planSetSession(null);
       document.getElementById("flow-plan").textContent = ""; // 旧消息流整段清掉，才是真·全新页
       planFormReset(); // 重新规划不再预填（2026-11-15 用户拍板）：表单回初始默认值
@@ -3761,22 +3758,17 @@ function planSummaryRefresh() {
       r.cities.map(c => I18N.city(c)).join("→") + I18N.tf("plan.sum.totalPre"," · 共 ") + r.total + I18N.tf("plan.sum.totalSuf"," 天") + (PLAN.startDate ? " · " + PLAN.startDate.slice(5) : "");
   } catch (_) { document.getElementById("planSummaryText").textContent = I18N.tf("plan.sum.edit","改参数"); }
 }
-// 用户主动动作「代」号（2026-11-13 用户实报「点重新规划还是上次行程」）：
-// 打开页面时 autoOpenLatestItin() 会异步载入最近一张已存行程（线上实测 1–28 秒），
-// 这段窗口里用户只要动了手（重新规划 / 开始规划 / 发消息 / 手动 ✏️ 修改），迟到的
-// 载入就会把旧行程卡片重新画回对话流、并把会话指针换回旧行程——表现就是
-// 「点了重新规划，页面还是上次那趟」。每次主动动作 bump 一代，自动载入发现换代即
-// 整段放弃，绝不覆盖用户眼前这一趟。
-let planEpoch = 0;
+// 2026-12-04（用户实报「还没填完结束城市/天数，规划就自动触发了，像是上次行程」）：
+// 撤掉「打开页面自动载入最近行程」（2026-10-30 规则作废）——进页永远是空白规划页，
+// 已存行程只能由用户到「行程」页点 ✏️ 修改载入，不再有任何自动开局/自动画回旧行程。
 let planWorking = false; // 规划请求在途（开始规划 / 对话回合）：SW 自动重载此时一律让路
-function planTouch() { planEpoch += 1; }
 function planSetSession(s) {
   // 会话激活时参数表单收成一行摘要（2026-10-24 实测：矮视口/系统缩放下表单+输入框最小高度超出可视区，
   // flex 会把输入框挤出屏幕——收起表单把空间还给对话流；点摘要随时展开改参数）
   planSession = s;
-  // 会话指针不再持久化到 localStorage（2026-10-30 用户规则）：打开页面一律以「行程」页
-  // 最近行程为准自动载入（页末 autoOpenLatestItin），没有行程就留在空白规划页——
-  // 不再恢复上次的规划会话；旧版本残留指针在启动清理处一次清掉。
+  // 会话指针不再持久化到 localStorage（2026-10-30 用户规则）：打开页面就是空白规划页；
+  // 载入已存行程只能从「行程」页点 ✏️ 修改（2026-12-04 撤掉打开即自动载入）。
+  // 旧版本残留指针在启动清理处一次清掉。
   const form = document.getElementById("planSetup");
   const bar = document.getElementById("planSummaryBar");
   if (s) { form.style.display = "none"; bar.style.display = "flex"; planSummaryRefresh(); }
@@ -3862,9 +3854,9 @@ document.getElementById("planSummaryToggle").onclick = () => {
   if (!opening) planSummaryRefresh(); // 收起时刷新摘要
 };
 
-// （2026-10-30 用户规则）打开页面不再恢复 localStorage 里的上次规划会话：一律由页末
-// autoOpenLatestItin() 打开「行程」页最近行程；本设备没有行程就不显示，留在空白规划页
-// （起始/结束城市表单照常在）。旧版本残留的会话指针在这里一次性清掉。
+// （2026-10-30 用户规则）打开页面不再恢复 localStorage 里的上次规划会话：进页就是
+// 空白规划页（起始/结束城市表单照常在）；已存行程到「行程」页点 ✏️ 修改才载入
+// （2026-12-04 撤掉打开即自动载入）。旧版本残留的会话指针在这里一次性清掉。
 try { localStorage.removeItem("chinatrip_plan_session"); } catch (_) {}
 
 // 链接必去确认 chips：一轮只开一次——回合关闭（确认成功/文字回答/新链接轮）
@@ -4442,7 +4434,6 @@ async function planStartConfirmed(routeSource, overrides) {
   const ov = overrides || {};
   if (ov.intakeValues) planMergeIntake(ov.intakeValues); // 卡值落快照（重发不再丢）
   const iv = (ov.intakeValues || s.intake) || {}; // 行前卡提交值优先（state=intake 重发）
-  planTouch();
   planWorking = true;
   PLAN.startDate = iv.start_date || s.startDate || "";
   addMsg("flow-plan", "user", routeSource === "brief"
@@ -4509,7 +4500,6 @@ function planResolveStartDate(intakeDate, formDate, useFormParams) {
 
 // extraPref：无会话时从下方输入框直接发送的整句话，并入偏好一起开规划
 async function planStartCore(extraPref, images) {
-  planTouch(); // 新一局开跑：作废在途的自动载入，旧行程不许再画回来
   const textMode = !!extraPref; // 打字开局：只读文字，表单默认值一概不取
   // 行前卡改由后端判定（2026-11-15 用户再拍板「行前卡只在用户输入文字并且
   // 信息不足时弹出」）：文字里读得出出发日期=信息足够，直接生成；读不出才由
@@ -4750,7 +4740,6 @@ async function planSend(presetText) {
     return;
   }
   if (presetText === undefined || presetText === null) input.value = ""; // 预置文本不碰输入框（草稿是用户自己的）
-  planTouch(); // 对话回合也是用户主动动作：在途自动载入作废
   planWorking = true;
   addMsg("flow-plan", "user", text);
   const holder = addMsg("flow-plan", "sys", I18N.tf("plan.thinking","⏳ 思考中…"));
@@ -5721,15 +5710,12 @@ async function itinSavedLoad() {
 // ✏️ 修改：用该行程的工作副本开规划会话并跳到规划页
 // （2026-10-20：查看升级为修改）；对话改动照走铁律管线，
 // 改完点「💾 保存行程」按原行程编号覆盖并冻结新快照
-async function itinEdit(r, btn, opts) {
-  // 自动载入（页面打开补位）带 auto+epoch：接口回来时用户已经重新规划/开始规划/
-  // 发消息，或已开了新会话——整段放弃，别把旧行程画回用户眼前。
-  const auto = !!(opts && opts.auto);
-  const epoch = auto && typeof opts.epoch === "number" ? opts.epoch : planEpoch;
+async function itinEdit(r, btn) {
+  // 只能由「行程」页的 ✏️ 修改按钮发起：2026-12-04 起打开页面不再自动载入最近行程
+  // （用户实报「还没填完结束城市/天数，规划就自动触发了」）。
   await busy(btn, async () => {
     try {
       const body = await api("/api/v1/plan/from-itinerary/" + r.itinerary_id, {});
-      if (auto && (epoch !== planEpoch || planSession)) { console.info("[itin] auto-open superseded, drop", r.itinerary_id); return; }
       // 还原出发日期（快照里持久化的 plan.start_date）：行程卡日期与天气都以此为基准。
       // 旧行程没存过出发日期 → 缺省下周一（2026-11-03 起与表单默认同口径），打开即有
       // 未来日期+预报；保存时随 /plan/{id}/save 的 start_date 落库自愈
@@ -5750,7 +5736,8 @@ async function itinEdit(r, btn, opts) {
       addMsg("flow-plan", "user", I18N.tf("itin.editMsgPre", "✏️ 修改行程：") + (r.cities || []).map(c => I18N.city(c)).join(" → ") + I18N.tf("itin.parenPre", "（") + r.itinerary_id + I18N.tf("itin.parenSuf", "）"));
       const holder = addMsg("flow-plan", "sys", "");
       holder.textContent = "";
-      planRenderSafe(holder, body, { first: true });
+      // 载入的是用户已存的行程，不是本轮新生成的初版——不打「初版行程已生成」横幅
+      planRenderSafe(holder, body, { first: false });
       document.getElementById("flow-plan").scrollTop = 1e9;
       toast(I18N.tf("itin.editLoaded", "已载入到规划页：直接说要怎么改；改完点「💾 保存行程」覆盖保存"));
     } catch (err) { failToast(err); }
@@ -5862,27 +5849,6 @@ function itinImportPreviewModal(r) {
     } else mask.remove();
   });
   document.body.appendChild(mask);
-}
-
-// 进页默认打开最新行程（2026-10-24）：挑 updated_at 最新的一张走 ✏️ 修改
-// 的载入链路落到规划页；分享视图（?share= 只读覆盖层在上）跳过，接口失败
-// 静默留在空白规划页。本设备零行程时 toast 点明（设备隔离，换浏览器/手机
-// 不共享——排障时别把它误判成功能没生效）。
-async function autoOpenLatestItin() {
-  if (shareParam) { console.info("[itin] share view, skip auto-open"); return; }
-  const epoch = planEpoch; // 用户动手即作废本条（见 planTouch 注释）
-  try {
-    const rows = await api("/api/v1/itineraries", undefined, "GET");
-    if (epoch !== planEpoch || planSession) { console.info("[itin] auto-open superseded by user action, skip"); return; }
-    if (!rows || !rows.length) {
-      toast(I18N.tf("itin.noneOnDevice", "本设备暂无已存行程——换浏览器/手机不共享，可在「行程」页确认"));
-      return;
-    }
-    const latest = rows.reduce((a, b) =>
-      ((b.updated_at || b.created_at || "") > (a.updated_at || a.created_at || "") ? b : a));
-    console.info("[itin] auto-open latest:", latest.itinerary_id);
-    await itinEdit(latest, el("<span></span>"), { auto: true, epoch }); // 假按钮：busy 只改 textContent
-  } catch (e) { console.warn("[itin] auto-open failed:", e); }
 }
 
 /* ---- 🔗 公开分享：开关 + 复制 + 只读视图（/s/{token} 跳到 ?share=） ---- */
@@ -7810,10 +7776,9 @@ window.addEventListener("i18n:change", () => {
   });
 });
 
-// 打开页面 = 打开「行程」页最近行程（2026-10-30 用户规则，取代 10-24 的 localStorage
-// 会话恢复）：最近行程自动载入规划页；本设备没有行程就不显示，留在空白规划页（分享视图跳过）。
+// 打开页面 = 空白规划页（2026-12-04 用户实报后撤掉 10-30 的「自动打开最近行程」：
+// 还没填完结束城市/天数就自动冒出上次行程/规划）。已存行程请到「行程」页点 ✏️ 修改。
 planSetSession(null);
-autoOpenLatestItin();
 itinImportInit(); // 行程页 📥 导入入口（2026-10-31）
 wxSync();
 
@@ -8038,9 +8003,8 @@ if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('controllerchange', function () {
       if (swReloading) return;
       // 2026-11-13（用户实报「点重新规划还是上次行程」）：新壳 claim 就整页重载，
-      // 会把正在生成（8–20 秒）或正在修改的行程连同会话指针一起冲掉；重载后
-      // autoOpenLatestItin 又把最近一张已存行程画回来——用户看到的就是
-      // 「点了重新规划，还是上次那趟」。有在途请求/屏上有会话时不自动重载，只提示，
+      // 会把正在生成（8–20 秒）或正在修改的行程连同会话指针一起冲掉。
+      // 有在途请求/屏上有会话时不自动重载，只提示，
       // 等用户下次空闲刷新（新壳照样已下载好，刷新即用）。
       if (planWorking || planSession) {
         if (!window.__planShellToast) {
