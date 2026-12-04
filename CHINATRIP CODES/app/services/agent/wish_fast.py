@@ -488,7 +488,8 @@ def _effective_occupancy_minutes(poi: dict, city: str) -> int:
 def _unplaced_options(plan: ItineraryPlan, *, city: str, poi: dict) -> dict:
     """排不下时算出「哪天最空 / 加一天能否装下 / 撤哪几张能腾位」。
 
-    纯读盘、零修改：只是给用户的可操作选项，不承诺这样改一定能排进去。
+    纯读盘、零修改。给用户的选项必须算得成立：餐宿锚要占掉日窗，撤卡
+    的分钟数也要真够（swap_helps），否则附言改说「加一天更稳」。
     """
     days = [d for d in plan.days if _city_eq(d.base_city, city)] or list(plan.days)
     rows: list[dict] = []
@@ -500,6 +501,12 @@ def _unplaced_options(plan: ItineraryPlan, *, city: str, poi: dict) -> dict:
             and (it.category or "") not in ("food", "hotel")
         ]
         minutes = sum(int(it.duration_minutes or 0) for it in visits)
+        fixed = sum(
+            int(it.duration_minutes or 0)
+            for it in day.items
+            if isinstance(it, VisitItem)
+            and (it.category or "") in ("food", "hotel")
+        )
         weak = sorted(
             (it for it in visits if _is_removable(it)),
             key=lambda it: _victim_key(it, None),
@@ -510,13 +517,22 @@ def _unplaced_options(plan: ItineraryPlan, *, city: str, poi: dict) -> dict:
                 "day": day.day,
                 "visits": len(visits),
                 "minutes": minutes,
+                "fixed_minutes": fixed,
                 "weak": [it.name for it in weak],
+                "weak_minutes": [int(it.duration_minutes or 0) for it in weak],
             }
         )
     least = (
         min(rows, key=lambda r: (r["visits"], r["minutes"], r["day"])) if rows else None
     )
     needed = _effective_occupancy_minutes(poi, city)
+    # 「换掉这几张就能腾出一整天」必须算得成立才说：扣掉餐宿锚后的空档
+    # 加上撤掉的卡时长，得装得下这个件的有效占用，否则就是空头支票。
+    free = 0
+    swap_helps = False
+    if least:
+        free = max(0, _DAY_WINDOW_MIN - least["fixed_minutes"] - least["minutes"])
+        swap_helps = free + sum(least["weak_minutes"][:2]) >= needed
     return {
         "least_day": least["day"] if least else None,
         "least_visits": least["visits"] if least else 0,
@@ -524,6 +540,7 @@ def _unplaced_options(plan: ItineraryPlan, *, city: str, poi: dict) -> dict:
         "weak": least["weak"] if least else [],
         "effective_hours": round(needed / 60.0, 1),
         "add_day_fits": 0 < needed <= _DAY_WINDOW_MIN,
+        "swap_helps": swap_helps,
     }
 
 

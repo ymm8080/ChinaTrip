@@ -87,8 +87,18 @@ def _unplaced_wish_note(diag: dict) -> str:
             zh += "即使加一天也偏紧，"
             en += "even adding a day would be tight, "
         if weak:
-            zh += f"或说「换掉 {'、'.join(weak[:2])}」腾位；"
-            en += f"or say \"swap out {', '.join(weak[:2])}\" to free the day; "
+            names_zh = '、'.join(weak[:2])
+            names_en = ', '.join(weak[:2])
+            if opts.get("swap_helps", True):
+                zh += f"或说「换掉 {names_zh}」腾位；"
+                en += f"or say \"swap out {names_en}\" to free the day; "
+            else:
+                # 撤掉最弱两张仍腾不出整天——别给空头支票
+                zh += f"光撤 {names_zh} 还不够，加一天更稳；"
+                en += (
+                    f"swapping out {names_en} alone won't be enough — "
+                    "adding a day is safer; "
+                )
         zh += "也可以指定哪天去。"
         en += "or tell me which day to use."
         return L(zh, en)

@@ -105,6 +105,7 @@ def test_options_pick_emptiest_day_and_name_removable_cards(full_access_chain):
     # 240 游览 + 2×(90 专线+30 候车+8 末段) = 496 分钟 ≈ 8.3 小时
     assert opts["effective_hours"] == 8.3
     assert opts["add_day_fits"] is True
+    assert opts["swap_helps"] is True  # 750-120=630min 空档已够 496min
     # 最空那天只有 1 张、且是低档可撤卡
     assert opts["weak"] == ["天坛"]
     # 纯读盘：算完选项不许动盘
@@ -143,6 +144,32 @@ def test_note_gives_concrete_options(full_access_chain):
     assert "8.3" in note          # 接驳后的实际占用
     assert "加一天装得下" in note
     assert "天坛" in note         # 具体可撤卡，不是「换掉哪个景点」
+
+
+def test_swap_advice_not_given_when_it_cannot_free_enough(full_access_chain):
+    """撤掉最弱两张仍不够时，不许说「换掉就能腾位」这种空头支票。"""
+    plan = ItineraryPlan(
+        itinerary_id="it-tight",
+        cities=["北京"],
+        days=[DayPlan(day=1, base_city="北京", items=[
+            _visit("钉住的大卡", 1, 700, tier=11, pinned=True),
+            _visit("可撤小卡甲", 1, 60, tier=11),
+            _visit("可撤小卡乙", 1, 60, tier=11),
+        ])],
+    )
+    opts = _unplaced_options(plan, city="北京", poi=_poi())
+    # 空档 750-820→0，撤掉两张 60min 也远不够 496min
+    assert opts["swap_helps"] is False
+    note = _unplaced_wish_note({
+        "unplaced": {
+            "name": "慕田峪长城",
+            "city": "北京",
+            "duration_min": 240,
+            "options": opts,
+        }
+    })
+    assert "还不够" in note
+    assert "腾位" not in note
 
 
 def test_note_without_options_keeps_legacy_wording():
