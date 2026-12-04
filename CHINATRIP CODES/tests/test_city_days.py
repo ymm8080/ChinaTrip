@@ -34,6 +34,13 @@ class NoTrains:
         return []
 
 
+class NoFlights:
+    """无航班 → 返程走火车（本文件校验的是晚间火车窗）。"""
+
+    async def search(self, *args, **kwargs):
+        return []
+
+
 def _train(no, dep, arr, from_city, to_city):
     dep_t, arr_t = time(*dep), time(*arr)
     return TrainOption(
@@ -75,10 +82,12 @@ def transfers_of(session):
 
 
 def test_city_day_ranges_split():
-    # no city_days: every non-last destination gets one day (legacy split)
+    # no city_days: activity days split evenly across destinations
+    # （2026-10-30 修复：旧版「非末位目的地各 1 天、末位吃掉余天」把闭合
+    # 行程的归程上海当成末位目的地占走 day3-7，day3-6 全空）
     assert _city_day_ranges(["上海", "杭州", "苏州"], 4) == {
-        "杭州": (1, 1),
-        "苏州": (2, 4),
+        "杭州": (1, 2),
+        "苏州": (3, 4),
     }
     # 杭州 stays 2 → 杭州 [1,2], 苏州 [3,5]
     assert _city_day_ranges(["上海", "杭州", "苏州"], 5, {"杭州": 2}) == {
@@ -124,11 +133,13 @@ def test_v0_city_days_windows_transfers_and_return_leg():
             )
         ]
     )
-    agent = PlanningAgent(llm, train_service=NoTrains())
+    agent = PlanningAgent(
+        llm, train_service=NoTrains(), auto_restaurants=False
+    )  # 城窗断言：午餐占位件除外
     session = asyncio.run(
         agent.start(
             device_id="d1",
-            cities=["上海", "杭州", "苏州"],
+            cities=["上海", "杭州", "苏州", "上海"],
             days=5,
             preferences="园林",
             city_days={"杭州": 2, "苏州": 3},
@@ -137,6 +148,10 @@ def test_v0_city_days_windows_transfers_and_return_leg():
     assert session.state == "ready"
     by_city: dict[str, list[int]] = {}
     for v in visits_of(session):
+        # 酒店卡（落地首停/夜卡/次日从酒店出发）不占城窗语义（2026-11-13
+        # 晨卡上线后它会挂在前一晚城市名下：杭州夜宿 → 第3天晨卡 city=杭州）
+        if (v.category or "") == "hotel":
+            continue
         by_city.setdefault(v.city, []).append(v.day)
     assert all(1 <= d <= 2 for d in by_city["杭州"])
     assert all(3 <= d <= 5 for d in by_city["苏州"])
@@ -175,11 +190,16 @@ def test_return_leg_prefers_evening_train_and_keeps_last_day_visits():
             )
         ]
     )
-    agent = PlanningAgent(llm, train_service=StubTrains())
+    agent = PlanningAgent(
+        llm,
+        train_service=StubTrains(),
+        flight_service=NoFlights(),
+        auto_restaurants=False,
+    )  # 城窗断言：午餐占位件除外；航班源空 → 验晚间火车窗
     session = asyncio.run(
         agent.start(
             device_id="d1",
-            cities=["上海", "杭州", "苏州"],
+            cities=["上海", "杭州", "苏州", "上海"],
             days=5,
             preferences="园林",
             city_days={"杭州": 2, "苏州": 3},

@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     )
 
     # Zhipu GLM cloud API (OpenAI-compatible). Personal key, zero GPU cost.
-    llm_backend: str = "mock"  # "mock" | "zhipu"
+    llm_backend: str = "mock"  # "mock" | "zhipu" | "opencode" | "ark"
     glm_api_key: str = ""
     glm_base_url: str = "https://open.bigmodel.cn/api/paas/v4"
     glm_model: str = "glm-5.3-flash"
@@ -21,8 +21,43 @@ class Settings(BaseSettings):
     # (design §6.12: >=80% requests must not reach the main model).
     glm_model_flash: str = "glm-5.3-flash"
     glm_timeout_seconds: float = 60.0
+    # OpenCode Go 订阅（OpenAI-compatible 推理网关，2026-11-11 起主力会话
+    # 走 Go 包月——智谱免费额度按日死）。模型 2026-11-14 由用户拍板切
+    # glm-5.3-flash（网关实测供该模型且可吃图；此前 deepseek-v4.1-flash）。
+    # 会话模块（gate/规划/对话编辑）用这一对；ASR/视觉回填仍走 glm_*。
+    opencode_api_key: str = ""
+    opencode_base_url: str = "https://opencode.ai/inference/go/openai/v1"
+    opencode_model: str = "glm-5.3-flash"
+    # Go 网关硬性要求稳定会话头（缺了直接 400 MissingSessionID）。
+    opencode_session_id: str = "chinatrip"
+    # 推理模型输出上限（2026-11-14 用户拍板「max_tokens 拉到最大」）。
+    # 推理模型（glm-5.3-flash / 此前 deepseek-v4.1-flash）先把 max_tokens
+    # 吃进 reasoning，调用点的小额度
+    # （select 32 / gate 200 / 索引输出 1600）会把正文挤成空串（实测
+    # content="" + finish=length）。会话链一律按网关硬顶发——实测区间
+    # 1..393216（1000000 直接 400 invalid_request_error），故取 393216。
+    # 调低即重新饿死正文；方舟链不在本次范围。
+    opencode_max_tokens: int = 393216
+    # 火山方舟（Ark）Plan 订阅网关（OpenAI-compatible；2026-11-14 用户拍板
+    # 「OpenCode Go 额度用尽 → 现在使用方舟 API」）。模型须在 agent plan
+    # 兼容清单内（doubao-seed-2-0-pro-260215 实测可用），否则 404 UnsupportedModel。
+    ark_api_key: str = ""
+    ark_base_url: str = "https://ark.cn-beijing.volces.com/api/plan/v3"
+    ark_model: str = "doubao-seed-2-0-pro-260215"
     # 智谱语音识别（H5 语音输入，替代大陆不可达的 Chrome Web Speech）
     asr_model: str = "glm-asr-2512"
+    # ASR 后端开关（translation_pipeline_design_2026-10-30 P0）：
+    # zhipu = 智谱 glm-asr（现状默认）；baidu_voice_trans = 百度翻译语音翻译API；
+    # sensevoice = 本地开源（P1 预留）。对应后端键为空时 503 asr_not_configured。
+    asr_backend: str = "zhipu"
+    baidu_fanyi_appid: str = ""
+    baidu_fanyi_key: str = ""
+    baidu_vt_from: str = "auto"
+    baidu_vt_to: str = "en"
+    baidu_vt_endpoint: str = "https://aip.baidubce.com/rpc/2.0/mt/v2/speech-translation"
+    baidu_vt_oauth_url: str = "https://aip.baidubce.com/oauth/2.0/token"
+    baidu_bce_api_key: str = ""
+    baidu_bce_secret_key: str = ""
     # 视频链接理解（web_reader 视频壳）：GLM-4.6V-Flash 看画面（免费）+
     # GLM-ASR 转写音轨（imageio-ffmpeg 自带二进制抽音轨，无需系统 ffmpeg）。
     glm_model_vision: str = "glm-4.6v-flash"
@@ -46,6 +81,10 @@ class Settings(BaseSettings):
     map_provider: str = "amap"
     baidu_ak: str = ""
     baidu_base_url: str = "https://api.map.baidu.com"
+    # 腾讯位置服务 WebService key（2026-10-30：refresh_pois 链④ 第三兜底
+    # ——坐标行 regeo 第三层 + 无坐标行按名搜地址；有意不进 map_provider 工厂）
+    tencent_map_key: str = ""
+    tencent_base_url: str = "https://apis.map.qq.com"
 
     # Offer-center alliance tracking (design v2.3 §6.11): server-side only,
     # appended to channel deeplinks as allianceId/sid when BOTH are non-empty;
@@ -55,6 +94,13 @@ class Settings(BaseSettings):
 
     extract_max_text_chars: int = 20_000
     extract_confidence_threshold: float = 0.8
+
+    # 行程导入（2026-10-31，行程页 📥 上传 PDF/Word/Excel → 预览 → 确认生成
+    # 行程单）：上传文件字节数上限 + 解析出的纯文本上限（超出 422，防大文件
+    # 打爆 LLM 上下文）；OCR 页数上限（扫描版 PDF 渲染页图走 GLM 视觉）。
+    import_max_file_bytes: int = 10 * 1024 * 1024
+    import_max_text_chars: int = 30_000
+    import_max_ocr_pages: int = 10
 
     # 火车时刻（v2.4 行程中心）：数据源链 携程>美团>12306，任一源返回有效
     # 班次即用，全失败降级 MockTrainService（app/services/trains.py）。
@@ -68,6 +114,19 @@ class Settings(BaseSettings):
     # DSN（postgresql+psycopg://...），ORM 同一套 metadata 可迁移。
     train_cache_url: str = "sqlite:///data/train_cache.db"
     train_cache_ttl_hours: float = 24.0
+    # 2026-11-01 性能拍板（生成回合 30-46s：12306 超时×双腿+百度配额尽
+    # 连打是主因）：规划期默认关闭餐厅/火车/飞机外呼检索——交通腿走
+    # 占位（~3h 航班/里程推算，TRAIN_REMOTE_ENABLED=false 同拍板），
+    # 餐位走「已留时段」占位；恢复检索=环境变量置 true。
+    plan_restaurant_search_enabled: bool = False
+    plan_transfer_lookup_enabled: bool = False
+    # R13q（2026-11-23）：实测腿回填的配额/时延决策——legacy 在生成回合
+    # 跑 _enrich_parallel（最多 LEG_ENRICH_MAX_PAIRS=24 对、并发 6、
+    # 每批 sleep 0.35s，实测冷启可达 12-30s），CP-SAT 缝此前不跑、靠读侧
+    # GET /plan/{id} 的 refresh_legs 兜。默认关=生成零新增外呼（现状
+    # 不变）；开=生成缝同步跑有界实测回填，缓存同时暖好（读侧命中零
+    # 重复外呼）。配额沿用 plan.py 既有常量，不新造口径。
+    plan_measured_legs_at_generation_enabled: bool = False
     # 航班时刻（2026-10-28 骨架）：VariFlight 个人开发者 key，注册后填入；
     # 空（默认）→ MockFlightService 确定性占位，零网络零行为变化。API 契约
     # 在 key 注册后按 open.variflight.com 文档校正（app/services/
@@ -77,6 +136,18 @@ class Settings(BaseSettings):
     # 规划会话+行程记录的写穿透落盘（app/services/state_persist.py），
     # 重启 uvicorn 不再清空进行中会话与已存行程。
     state_db_url: str = "sqlite:///data/h5_state.db"
+
+    # 天安门升（降）旗时刻（app/services/flag_schedule.py）：官方年度公告页
+    # （表格为嵌入 PNG，OCR 解析）→ 落库 + DESIGN 快照。写路径只追加
+    # （每次抓取=一个 fetched_at 批次，INSERT 不 UPDATE，读取取最新批次），
+    # 与 train_cache 同一「留史只追加」口径。
+    flag_schedule_enabled: bool = True  # False => 查询恒 None，零行为
+    flag_schedule_source_url: str = (
+        "https://tamgw.beijing.gov.cn/sy/sjqsj/202512/t20251222_4356494.html"
+    )
+    flag_schedule_timeout_seconds: float = 15.0
+    flag_schedule_db_url: str = "sqlite:///data/flag_cache.db"
+    flag_schedule_snapshot_dir: str = "DESIGN"  # 快照 CSV 输出目录
 
     # CP-SAT solver budget (design §6.9 / iron rule 8: 3s latency budget).
     solver_time_budget_seconds: float = 3.0
@@ -140,6 +211,12 @@ class Settings(BaseSettings):
     )
     booking_search_template_domestic: str = (
         "https://www.meituan.com/xiuxianyule/{keyword}"
+    )
+    # 🍴 餐饮直达（2026-11-07 用户拍板：行程卡餐位旁按钮）：美团美食频道
+    # （meishi）搜店=订座/点单菜单入口——xiuxianyule 是休闲/景区口径，
+    # 餐饮须走 meishi 分区，不能复用上面的模板。
+    booking_restaurant_template_domestic: str = (
+        "https://www.meituan.com/meishi/{keyword}"
     )
     booking_region_file: str = "data/cn_ip_ranges.txt"
 

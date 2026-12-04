@@ -260,11 +260,13 @@ from app.api.booking_auto import router as booking_auto_router  # noqa: E402
 class _ShowQuery:
     def __init__(self, rows):
         self._rows = rows
+        self.criteria = []
 
     def options(self, *a, **k):
         return self
 
     def filter(self, *a, **k):
+        self.criteria.extend(a)
         return self
 
     def order_by(self, *a, **k):
@@ -282,12 +284,15 @@ class _ShowSession:
         self._rows = rows
         self._exc = exc
         self.calls = 0
+        self.queries = []
 
     def query(self, *a, **k):
         self.calls += 1
         if self._exc is not None:
             raise self._exc
-        return _ShowQuery(self._rows)
+        q = _ShowQuery(self._rows)
+        self.queries.append(q)
+        return q
 
     def __enter__(self):
         return self
@@ -304,6 +309,8 @@ def _show_row(**over):
         booking_url="https://m.ctrip.com/webapp/cw/sku/x",
         intro="每年冬季例行停演，行前请确认档期",
         intro_en=None,
+        opening_hours=None,
+        opening_hours_en=None,
     )
     base.update(over)
     return SimpleNamespace(**base)
@@ -318,12 +325,13 @@ def _shows_app(session) -> TestClient:
 
 def test_shows_catalog_flags_direct_and_passes_note():
     rows = [
-        _show_row(),
+        _show_row(opening_hours="仅夜场约20:10/21:35两场"),
         _show_row(
             name_zh="西安千古情",
             booking_url=None,
             intro=None,
             intro_en="Nightly immersive show",
+            opening_hours_en="Nightly shows",
         ),
         _show_row(name_zh="秦俑情", booking_url=None, intro=None, intro_en=None),
     ]
@@ -338,6 +346,11 @@ def test_shows_catalog_flags_direct_and_passes_note():
     assert shows[0]["note"] == "每年冬季例行停演，行前请确认档期"
     assert shows[1]["note"] == "Nightly immersive show"  # intro 空回退 intro_en
     assert shows[2]["note"] is None
+    # 场次/营业时间串透传（2026-11-04 目录页无场次反馈）：中英双写，空为 None
+    assert shows[0]["opening_hours"] == "仅夜场约20:10/21:35两场"
+    assert shows[1]["opening_hours_en"] == "Nightly shows"
+    assert shows[2]["opening_hours"] is None
+    assert shows[2]["opening_hours_en"] is None
 
 
 def test_shows_empty_city_still_200():
@@ -356,6 +369,20 @@ def test_shows_db_down_returns_503():
     assert resp.status_code == 503
 
 
+def test_shows_query_carries_retired_gate():
+    """退役闸（2026-11-04 考古遗址退役）：带 booking_url 的 retired 行
+    不得再从订票页回吐——查询必须带 status IS NULL OR 'active'。
+    PostGIS 列起不了内存 SQLite，契约断言 SQL 条件存在。"""
+    session = _ShowSession([_show_row()])
+    resp = _shows_app(session).get(
+        "/api/v1/booking-auto/shows", params={"city": "西安"}
+    )
+    assert resp.status_code == 200
+    assert session.queries
+    for q in session.queries:
+        assert any("status" in str(c) for c in q.criteria)
+
+
 def test_sites_catalog_route_wired_same_shape():
     """🎫 景点分区走 /sites：与 /shows 同构（ShowCard 投影 + 复合市名匹配复用）。"""
     rows = [_show_row(name_zh="故宫博物院", city="北京", booking_url=None), _show_row()]
@@ -367,3 +394,96 @@ def test_sites_catalog_route_wired_same_shape():
     assert len(shows) == 2
     assert shows[0]["name"] == "故宫博物院"
     assert shows[0]["has_direct"] is False
+
+
+# --- 🍴 餐位美团直达（2026-11-07 用户拍板：餐位旁按钮 + 每 2 分钟跟踪） --------
+
+
+def test_restaurant_booking_link_meishi_template(monkeypatch):
+    """餐饮走 meishi 分区模板（xiuxianyule 是休闲/景区口径，不复用）。"""
+
+    class _S:
+        ctrip_union_api_key = ""
+        tongcheng_api_key = ""
+        meituan_api_key = ""
+        klook_api_key = ""
+        tripcom_api_key = ""
+        alliance_id = ""
+        alliance_sid = ""
+        booking_restaurant_template_domestic = (
+            "https://www.meituan.com/meishi/{keyword}"
+        )
+
+    monkeypatch.setattr(ba, "get_settings", lambda: _S())
+    url = ba.restaurant_booking_link("全聚德", "北京")
+    assert url.startswith("https://www.meituan.com/meishi/")
+    assert "%E5%8C%97%E4%BA%AC" in url  # 城市名进 keyword（quote 后）
+    _S.alliance_id, _S.alliance_sid = "A1", "S1"
+    linked = ba.restaurant_booking_link("全聚德", "北京")
+    assert "allianceid=A1" in linked and "sid=S1" in linked  # 联盟双非空才附加
+
+
+def test_api_restaurant_intent_handoff_and_honest_default():
+    r = client.post(
+        "/api/v1/booking-auto/restaurant-intent",
+        json={"name": "全聚德", "city": "北京"},
+        headers=DEVICE,
+    ).json()
+    assert "meituan.com/meishi/" in r["authorization_url"]
+    assert r["requires_user_confirmation"] is True  # 铁律 22：支付归用户
+    assert r["contact"] is None  # 未登记出行人 → 诚实缺省，不编造资料
+    assert r["handoff_id"]
+    from app.api.backfill import get_handoff_store
+
+    rec = get_handoff_store().get(r["handoff_id"])
+    assert rec is not None
+    assert rec.action_type == "restaurant" and rec.channel == "meituan"
+    assert rec.status == "opened"
+    # 轮询端点（H5 每 2 分钟跟踪器的数据源）：命中 + 404
+    got = client.get("/api/v1/backfill/handoffs/" + r["handoff_id"])
+    assert got.status_code == 200
+    assert got.json()["record"]["id"] == r["handoff_id"]
+    assert client.get("/api/v1/backfill/handoffs/nope").status_code == 404
+
+
+def test_api_restaurant_intent_missing_device_400():
+    r = client.post("/api/v1/booking-auto/restaurant-intent", json={"name": "全聚德"})
+    assert r.status_code == 400
+
+
+def test_api_restaurant_intent_attaches_registered_traveler(monkeypatch, tmp_path):
+    """登记过出行人资料 → 脱敏挂单（name + phone_masked，明文永不出层）。"""
+    from app.api import travelers as tapi
+    from app.services import travelers as tsvc
+
+    class _S:
+        travelers_db_url = f"sqlite:///{tmp_path / 't.db'}"
+
+    monkeypatch.setattr(tsvc, "get_settings", lambda: _S())
+    monkeypatch.setattr(tsvc, "_service_singleton", None)
+    monkeypatch.setattr(tapi, "_get_travelers_service", tsvc.get_travelers_service)
+    trv = client.post(
+        "/api/v1/travelers",
+        json={
+            "label": "本人",
+            "full_name_en": "SMITH JOHN",
+            "full_name_zh": "张三",
+            "doc_type": "passport",
+            "doc_number": "E12345678",
+            "nationality": "US",
+            "phone": "+12025550123",
+            "email": "john@example.com",  # R62：邮箱必填（收验证码）
+            "consent": True,
+        },
+        headers=DEVICE,
+    ).json()
+    r = client.post(
+        "/api/v1/booking-auto/restaurant-intent",
+        json={"name": "全聚德", "city": "北京", "traveler_id": trv["id"]},
+        headers=DEVICE,
+    ).json()
+    ct = r["contact"]
+    assert ct is not None
+    assert ct["name"] == "张三" and ct["name_en"] == "SMITH JOHN"
+    assert ct["phone_masked"].startswith("+1202") and ct["phone_masked"].endswith("23")
+    assert "*" in ct["phone_masked"] and "+12025550123" not in str(ct)

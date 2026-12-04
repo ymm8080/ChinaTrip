@@ -18,6 +18,10 @@
  *      数据比对字面量白名单（香港/澳门），否则 FAIL 并列出全部位置。
  *      预剥离纯数据声明 CITYS/PLAN_CITIES/ORI（城市表/计划城市表/方位表：仅作数据比对
  *      或经 I18N.city() 渲染，与文案无关）；三者任一在文件里找不到即 FAIL（剥离规则失效告警）。
+ *   D. 腿坐标门（2026-11-13 空餐卡渲染中断案）：取真实函数体在 stub 里跑——
+ *      空餐卡（自由安排的午饭/晚饭，location=null 只有 anchor_location）的
+ *      打车/步行链接必须吃锚点坐标；起终点都没坐标时必须返回空串（调用点降级
+ *      纯文字），绝不许读 from.location.lat 抛 TypeError 把整卡打成「渲染中断」。
  * 任一项失败 exit 1。 */
 "use strict";
 const fs = require("fs");
@@ -258,13 +262,14 @@ function findZhViolations(tokens) {
  *   CITYS/PLAN_CITIES  城市坐标/规划城市表：经 I18N.city() 渲染；
  *   ORI                方位表：与高德数据比对，仅 emoji 上屏；
  *   AMAP_DETAIL_ZH/AUTH_ERR_CN  高德 detail 码/后端账号错误码 → 中文，调用点 tf("前缀."+code, 表[code])；
+ *   TRANSFER_DETAIL_ZH  路途行程改乘/班次号 422 detail 码 → 中文，调用点 tf("infra."+code, 表[code])（2026-11-04）；
  *   MODE_CN/BRIEF_TAGS/PREFS/REVIEW_TAGS/t9nName  交通方式/简报标签/偏好/点评标签/译向名，同上调用点动态包裹。
  * 锚点正则只负责"找到"声明头；数组/对象本体含嵌套括号，故从起始括号起做
  * 字符串感知的配平扫描到配对闭括号，再吞可选 ";"。整段替换为等长空白（保留 \n）
  * → 行号零漂移。返回 {code, found}：found 为本次命中的声明名集合。 */
 const ZH_DATA_NAMES = ["CITYS", "PLAN_CITIES", "ORI", "AMAP_DETAIL_ZH", "AUTH_ERR_CN",
   "MODE_CN", "BRIEF_TAGS", "PREFS", "REVIEW_TAGS", "t9nName",
-  "TC_SRC", "BK_CHANNEL", "BK_KIND_ZH", "PAY_STATUS_ZH", "TV_DOC_ZH", "WELCOME"]; // TV_DOC_ZH 证件类型 code→中文兜底，tvDocLabel 调用点 tf(key, 表[code]) 动态包裹 // 各「code→中文兜底」表：调用点 tf("前缀."+code, 表[code]) 动态包裹（WELCOME 为 [flowId, key, zh 兜底] 行，i18n:change 时重写欢迎气泡）
+  "TC_SRC", "BK_CHANNEL", "BK_KIND_ZH", "PAY_STATUS_ZH", "TV_DOC_ZH", "TRANSFER_DETAIL_ZH", "PLAN_EDIT_DETAIL_ZH", "WELCOME"]; // TV_DOC_ZH 证件类型 code→中文兜底，tvDocLabel 调用点 tf(key, 表[code]) 动态包裹 // 各「code→中文兜底」表：调用点 tf("前缀."+code, 表[code]) 动态包裹（WELCOME 为 [flowId, key, zh 兜底] 行，i18n:change 时重写欢迎气泡）
 const ZH_DATA_DECL_RE = new RegExp("(?:var|const|let)\\s+(" + ZH_DATA_NAMES.join("|") + ")\\s*=\\s*([\\[{])", "g");
 function stripZhDataArrays(code) {
   const found = new Set();
@@ -321,11 +326,427 @@ function gateC() {
     ok("残留门 index.html " + blocks.length + " 个脚本块无未包裹中文（已预剥离 CITYS/PLAN_CITIES/ORI）");
 }
 
+
+/* ---------- D. 腿坐标门（2026-11-13 空餐卡渲染中断） ---------- */
+function gateD() {
+  const p = path.join(STATIC_DIR, "index.html");
+  if (!fs.existsSync(p)) { fail("腿坐标门: index.html 不存在"); return; }
+  const src = fs.readFileSync(p, "utf8");
+  const pick = (name) => {
+    const start = src.indexOf("function " + name + "(");
+    if (start < 0) return null;
+    let i = src.indexOf("{", start), depth = 0;
+    for (; i < src.length; i++) {
+      if (src[i] === "{") depth++;
+      else if (src[i] === "}") { depth--; if (depth === 0) return src.slice(start, i + 1); }
+    }
+    return null;
+  };
+  const code = ["legPoint", "amapWalkUrl", "navDriveUrl"].map(pick).join("\n");
+  if (code.indexOf("function legPoint") < 0 || code.indexOf("function navDriveUrl") < 0) {
+    fail("腿坐标门: 找不到 legPoint/amapWalkUrl/navDriveUrl（函数改名？同步更新本门）");
+    return;
+  }
+  const vm = require("vm");
+  const sandbox = { isFinite, encodeURIComponent, MAP_VENDOR: "baidu" };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  try { vm.runInContext(code, sandbox); }
+  catch (e) { fail("腿坐标门: 函数体无法执行: " + e.message); return; }
+  const meal = { name: "午饭（自由安排）", location: null, anchor_location: { lon: 108.9, lat: 34.2 } };
+  const next = { name: "下一站", location: { lon: 109.3, lat: 34.4 }, city: "西安" };
+  let drive, walk, none;
+  try {
+    drive = sandbox.navDriveUrl(meal, next);
+    walk = sandbox.amapWalkUrl(meal);
+    none = sandbox.navDriveUrl({ name: "无坐标" }, { name: "无坐标二" });
+  } catch (e) {
+    fail("腿坐标门: 空餐卡腿抛错（即渲染中断的 TypeError）: " + e.message);
+    return;
+  }
+  if (!/^https:\/\/api\.map\.baidu\.com\/direction\?origin=34\.2,108\.9/.test(drive))
+    fail("腿坐标门: 空餐卡打车腿没吃锚点坐标: " + drive);
+  if (walk.indexOf("location=") < 0)
+    fail("腿坐标门: 空餐卡步行链接缺目标坐标: " + walk);
+  if (none !== "")
+    fail("腿坐标门: 起终点都没坐标应返回空串（降级纯文字），实得: " + none);
+  ok("腿坐标门 空餐卡腿吃锚点坐标、无坐标降级纯文字");
+}
+
+/* ---------- E. 备选拖入门（2026-11-14 备选 chip 可拖） ---------- */
+/* planAltDrop 是 chip 落进时间轴的唯一入口：落点→after_item_id、日首 null、
+   跨天拖整卡不误触。抽函数跑真身（不是复述逻辑），改名必须同步本门。 */
+function gateE() {
+  const p = path.join(STATIC_DIR, "index.html");
+  if (!fs.existsSync(p)) { fail("备选拖入门: index.html 不存在"); return; }
+  const src = fs.readFileSync(p, "utf8");
+  const m = src.match(/function planAltDrop\(evt, box, plan\) \{[\s\S]*?\r?\n\}\r?\n/);
+  if (!m) { fail("备选拖入门: 找不到 planAltDrop（改名？同步更新本门）"); return; }
+  const mk = (cls, attrs, children) => {
+    const node = {
+      _cls: new Set(String(cls || "").split(/\s+/).filter(Boolean)),
+      _attrs: attrs || {},
+      children: children || [],
+      _removed: false,
+      classList: { contains: (c) => node._cls.has(c) },
+      getAttribute: (k) => (k in node._attrs ? node._attrs[k] : null),
+      remove: () => { node._removed = true; },
+    };
+    return node;
+  };
+  let calls = [];
+  const api = (path2, body, method) => {
+    calls.push({ path: path2, body, method });
+    return Promise.resolve({ plan: { days: [] } });
+  };
+  const I18N = { tf: (k, zh) => zh };
+  const box = { replaced: 0, replaceWith: () => { box.replaced++; } };
+  const factory = new Function(
+    "api", "I18N", "planSession", "toast", "sitePopHideNow", "failToast", "planCard",
+    m[0] + "\nreturn planAltDrop;"
+  );
+  const drop = factory(api, I18N, { session_id: "sid1" }, () => {}, () => {}, () => {}, () => ({}));
+
+  /* ① 落在两件之间：after_item_id = 前一张 visit-block */
+  const chip = mk("alt-swap-box", { "data-alt-name": "灵隐寺", "data-alt-host": "v1" });
+  const day = mk("day-items", { "data-day": "2" }, [mk("visit-block", { "data-id": "v1" }), chip, mk("visit-block", { "data-id": "v2" })]);
+  drop({ item: chip, to: day }, box, { days: [] });
+  if (calls.length !== 1) { fail("备选拖入门: 两件之间落点应发 1 次插入请求，实得 " + calls.length); return; }
+  const c0 = calls[0];
+  if (c0.path !== "/api/v1/plan/sid1/items/v1/insert-alt") fail("备选拖入门: 请求路径不对: " + c0.path);
+  if (!c0.body || c0.body.name !== "灵隐寺" || c0.body.day !== 2 || c0.body.after_item_id !== "v1")
+    fail("备选拖入门: 载荷不对: " + JSON.stringify(c0.body));
+  if (!chip._removed) fail("备选拖入门: 克隆 chip 没从时间轴撤走");
+
+  /* ② 落在日首：after_item_id 为 null */
+  calls = [];
+  const chip2 = mk("alt-swap-box", { "data-alt-name": "豫园", "data-alt-host": "v9" });
+  drop({ item: chip2, to: mk("day-items", { "data-day": "1" }, [chip2, mk("visit-block", { "data-id": "v1" })]) }, box, { days: [] });
+  if (calls.length !== 1 || !calls[0].body || calls[0].body.after_item_id !== null)
+    fail("备选拖入门: 日首落点应 after_item_id=null，实得 " + JSON.stringify(calls[0] && calls[0].body));
+
+  /* ③ 跨天拖整卡（.visit-block 跨列表）不触发插入 */
+  calls = [];
+  drop({ item: mk("visit-block", { "data-id": "v3" }), to: mk("day-items", { "data-day": "3" }, []) }, box, { days: [] });
+  if (calls.length) fail("备选拖入门: 跨天拖整卡不应发插入请求");
+
+  ok("备选拖入门 chip 落点→after_item_id、日首 null、整卡拖不误触");
+}
+
+
+/* ---------- F. 接驳两行班次门（2026-11-16 返程行不渲染案） ----------
+ * hopPickRow 返回「去程行 + 返程行」两段 HTML；调用处必须用 frag() 挂载。
+ * el() 只回 firstChild（见 el 实现），会把返程行整段吞掉——用户实报
+ * 「still no backward transportation information」正是此因。
+ */
+function gateF() {
+  const p = path.join(STATIC_DIR, "index.html");
+  if (!fs.existsSync(p)) { fail("接驳两行班次门: index.html 不存在"); return; }
+  const src = fs.readFileSync(p, "utf8");
+  if (!/function hopPickRow\(/.test(src)) {
+    fail("接驳两行班次门: 找不到 hopPickRow（改名？同步更新本门）");
+    return;
+  }
+  if (!/const ret = \(Array\.isArray\(legD\.returns\)/.test(src)) {
+    fail("接驳两行班次门: hopPickRow 不再拼返程行（去程/返程两行是 2026-11-16 拍板）");
+    return;
+  }
+  const bad = src.match(/appendChild\(el\(picksRow\)\)/g) || [];
+  if (bad.length) {
+    fail("接驳两行班次门: " + bad.length + " 处仍用 el(picksRow) —— el() 只取首节点会吞掉返程行，改 frag()");
+    return;
+  }
+  const good = src.match(/appendChild\(frag\(picksRow\)\)/g) || [];
+  if (good.length < 2) {
+    fail("接驳两行班次门: 只找到 " + good.length + " 处 frag(picksRow)（应 2 处：多方式块 + 单方式块）");
+    return;
+  }
+  ok("接驳两行班次门 去程+返程两行用 frag() 挂载（" + good.length + " 处）");
+}
+
+/* ---------- G. 预订页「＋ Trip」直达键门（2026-11-26 用户令） ----------
+ * 火车/机票的 ＋ Trip 是纯前端拼链：城市名译错一位就跳空页或首页。抽真身 bkTripUrl
+ * 在 stub 里跑（document 只回三个 input 的值，I18N 用真 i18n.js 真表），钉四件事：
+ *   ① 火车落中国火车「城市对」路线页，日期走 ?departdate=（实测可预填搜索框）；
+ *   ② 机票落 showfarefirst，dcity/acity 必须是 IATA 码（传英文城市名会被打回首页）；
+ *   ③ 城市缺失 → 返回 null + 提示，不跳转；
+ *   ④ 未收录城市 → 回落官网首页（绝不出死链）。
+ */
+function gateG() {
+  const p = path.join(STATIC_DIR, "index.html");
+  if (!fs.existsSync(p)) { fail("Trip 门: index.html 不存在"); return; }
+  const src = fs.readFileSync(p, "utf8");
+  const m = src.match(/function bkTripUrl\(kind\) \{[\s\S]*?\r?\n\}\r?\n/);
+  if (!m) { fail("Trip 门: 找不到 bkTripUrl（改名？同步更新本门）"); return; }
+  let I18N = null;
+  try { I18N = loadI18n("zh"); }
+  catch (e) { fail("Trip 门: i18n.js 加载失败: " + e.message); return; }
+  const vals = {};
+  const toasts = [];
+  const sandbox = {
+    document: { getElementById: (id) => ({ value: vals[id] == null ? "" : vals[id] }) },
+    I18N: I18N,
+    toast: (t) => { toasts.push(t); },
+  };
+  sandbox.globalThis = sandbox;
+  const vm = require("vm");
+  vm.createContext(sandbox);
+  try { vm.runInContext(m[0] + "\nthis.bkTripUrl = bkTripUrl;", sandbox); }
+  catch (e) { fail("Trip 门: bkTripUrl 无法执行: " + e.message); return; }
+
+  const before = failed;
+
+  vals.bkTrainFrom = "北京"; vals.bkTrainTo = "上海"; vals.bkTrainDate = "2026-12-05";
+  const train = sandbox.bkTripUrl("train");
+  if (train !== "https://www.trip.com/trains/china/route/beijing-to-shanghai/?departdate=2026-12-05")
+    fail("Trip 门: 火车深链不对: " + train);
+
+  vals.bkFlightFrom = "北京"; vals.bkFlightTo = "上海"; vals.bkFlightDate = "2026-12-05";
+  const flight = sandbox.bkTripUrl("flight");
+  if (flight !== "https://www.trip.com/flights/showfarefirst?dcity=BJS&acity=SHA&ddate=2026-12-05&triptype=ow&class=y&quantity=1")
+    fail("Trip 门: 机票深链不对（中文城市名没换成 IATA？）: " + flight);
+
+  vals.bkTrainDate = ""; // 日期留空 → 不带日期参数，Trip.com 用默认日
+  if (sandbox.bkTripUrl("train") !== "https://www.trip.com/trains/china/route/beijing-to-shanghai/")
+    fail("Trip 门: 火车空日期不该带 departdate: " + sandbox.bkTripUrl("train"));
+
+  toasts.length = 0; vals.bkFlightTo = ""; // 缺城市 → 拦截
+  if (sandbox.bkTripUrl("flight") !== null || !toasts.length)
+    fail("Trip 门: 缺到达城市应拦截并提示，实得 " + sandbox.bkTripUrl("flight"));
+
+  vals.bkFlightFrom = "某某镇"; vals.bkFlightTo = "上海"; // 无 IATA → 首页兜底
+  if (sandbox.bkTripUrl("flight") !== "https://www.trip.com/flights/")
+    fail("Trip 门: 无 IATA 城市应回落机票首页，实得 " + sandbox.bkTripUrl("flight"));
+
+  if (failed === before) ok("Trip 门 火车路线页/机票 IATA 深链正确，缺城市拦截、未收录城市回落首页");
+}
+
+/* ---------- H. 城际交通卡门（R57，2026-11-29 用户令） ----------
+ * 城际 TransferItem 出站形状无 kind/category 包裹（t89/t90 实测）——类级判据就认
+ * from_city+to_city。钉四件事：
+ * ① planCard 行分支有类级判据 isIntercity，卡名=图标+「A → B」+班次号的 intercity-link
+ *    锚点（data-from/to/mode/day/no 全挂）；
+ * ② 点击委托顺序 hotel-link < intercity-link < site-link 通用分支（R55 腿行分支字节不动）；
+ *    bridgeFollows 对「下一项 from_city+to_city」让位（抽 IIFE 真身跑）；
+ * ③ 抽真身 intercityGotoBook 在 stub 里跑：switchTab('book')+bkShow(按 mode 分流)、
+ *    中文城市名预填对应 pane 的 From/To、日期=开始日期+(day−1)（UTC 运算，无开始日期不动日期框）；
+ * ④ en 词典收录 card.intercity.hint（zh 走调用点 tf 第二参，与 gateB 只查 en 同口径）。 */
+function gateH() {
+  const p = path.join(STATIC_DIR, "index.html");
+  if (!fs.existsSync(p)) { fail("城际卡门: index.html 不存在"); return; }
+  const src = fs.readFileSync(p, "utf8");
+  const before = failed;
+  const vm = require("vm");
+
+  /* ① 类级判据与 intercity-link 锚点 */
+  if (!src.includes("const isIntercity = !!(it.from_city && it.to_city)"))
+    fail("城际卡门: planCard 缺类级判据 isIntercity = !!(it.from_city && it.to_city)");
+  if (!src.includes('class="site-link intercity-link" data-action="intercitybook" data-from="'))
+    fail("城际卡门: 缺 intercity-link 锚点（class/action/data-from）");
+  if (!src.includes('data-no="' + "' + esc(legNo) + '" + '" href="javascript:void(0)"'))
+    fail("城际卡门: intercity-link 缺 data-no/ href");
+
+  /* ② 委托顺序 + bridgeFollows 真身 */
+  const iHotel = src.indexOf("closest('a.hotel-link')");
+  const iIcity = src.indexOf("closest('a.intercity-link')");
+  const iLeg = src.indexOf("closest('a.leg-link[data-taxi]')");
+  const iSite = src.indexOf("closest('a.site-link')");
+  if (iHotel < 0 || iIcity < 0 || iSite < 0 || !(iHotel < iIcity && iIcity < iSite))
+    fail("城际卡门: 委托顺序应 hotel-link < intercity-link < site-link 通用分支");
+  if (iLeg >= 0 && iIcity > iLeg)
+    fail("城际卡门: intercity-link 分支不得移到 R55 腿行分支之后");
+  const bfHead = "const bridgeFollows = (() => {";
+  const b0 = src.indexOf(bfHead);
+  if (b0 < 0) fail("城际卡门: 找不到 bridgeFollows（改名？同步更新本门）");
+  else {
+    let depth = 0, j = b0 + bfHead.length - 1;
+    for (; j < src.length; j++) {
+      if (src[j] === "{") depth++;
+      else if (src[j] === "}") { depth--; if (depth === 0) break; }
+    }
+    const bfBody = src.slice(b0 + bfHead.length, j); // 首个大括号之后、配对闭括号之前
+    const mkBf = new Function("it", "isBridgeCard", "idx", "d",
+      "const bridgeFollows = (() => {" + bfBody + "})();\nreturn bridgeFollows;");
+    const bf1 = mkBf({ end_time: "06:30:00" }, false, 0, { items: [
+      { item_id: "h1", start_time: "06:00:00", end_time: "06:30:00" },
+      { item_id: "t89", start_time: "09:00:00", from_city: "成都", to_city: "北京" },
+    ] });
+    const bf2 = mkBf({ end_time: "15:30:00" }, false, 0, { items: [
+      { item_id: "v1", start_time: "14:30:00", end_time: "15:30:00" },
+      { item_id: "v2", start_time: "16:00:00" },
+    ] });
+    if (bf1 !== true) fail("城际卡门: bridgeFollows 下一项 from_city+to_city 应让位，实得 " + bf1);
+    if (bf2 !== false) fail("城际卡门: bridgeFollows 普通 POI 后继不应让位，实得 " + bf2);
+  }
+
+  /* ③ intercityGotoBook 真身：预填 + switchTab + bkShow + 日期 */
+  const gHead = "function intercityGotoBook(from, to, mode, day) {";
+  const g0 = src.indexOf(gHead);
+  if (g0 < 0) fail("城际卡门: 找不到 intercityGotoBook（改名？同步更新本门）");
+  else {
+    let depth = 0, j2 = g0 + gHead.length - 1;
+    for (; j2 < src.length; j2++) {
+      if (src[j2] === "{") depth++;
+      else if (src[j2] === "}") { depth--; if (depth === 0) break; }
+    }
+    const igSrc = src.slice(g0, j2 + 1);
+    const rec = {}; const calls = { switchTab: [], bkShow: [] };
+    const sand = {
+      document: { getElementById: (id) => ({
+        set value(v) { rec[id] = v; },
+        get value() { return rec[id] === undefined ? "" : rec[id]; },
+      }) },
+      switchTab: (n) => { calls.switchTab.push(n); },
+      bkShow: (k) => { calls.bkShow.push(k); },
+      BOOK: {},
+      bkStartDate: () => "2026-11-30",
+      PLAN: { startDate: "" },
+    };
+    sand.globalThis = sand;
+    const ctx = vm.createContext(sand);
+    try { vm.runInContext(igSrc + "\nthis.intercityGotoBook = intercityGotoBook;", ctx); }
+    catch (e) { fail("城际卡门: intercityGotoBook 无法执行: " + e.message); }
+    const ig = sand.intercityGotoBook;
+    if (ig) {
+      ig("上海", "成都", "flight", "4");
+      if (calls.switchTab[calls.switchTab.length - 1] !== "book") fail("城际卡门: 应 switchTab('book')，实得 " + calls.switchTab);
+      if (calls.bkShow[calls.bkShow.length - 1] !== "flight") fail("城际卡门: mode=flight 应 bkShow('flight')");
+      if (rec.bkFlightFrom !== "上海" || rec.bkFlightTo !== "成都")
+        fail("城际卡门: 机票 pane 城市预填不对: " + JSON.stringify([rec.bkFlightFrom, rec.bkFlightTo]));
+      if (rec.bkFlightDate !== "2026-12-03")
+        fail("城际卡门: day=4 应=开始日期+3=2026-12-03，实得 " + rec.bkFlightDate);
+      ig("上海", "成都", "train", "7");
+      if (calls.bkShow[calls.bkShow.length - 1] !== "train") fail("城际卡门: mode=train 应 bkShow('train')");
+      if (rec.bkTrainFrom !== "上海" || rec.bkTrainTo !== "成都")
+        fail("城际卡门: 火车 pane 城市预填不对: " + JSON.stringify([rec.bkTrainFrom, rec.bkTrainTo]));
+      if (rec.bkTrainDate !== "2026-12-06")
+        fail("城际卡门: day=7 应=2026-12-06，实得 " + rec.bkTrainDate);
+      sand.bkStartDate = () => "";
+      ig("上海", "成都", "flight", "2");
+      if (rec.bkFlightDate !== "2026-12-03")
+        fail("城际卡门: 无开始日期不得动日期框，实得 " + rec.bkFlightDate);
+      if (!sand.BOOK.intercityPick || sand.BOOK.intercityPick.mode !== "flight")
+        fail("城际卡门: BOOK.intercityPick 未记录");
+    }
+  }
+
+  /* ④ en 词条 */
+  let enI = null;
+  try { enI = loadI18n("en"); } catch (e) { fail("城际卡门: i18n.js 加载失败: " + e.message); }
+  if (enI && enI.t("card.intercity.hint") === "card.intercity.hint")
+    fail("城际卡门: en 词典缺 card.intercity.hint");
+
+  /* ⑤ R57 后续（2026-11-29 用户令「城际腿跟其它景点一样可挪日期/顺序」）：transfer 行可拖。
+   * 行模板挂 transfer-row class + data-id，行首 drag-handle（会话内，仿 VisitItem 卡；
+   * filter:"button, a" 保证链接/按钮上不起拖）。抽 initPlanDrag 真身跑：draggable 选择器
+   * 同时命中两类块且不命中附属行；拖 transfer 行 after 按含 transfer 的全量块序算
+   * （同日重排载荷对、同位回落不误发、跨天带 day）；拖普通卡仍走 visit-block 块序
+   * （腿行/附属行不参与，既有口径不回归）。 */
+  if (!src.includes("const legHandle = inSess")
+    || !src.includes('row transfer-row" data-id="')
+    || !src.includes("legHandle + '<span class=\"t\">'")
+    || !src.includes("'<span class=\"drag-handle\" title=\"' + I18N.tf(\"card.drag.title\", \"拖 ⠿ 排序 / 跨天\") + '\">⠿</span>'"))
+    fail("城际卡门: transfer 行缺 transfer-row/data-id 或行首 drag-handle（仿 VisitItem 卡）");
+  const ipdHead = "function initPlanDrag(box, plan) {";
+  const pIpd = src.indexOf(ipdHead);
+  if (pIpd < 0) fail("城际卡门: 找不到 initPlanDrag（改名？同步更新本门）");
+  else {
+    let depthI = 0, jI = pIpd + ipdHead.length - 1;
+    for (; jI < src.length; jI++) {
+      if (src[jI] === "{") depthI++;
+      else if (src[jI] === "}") { depthI--; if (depthI === 0) break; }
+    }
+    const ipdSrc = src.slice(pIpd, jI + 1);
+    const cfgs = [];
+    const mkNode = (cls, id) => {
+      const n = { _cls: new Set(String(cls || "").split(/\s+/).filter(Boolean)) };
+      n.classList = { contains: (c) => n._cls.has(c) };
+      n.getAttribute = (k) => (k === "data-id" ? id : null);
+      return n;
+    };
+    const mkCont = (day, kids) => ({
+      getAttribute: (k) => (k === "data-day" ? String(day) : null),
+      children: kids,
+      querySelectorAll: (sel) => (String(sel).indexOf(".visit-block") >= 0
+        ? kids.filter(k => k.classList.contains("visit-block")) : []),
+    });
+    let calls = [];
+    const dragRun = (planObj, day, kids, evtItem) => {
+      calls = [];
+      const cont = mkCont(day, kids);
+      const sinkSortable = function (el2, cfg) { return cfgs.push(cfg); }; // function 非 arrow：真身走 new Sortable(...) 需要 constructable
+      const sand = {
+        Sortable: sinkSortable, // 真身是裸全局 new Sortable(...)（浏览器 script-global）
+        window: { Sortable: sinkSortable },
+        planSession: { session_id: "gate-sid" },
+        planAltDrop: () => {},
+        api: (path2, body, method) => { calls.push({ path: path2, body: body, method: method }); return Promise.resolve({ plan: { days: [] } }); },
+        planCard: () => ({}),
+        failToast: () => {},
+      };
+      sand.globalThis = sand;
+      vm.createContext(sand);
+      try { vm.runInContext(ipdSrc + "\nthis.initPlanDrag = initPlanDrag;", sand); }
+      catch (e) { fail("城际卡门: initPlanDrag 无法执行: " + e.message); return cfgs[cfgs.length - 1]; }
+      try { sand.initPlanDrag({ querySelectorAll: (sel) => (String(sel).indexOf(".day-items") >= 0 ? [cont] : []), replaceWith: () => {} }, planObj); } // replaceWith：move 成败两条 Promise 链都要能整卡重绘
+      catch (e) { fail("城际卡门: initPlanDrag 执行异常: " + e.message); }
+      const cfgOut = cfgs[cfgs.length - 1];
+      if (cfgOut && evtItem) cfgOut.onEnd({ item: evtItem, to: cont }); // 喂拖拽落点事件（kids=落点后块序）
+      return cfgOut;
+    };
+    const planT = { days: [{ day: 2, items: [
+      { item_id: "v1", name: "a" },
+      { item_id: "t9", from_city: "上海", to_city: "北京" },
+      { item_id: "v2", name: "b" },
+    ] }] };
+    const nV1 = mkNode("visit-block", "v1"), nT9 = mkNode("transfer-row", "t9");
+    const nMut = mkNode("muted", null), nV2 = mkNode("visit-block", "v2");
+    const cfgT = dragRun(planT, 2, [nV1, nMut, nV2, nT9], nT9);
+    if (!cfgT) fail("城际卡门: initPlanDrag 未构造 Sortable（真身跑不起来）");
+    else {
+      const selHit = (sel, classes) => String(sel || "").split(",").map(s => s.trim()).filter(Boolean)
+        .some(s => /^\.[A-Za-z][A-Za-z0-9_-]*$/.test(s) && classes.indexOf(s.slice(1)) >= 0);
+      if (cfgT.handle !== ".drag-handle" || cfgT.filter !== "button, a")
+        fail("城际卡门: Sortable 把手/filter 配置变了: " + cfgT.handle + " / " + cfgT.filter);
+      if (!selHit(cfgT.draggable, ["visit-block", "x"]))
+        fail("城际卡门: draggable 选择器未命中 .visit-block: " + cfgT.draggable);
+      if (!selHit(cfgT.draggable, ["row", "transfer-row"]))
+        fail("城际卡门: draggable 选择器未命中 .transfer-row: " + cfgT.draggable);
+      if (selHit(cfgT.draggable, ["muted"]))
+        fail("城际卡门: draggable 选择器不得命中腿行附属行（.muted）: " + cfgT.draggable);
+      /* 拖 transfer 行同日重排（kids=落点后的块序）：t9 拖到 v2 之后 → after=v2，发 move */
+      if (calls.length !== 1 || calls[0].path !== "/api/v1/plan/gate-sid/items/t9/move"
+        || calls[0].body.day !== 2 || calls[0].body.after_item_id !== "v2")
+        fail("城际卡门: transfer 同日重排应发 1 次 move(day=2, after=v2)，实得 " + JSON.stringify(calls));
+      /* 同位回落（把手按下没挪）不误发 */
+      dragRun(planT, 2, [nV1, nT9, nMut, nV2], nT9);
+      if (calls.length !== 0) fail("城际卡门: transfer 同位回落不应发 move，实得 " + JSON.stringify(calls));
+      /* 拖普通卡仍走 visit-block 块序（腿行/附属行不参与）：v2 拖到日首 → after=null 发出 */
+      dragRun(planT, 2, [nV2, nV1, nT9, nMut], nV2);
+      if (calls.length !== 1 || calls[0].body.after_item_id !== null)
+        fail("城际卡门: 普通卡拖到日首应发 1 次 move(after=null)，实得 " + JSON.stringify(calls));
+      /* 普通卡同位不误发 */
+      dragRun(planT, 2, [nV1, nT9, nMut, nV2], nV2);
+      if (calls.length !== 0) fail("城际卡门: 普通卡同位回落不应发 move，实得 " + JSON.stringify(calls));
+      /* 跨天拖 transfer：day=3 + 目标天块序锚 */
+      dragRun(planT, 3, [mkNode("visit-block", "v5"), nT9], nT9);
+      if (calls.length !== 1 || calls[0].body.day !== 3 || calls[0].body.after_item_id !== "v5")
+        fail("城际卡门: transfer 跨天应发 move(day=3, after=v5)，实得 " + JSON.stringify(calls));
+    }
+  }
+  if (failed === before) ok("城际卡门 isIntercity 判据、委托先于 site-link、bridgeFollows 让位、gotoBook 预填/日期、en 词条、transfer 行可拖+onEnd 全量块序");
+}
+
 /* ---------- 入口：直接运行才执行；被 require 时只导出分词器供 harness 复用 ---------- */
 function main() {
   gateA();
   gateB();
   gateC();
+  gateD();
+  gateE();
+  gateF();
+  gateG();
+  gateH();
   if (failed) { console.error("\n" + failed + " 项未过——见上方 FAIL"); process.exit(1); }
   console.log("\nH5 静态守门全部通过");
 }

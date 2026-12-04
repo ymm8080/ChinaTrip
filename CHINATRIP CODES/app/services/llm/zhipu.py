@@ -1,6 +1,8 @@
 """Zhipu GLM cloud adapter (OpenAI-compatible chat/completions, httpx only)."""
 
 import asyncio
+import re
+from datetime import datetime
 
 import httpx
 
@@ -22,6 +24,48 @@ _SYSTEM_PROMPT = (
 
 class LLMError(Exception):
     """LLM backend failure. Messages are sanitized: never contain the API key."""
+
+
+class LLMQuotaError(LLMError):
+    """Provider quota/rate-limit exhaustion with a stated recovery time.
+
+    zhipu code 1310 bodies carry 「额度将在 <ts> 恢复」——窗口内重试纯属
+    浪费（事故 2026-11-11：整段对话轮次被 futile retry 拖到超时），故
+    单列此型让调用方照实转述恢复时间。"""
+
+    def __init__(self, message: str, *, recover_at: str | None = None) -> None:
+        super().__init__(message)
+        self.recover_at = recover_at
+
+
+_QUOTA_RECOVER_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})")
+
+
+def _quota_recover_at(resp: httpx.Response) -> str | None:
+    """Provider quota-dead body (code 1310…) 的恢复时间戳；窗口已过或
+    无戳（如纯每秒限流）返回 None，走常规 spaced retry。"""
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    err = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(err, dict):
+        return None
+    message = err.get("message")
+    if not isinstance(message, str):
+        return None
+    if err.get("code") != 1310 and "限额" not in message:
+        return None
+    match = _QUOTA_RECOVER_RE.search(message)
+    if match is None:
+        return None
+    recover_at = f"{match.group(1)} {match.group(2)}"
+    try:
+        if datetime.strptime(recover_at, "%Y-%m-%d %H:%M:%S") <= datetime.now():
+            return None  # 窗口已过——按普通 429 重试
+    except ValueError:
+        pass
+    return recover_at
 
 
 def _opt_str(value: object) -> str | None:
@@ -46,12 +90,24 @@ class ZhipuGLMAdapter:
         model: str,
         timeout_seconds: float,
         transport: httpx.AsyncBaseTransport | None = None,
+        vision_model: str = "glm-4.6v-flash",
+        vision_fallback_models: list[str] | None = None,
+        extra_headers: dict[str, str] | None = None,
+        max_tokens_cap: int | None = None,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.transport = transport
+        self.extra_headers = dict(extra_headers or {})
+        # OpenCode 推理网关：输出上限固定为网关硬顶，调用点的小 max_tokens
+        # （32/200/1600）一律被抬到该值——否则 reasoning 吃光额度、content
+        # 返回空串（2026-11-14 探针）。None=保持调用点语义（GLM 链）。
+        self.max_tokens_cap = max_tokens_cap
+        # 视觉链（行程导入 OCR / 视频理解同款考量）：4.6v-flash 免费池晚
+        # 高峰整段 429，旧免费模型在独立容量池——主模型 429 时切备用链。
+        self.vision_models = [vision_model, *(vision_fallback_models or [])]
 
     async def chat(
         self,
@@ -67,8 +123,9 @@ class ZhipuGLMAdapter:
             "messages": [m.model_dump() for m in messages],
             "temperature": temperature,
         }
-        if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
+        effective_max_tokens = self.max_tokens_cap or max_tokens
+        if effective_max_tokens is not None:
+            payload["max_tokens"] = effective_max_tokens
         if thinking is not True:
             # glm 思考关断默认开（2026-10-28 用户拍板）：探针实测 select 场景
             # 37.9s→7.5s、小请求 11.4s→2.3s；端点不支持该参数时会忽略，
@@ -93,24 +150,83 @@ class ZhipuGLMAdapter:
             tokens_out=_int_or_zero(usage.get("completion_tokens")),
         )
 
+    async def chat_vision(self, images: list[tuple[bytes, str]], prompt: str) -> str:
+        """图片理解（行程导入 OCR）：图片以 base64 data URL 内联。主视觉
+        模型 429（免费池晚高峰整段饱和）时切备用模型链；链上全部 429 才
+        抛 LLMError——_post_json 自带 429 空间重试，这里的降级只跨模型。"""
+        import base64
+
+        content: list[dict] = [
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:{mime};base64,"
+                    + base64.b64encode(data).decode("ascii")
+                },
+            }
+            for data, mime in images
+        ]
+        content.append({"type": "text", "text": prompt})
+        last_error: LLMError | None = None
+        for model in self.vision_models:
+            try:
+                body = await self._post_json(
+                    "/chat/completions",
+                    {
+                        "model": model,
+                        "messages": [{"role": "user", "content": content}],
+                        "thinking": {"type": "disabled"},
+                    },
+                )
+            except LLMError as exc:
+                if "status 429" not in str(exc):
+                    raise
+                last_error = exc
+                continue
+            try:
+                resp_content = body["choices"][0]["message"]["content"]
+            except (TypeError, KeyError, IndexError) as exc:
+                raise LLMError("zhipu malformed response shape") from exc
+            if isinstance(resp_content, list):
+                resp_content = "".join(
+                    p.get("text", "") for p in resp_content if isinstance(p, dict)
+                )
+            if not isinstance(resp_content, str):
+                raise LLMError("zhipu malformed response shape")
+            return resp_content
+        raise last_error or LLMError("zhipu vision: no models configured")
+
     async def _post_json(
         self, path: str, payload: dict, *, timeout_seconds: float | None = None
     ) -> dict:
         timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+        headers = {"Authorization": f"Bearer {self.api_key}", **self.extra_headers}
         try:
             async with httpx.AsyncClient(
                 base_url=self.base_url,
                 timeout=timeout,
                 transport=self.transport,
-                headers={"Authorization": f"Bearer {self.api_key}"},
+                headers=headers,
             ) as client:
                 resp = None
                 for attempt in range(3):
                     resp = await client.post(path, json=payload)
                     # Free-tier flash pools 429-saturate at evening peak; two
-                    # spaced retries usually squeeze through (probe 2026-10-19)
+                    # spaced retries usually squeeze through (probe 2026-10-19).
                     if resp.status_code != 429 or attempt == 2:
                         break
+                    # 配额死到某个未来时间点（code 1310 + 恢复戳）：窗口内
+                    # 2s/4s 重试不可能挤进去——fail fast 让上层照实披露。
+                    recover_at = _quota_recover_at(resp)
+                    if recover_at is not None:
+                        snippet = (resp.text or "")[:200].replace("\n", " ")
+                        # 「http status 429」子串保留：视觉链按它识别 429 走
+                        # 备用模型（chat_vision），改措辞会静默断链。
+                        raise LLMQuotaError(
+                            "zhipu http status 429 (quota exhausted until "
+                            f"{recover_at}): {snippet}",
+                            recover_at=recover_at,
+                        )
                     await asyncio.sleep(2 * (attempt + 1))
         except httpx.TimeoutException as exc:
             raise LLMError(f"zhipu request timeout: {type(exc).__name__}") from exc
@@ -119,7 +235,11 @@ class ZhipuGLMAdapter:
             # raw httpx exceptions bypass every retry/degrade handler.
             raise LLMError(f"zhipu request failed: {type(exc).__name__}") from exc
         if resp.status_code != 200:
-            raise LLMError(f"zhipu http status {resp.status_code}")
+            # 400/429 响应正文带 error.code/message（如 1210 该模型始终
+            # 思考不支持关闭、1113 余额不足）——丢掉正文会让排障只能瞎猜
+            # （2026-10-30 事故里的 400 即无正文盲区）。
+            snippet = (resp.text or "")[:200].replace("\n", " ")
+            raise LLMError(f"zhipu http status {resp.status_code}: {snippet}")
         try:
             body = resp.json()
         except ValueError as exc:

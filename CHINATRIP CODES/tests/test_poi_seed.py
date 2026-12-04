@@ -116,6 +116,16 @@ def test_normalize_category_contains_and_case():
     assert normalize_category("Theme_Park") == "theme_park"
 
 
+def test_normalize_category_hotel_subtype():
+    """2026-10-31 清洗拍板：GLM kind=hotel 的 subtype 归一为 hotel——
+    曾落 None 后被 classify 裸「园」hint 误归 park/nature 污染景点池。"""
+    for raw in ("酒店", "宾馆", "民宿", "公寓", "客栈", "旅馆", "招待所", "hotel"):
+        assert normalize_category(raw) == "hotel", raw
+    # 包含匹配：LLM 自由 subtype 带「酒店」词也命中
+    assert normalize_category("连锁酒店") == "hotel"
+    assert normalize_category("海景民宿") == "hotel"
+
+
 def test_normalize_category_unmatched():
     assert normalize_category("购物中心") is None
     assert normalize_category("") is None
@@ -192,10 +202,14 @@ def test_seed_upsert_normalized_category_gets_floor():
 
 
 def test_seed_upsert_low_confidence_name_stays_skeleton():
-    """分类不出的名称不硬塞：地板/类别全空（清扫链后续兜底）。"""
+    """分类不出的名称不硬塞：地板/类别全空（清扫链后续兜底）。
+
+    2026-11-12 起「茶社/茶馆/茶楼…」是 tea_experience 类级语素（鹤鸣
+    茶社拍板），旧夹具「昆曲茶社」已能分类 → 换真正无 hints 的名称。
+    """
     factory = FakeFactory()
     out = seed_upsert(
-        factory, Poi, source="osm", source_poi_id="n8", city="苏州", name_zh="昆曲茶社"
+        factory, Poi, source="osm", source_poi_id="n8", city="苏州", name_zh="云栖人家"
     )
     assert out == "created"
     (row,) = factory.session.added
@@ -511,3 +525,11 @@ def test_gate_key_conflict_shadow_wins_venue():
     assert row.source == "museum1"
     assert row.location is not None
     assert shadow.status == "retired"
+
+
+def test_normalize_category_direct_pass_20261107():
+    """受控值直通行：citywalk/tea_experience 原样落库（2026-11-07 新档），
+    茶体验中文别名归 tea_experience。"""
+    assert normalize_category("citywalk") == "citywalk"
+    assert normalize_category("tea_experience") == "tea_experience"
+    assert normalize_category("茶体验") == "tea_experience"

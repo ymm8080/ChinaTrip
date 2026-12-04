@@ -55,7 +55,12 @@ def test_eval_day_sight_count_capped_at_four():
         for n in ["外滩", "豫园", "南京路步行街", "田子坊", "武康路", "静安寺"]
     ]
     session = _start(_agent(items))
-    day1 = [v for v in all_visits(session) if v.day == 1 and v.category != "food"]
+    # 每晚酒店卡（2026-11-07，category=hotel）非游览点，同 food 剔除
+    day1 = [
+        v
+        for v in all_visits(session)
+        if v.day == 1 and v.category not in ("food", "hotel")
+    ]
     assert len(day1) <= 4
     assert any("每日最多保留 4 个景点" in a for a in session.assumptions)
 
@@ -196,19 +201,32 @@ class _OneStore(PoiDetailStore):
         return self._rows
 
 
-def test_eval_restaurant_rides_dinner_window():
-    """铁律 20：v0 自动插入的晚餐必须落在晚餐窗（17:30-19:30）内。"""
-    from app.services.restaurants import MEAL_WINDOWS
+def test_eval_lunch_placeholder_rides_lunch_window():
+    """铁律 20 + 午餐保底（2026-10-31；2026-11-01 拍板不钉死）：无餐饮
+    候选时 v0 自动插入的「午饭」占位件必须落在午餐窗（12:00-13:30）内
+    且带系统软锚（soft_pin，非铁律 19）不被 solve 挪走。顺路餐厅版见
+    test_plan_agent.test_v0_auto_inserts_lunch_restaurant_..."""
+    from app.services.restaurants import MEAL_WINDOWS, is_lunch_placeholder
 
     items = [
         {"name": "外滩", "city": "上海", "day": 1, "duration_minutes": 90},
         {"name": "豫园", "city": "上海", "day": 1, "duration_minutes": 90},
     ]
-    session = _start(_agent(items))
+    session = _start(_agent(items))  # AMAP_POIS 全景点：品类闸后无餐饮候选
     foods = [v for v in all_visits(session) if v.category == "food"]
-    assert len(foods) == 1
-    lo, hi = MEAL_WINDOWS["dinner"]
-    assert foods[0].start_time and lo <= foods[0].start_time < hi
+    # 2026-11-07 起晚餐窗同样占位保槽（DINNER_PLACEHOLDER_ID_PREFIX），
+    # 全表 food 计数不再恒为 1——本测试只断言午餐占位这一件。
+    lunches = [v for v in foods if is_lunch_placeholder(v)]
+    assert len(lunches) == 1
+    lunch = lunches[0]
+    lo, hi = MEAL_WINDOWS["lunch"]
+    # 2026-11-01 拍板「午饭不钉死」：系统软锚替代铁律 19 钉
+    assert not lunch.pinned and lunch.soft_pin
+    # 开餐硬窗（2026-11-03 拍板 [11:30,12:30]，兜底 v2.3 贴点落位）：
+    # 12:00 锚被观光占住时贴窗早段 11:30 开餐合法——MEAL_WINDOWS 是
+    # 餐厅搜索窗（12:00 起），别拿它当排期窗断言。
+    assert lunch.start_time and dtime(11, 30) <= lunch.start_time < dtime(12, 30)
+    assert lo <= dtime(12, 0) < hi  # 搜索窗锚 12:00 仍在午餐搜索窗内（护栏）
 
 
 def test_eval_best_visit_time_window_honored_end_to_end():
