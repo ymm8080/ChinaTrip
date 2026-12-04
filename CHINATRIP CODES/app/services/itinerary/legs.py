@@ -534,6 +534,30 @@ def _engine_outbound_owned_sites(plan: ItineraryPlan) -> set[int]:
     return owned
 
 
+def measured_walk_unwalkable(route_km: float) -> bool:
+    """R87（2026-12-04 用户实报「上海中心大厦 步行 1.2公里 19分钟 到黄浦江
+    IT IS WRONG」）：实测步行里程超出步行域——直线 ≤TAXI_WALK_MAX_KM 但
+    路网绕行（跨江/绕桥）远超步行半径——该腿不应按步行展示。阈值与
+    annotate 选路同源。"""
+    return route_km > TAXI_WALK_MAX_KM
+
+
+def flip_leg_to_taxi_estimate(a: VisitItem, b: VisitItem, route_km: float) -> None:
+    """R87：实测步行不可达 → 腿改判打车（估算口径，单一权威）。
+
+    分钟/费用与 annotate 打车分支同式，但计价里程用实测路线里程（已是
+    路网距离，不再乘 TAXI_DETOUR_FACTOR）；后续 enrich/replay 的驾车实测
+    缓存链（R58）会用真值覆盖。next_walk_minutes 不动——诚实保留
+    「走过去要多久」的实测记录。
+    """
+    a.next_leg_mode = "taxi"
+    a.distance_to_next_km = round(route_km, 2)
+    need = travel_gap_needed(a, b)
+    a.next_leg_minutes = int(need) if need is not None else taxi_leg_min(route_km)
+    a.next_leg_cost_cny = estimate_taxi_fare(a.city or b.city or "", route_km)
+    a.next_leg_cost_note = None
+
+
 def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> ItineraryPlan:
     """Fill/clear the leg fields of every day in ``plan`` (in place).
 

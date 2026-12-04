@@ -34289,6 +34289,11 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             return
         vendor = getattr(self._amap, "vendor", "amap")
 
+        from app.services.itinerary.legs import (
+            flip_leg_to_taxi_estimate,
+            measured_walk_unwalkable,
+        )
+
         def coord_str(point: GeoPoint) -> str:
             # amap input rule: lon,lat with <= 6 decimals
             return f"{point.lon:.6f},{point.lat:.6f}"
@@ -34301,6 +34306,8 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
 
         walk_jobs: list[tuple[VisitItem, VisitItem, tuple[str, str]]] = []
         drive_jobs: list[tuple[VisitItem, str, tuple[str, str]]] = []
+        walk_next: dict = {}  # R87：walk 对的下一站（实测超域改判要用 b）
+        reclass_jobs: list = []  # R87：实测改判打车、待补驾车实测的腿
         for a, b, _km in leg_pairs(plan)[:LEG_ENRICH_MAX_PAIRS]:
             # 占位餐卡无 location（锚在 anchor_location）：口径同 legs
             a_pt = _leg_point(a)
@@ -34308,6 +34315,12 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             if a_pt is None or b_pt is None:
                 continue
             key = (coord_str(a_pt), coord_str(b_pt))
+            if getattr(a, "next_leg_mode", None) == "walk":
+                _wc = self._leg_cache.get(key)
+                if _wc is not None and measured_walk_unwalkable(_wc[0]):
+                    # R87：缓存实测步行超步行域（跨江/绕桥）→ 改判打车，
+                    # 落入下方 R58 驾车实测链（无缓存则补 driving_route）。
+                    flip_leg_to_taxi_estimate(a, b, _wc[0])
             if getattr(a, "next_leg_mode", None) == "taxi" and callable(drive_fn):
                 # R58：打车腿走驾车路线实测（双向键同回放口径）。
                 cached = self._leg_drive_cache.get(key) or self._leg_drive_cache.get(
@@ -34374,6 +34387,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         # small chunks stay under per-key QPS limits on amap
         jobs = []
         for a, b, key in walk_jobs:
+            walk_next[key] = b
             jobs.append(("walk", a, key, a.poi_id, b.poi_id, ""))
         for a, city, key in drive_jobs:
             jobs.append(("drive_pair", a, key, None, None, city))
@@ -34413,7 +34427,19 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             if kind == "walk":
                 value = (meters / 1000.0, max(1, round(seconds / 60.0)))
                 self._leg_cache[key] = value
-                apply_measured(item, value)
+                _wnext = walk_next.get(key)
+                if (
+                    _wnext is not None
+                    and getattr(item, "next_leg_mode", None) == "walk"
+                    and measured_walk_unwalkable(value[0])
+                ):
+                    # R87：实测步行超步行域（跨江/绕桥）→ 当场改判打车
+                    # （估算先行），有驾车端点再补一轮实测覆盖。
+                    flip_leg_to_taxi_estimate(item, _wnext, value[0])
+                    if callable(drive_fn):
+                        reclass_jobs.append((item, item.city or _wnext.city or "", key))
+                else:
+                    apply_measured(item, value)
                 continue
             # R58：分钟=实测车程+叫车缓冲（估算口径同源）；<100km 封顶同
             # taxi_leg_min（毒坐标兜底）；实测里程同步步行缓存——打车矩阵
@@ -34429,6 +34455,46 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 _apply_drive_fields(item, city, value, vendor)
             else:
                 _apply_drive_return(item, city, value, vendor)
+        if reclass_jobs:
+            # R87：改判腿的驾车实测补测轮——与主轮同 QPS 分块口径。
+            jobs2 = [
+                ("drive_pair", a, key, None, None, city)
+                for a, city, key in reclass_jobs
+            ]
+            done2 = []
+            for i in range(0, len(jobs2), 6):
+                chunk = jobs2[i : i + 6]
+                outcomes = await asyncio.gather(
+                    *[
+                        route_slot(drive_fn, key[0], key[1], oid=None, did=None)
+                        for _kind, _item, key, _oid, _did, _city in chunk
+                    ],
+                    return_exceptions=True,
+                )
+                done2.extend(zip(chunk, outcomes))
+                await asyncio.sleep(0.35)
+            for job, outcome in done2:
+                _kind, item, key, _oid, _did, city = job
+                if isinstance(outcome, BaseException):
+                    logger.warning("plan: leg route failed (reclass): %s", outcome)
+                    continue
+                if not isinstance(outcome, dict):
+                    continue
+                meters = outcome.get("distance_m")
+                seconds = outcome.get("duration_s")
+                if not isinstance(meters, (int, float)) or meters <= 0:
+                    continue
+                if not isinstance(seconds, (int, float)) or seconds <= 0:
+                    continue
+                minutes = max(1, round(seconds / 60.0)) + TAXI_HAIL_MINUTES
+                km_real = meters / 1000.0
+                if km_real < 100.0:
+                    minutes = min(minutes, TRAVEL_LEG_CAP_MIN)
+                value = (km_real, minutes)
+                self._leg_drive_cache[key] = value
+                self._leg_cache[key] = (km_real, minutes)
+                _apply_drive_fields(item, city, value, vendor)
+            done.extend(done2)
         logger.info(
             "plan: legs %d route calls in %.2fs", len(done), perf_counter() - started
         )
@@ -34714,6 +34780,16 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             # 打破平局）可能翻转游览序，实测缓存只存了一个方向——反向同用。
             hit = self._leg_cache.get(fwd) or self._leg_cache.get((fwd[1], fwd[0]))
             if hit is not None:
+                # R87：缓存实测步行超步行域（跨江/绕桥）→ 改判打车（估算
+                # 口径）；下方打车实测缓存链同回合接管分钟/费用。
+                if getattr(a, "next_leg_mode", None) == "walk":
+                    from app.services.itinerary.legs import (
+                        flip_leg_to_taxi_estimate,
+                        measured_walk_unwalkable,
+                    )
+
+                    if measured_walk_unwalkable(hit[0]):
+                        flip_leg_to_taxi_estimate(a, _b, hit[0])
                 a.distance_to_next_km = round(hit[0], 2)
                 a.next_walk_minutes = hit[1]
                 a.leg_source = vendor
