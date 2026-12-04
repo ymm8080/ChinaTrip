@@ -3555,15 +3555,20 @@ def _plan_turn_body(
         # 站点地址/营业时间读路径兜底（2026-12-04）：旧会话/legacy 路径生成
         # 时可能未带 address，GET 打开前从 poi 库补齐，防卡面「无地址」。
         # 只填空、不覆盖；store 缺失时静默跳过，绝不拖死 GET。
-        from app.services.trip_solver.live import _fill_detail_from_store
-
+        # 2026-12-04 500 事故：本函数没有 agent 形参（二十多个出站口共用），
+        # 原实现引用未定义名 agent / session_id，且 import 写在 try 外——
+        # NameError 直接把 GET /plan 与 sites/confirm 打成 http_500（确认卡
+        # 明明已落盘却回失败）。store 走进程级单例（与 api 层 441/488 行同源），
+        # import 也收进 try：显示糖绝不允许挡交付。
         try:
-            _fill_detail_from_store(session.plan, agent.poi_details)  # noqa: F821
+            from app.services.trip_solver.live import _fill_detail_from_store
+
+            _fill_detail_from_store(session.plan, get_poi_detail_store())
         except Exception:  # noqa: BLE001 - 显示糖，失败不挡交付
             logger.warning(
                 "plan/get %s address backfill failed",
                 session.session_id,
-                exc_info=True,  # noqa: F821
+                exc_info=True,
             )
         # 2026-11-13 快路径：备选 chip 装配是整池扫描（18 件 ~4.5s），
         # 加心愿回合先跳过——卡片本体完整，备选在下次普通回合/打开行程补回。
@@ -3584,7 +3589,10 @@ def _plan_turn_body(
     # 校验披露——「散场到开场贴脸 / 仅 N 分钟」类铁律 7 违例，最新测试
     # 里就不该以违例形式交付出去（幂等：无违例/无夹缝时零改时刻）。
     # _r87_guard=False 时跳过：在 departure-edit 等非-read-path 调用中避免干扰。
-    if _r87_guard:
+    # 2026-12-04：session.plan 为 None 时（引擎失败回落 legacy 未成盘、
+    # site_confirm/clarify 等无盘回合）必须跳过——原样跑 heal_leg_gaps(None)
+    # 会 AttributeError('NoneType' has no attribute 'days') 直接 500。
+    if _r87_guard and session.plan is not None:
         from app.services.trip_solver.assembly.materialize import (
             enforce_travel_gaps,
             reseat_cards_inside_transfer_window,
