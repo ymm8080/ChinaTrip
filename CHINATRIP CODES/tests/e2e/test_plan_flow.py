@@ -75,6 +75,38 @@ def test_text_start_with_date_skips_intake(e2e):
     assert "2026-12-05" in head, f"第 1 天没落在文字给的日期上：{head}"
 
 
+def test_ime_enter_does_not_start_planning(e2e):
+    """中文输入法确认候选词的回车不能发规划请求。
+
+    用户实测：打「上海 2 天，北京」时按回车确认「北京」候选，还没输完
+    最后一座城的天数，规划就已经触发。这里把 planSend 换成计数器，
+    分别模拟 composition 中的回车、compositionend 后的尾随回车、以及
+    组字结束后的正常回车，只许最后一次发送。
+    """
+    e2e.goto()
+    result = e2e.page.evaluate(
+        """async () => {
+        const node = document.getElementById('planInput');
+        let calls = 0;
+        window.planSend = () => { calls += 1; };
+        node.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}));
+        node.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter', keyCode: 229, isComposing: true, bubbles: true
+        }));
+        const during = calls;
+        node.dispatchEvent(new CompositionEvent('compositionend', {
+            bubbles: true, data: '北京'
+        }));
+        node.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+        const trailing = calls;
+        await new Promise(resolve => setTimeout(resolve, 100));
+        node.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+        return {during, trailing, after: calls};
+    }"""
+    )
+    assert result == {"during": 0, "trailing": 0, "after": 1}, result
+
+
 _SW_STATE_JS = """async () => {
     const res = await fetch('/h5/sw.js', {cache: 'no-store'});
     const text = await res.text();

@@ -4908,9 +4908,26 @@ document.getElementById("planPhotoFile").onchange = async (e) => {
 };
 
 document.getElementById("planSend").onclick = (e) => busy(e.target, planSend);
-document.getElementById("planInput").addEventListener("keydown", e => {
-  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); planSend(); }
-});
+/* Enter-to-send must not fire while an IME is still composing: confirming a
+ * candidate (e.g. the city name "Beijing") with Enter is text input, not a
+ * submit. Some IMEs emit the final Enter right after compositionend with
+ * isComposing=false, so keep a short cooldown as well as the live flag. */
+function bindImeAwareEnter(id, send) {
+  const node = document.getElementById(id);
+  if (!node) return;
+  let composing = false;
+  let endedAt = 0;
+  node.addEventListener("compositionstart", () => { composing = true; });
+  node.addEventListener("compositionupdate", () => { composing = true; });
+  node.addEventListener("compositionend", () => { composing = false; endedAt = Date.now(); });
+  node.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.shiftKey) return;
+    if (composing || e.isComposing || e.keyCode === 229 || Date.now() - endedAt < 50) return;
+    e.preventDefault();
+    send();
+  });
+}
+bindImeAwareEnter("planInput", () => planSend());
 
 /* ================= Tab 2：翻译 ================= */
 
@@ -5038,9 +5055,7 @@ async function t9nSend() {
   document.getElementById("flow-t9n").scrollTop = 1e9;
 }
 document.getElementById("t9nSend").onclick = (e) => busy(e.target, t9nSend);
-document.getElementById("t9nInput").addEventListener("keydown", e => {
-  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); t9nSend(); }
-});
+bindImeAwareEnter("t9nInput", () => t9nSend());
 
 /* ================= Tab 3：导航（真地图） ================= */
 
