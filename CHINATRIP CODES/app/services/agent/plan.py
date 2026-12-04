@@ -1977,6 +1977,147 @@ def _find_transfer_item(plan, item_id: str) -> TransferItem | None:
     )
 
 
+def _retime_transfer_at_drop(day: DayPlan, leg: TransferItem) -> int | None:
+    """按「拖到哪一格」重排城际腿的出发时刻（2026-12-04 用户实报「拖到前
+    一天晚上失败」）。
+
+    旧行为：整腿搬家只改 day / 列表序，时刻原样保留（多半是早上 9 点）。
+    用户把腿拖到当天末尾＝要「当天玩完再走」，但 9 点的腿会被
+    `_fallback_sequence_times` 按时刻排序顶回日首——用户看到的就是「挪到
+    前一天早上去了」，落点被无视。
+
+    口径（与离城日 90 分钟衔接缓冲同源）：
+    - 落在日首 → 当天第一件事，出发回到 09:00（腿本来就更早的按原样）；
+    - 落在某张卡之后 → 出发 = 前面最后一张非酒店卡收尾 + INTERCITY_BUFFER，
+      时长不变；越过日终（23:45）则前移到装得下的最晚时刻；
+    - 落在当天**最末**（探到底 = 拖到「那天晚上」）→ 不早于 17:00 发车，
+      与读闸自愈的傍晚窗（12:00-21:00 取最早）同一口径，避免「拖到晚上」
+      却落在下午三点；
+    - 返回新出发分钟数（未改 = None），供变更披露用。
+    """
+    items = day.items or []
+    idx = next((k for k, i in enumerate(items) if i is leg), None)
+    if idx is None:
+        return None
+    dur = int(leg.duration_minutes or 180)
+    if leg.start_time is not None and leg.end_time is not None:
+        span = (
+            leg.end_time.hour * 60
+            + leg.end_time.minute
+            - (leg.start_time.hour * 60 + leg.start_time.minute)
+        )
+        if span > 0:
+            dur = span
+    latest_end = 23 * 60 + 45
+    if idx == 0:
+        cur = _minutes_of(leg.start_time)
+        if cur is not None and cur <= 9 * 60:
+            return None  # 本来就是上午头班，落点已是日首
+        start = 9 * 60
+    else:
+        prev_end: int | None = None
+        for it in items[:idx]:
+            if it is leg or isinstance(it, TransferItem):
+                continue
+            if is_hotel_night(it) or is_hotel_morning(it) or is_hotel_checkin(it):
+                # 酒店卡是「回房休息 / 出门」语义卡，不是行程锚点：夜卡收尾
+                # 时刻常在次日（07:00），拿它当发车下限会把腿推到凌晨。
+                continue
+            end = _item_end_minutes(it)
+            if end is not None:
+                prev_end = end if prev_end is None else max(prev_end, end)
+        if prev_end is None:
+            return None
+        start = prev_end + INTERCITY_BUFFER_MINUTES
+        # 拖到当天最末（后面只剩酒店语义卡）=「那天晚上走」：与读闸自愈的
+        # 傍晚窗同口径，不早于 17:00 发车。
+        at_tail = all(
+            is_hotel_night(it) or is_hotel_morning(it) or is_hotel_checkin(it)
+            for it in items[idx + 1 :]
+        )
+        if at_tail:
+            start = max(start, 17 * 60)
+        if start + dur > latest_end:
+            start = max(latest_end - dur, prev_end + 15)
+    if leg.start_time is not None and (
+        leg.start_time.hour * 60 + leg.start_time.minute == start
+    ):
+        return None
+    leg.start_time = time(start // 60, start % 60)
+    end = min(start + dur, latest_end)
+    leg.end_time = time(end // 60, end % 60)
+    leg.duration_minutes = dur
+    # 腿后紧跟的夜卡（「回房休息」）必须顺到落地之后：14:27 的夜卡留在原地
+    # 会被 `_fallback_sequence_times` 的按时刻排序排到 15:27 的腿前面——用户
+    # 看到「先睡后飞」，腿又跑回列表上部。
+    for it in items[idx + 1 :]:
+        if not is_hotel_night(it):
+            continue
+        s, e = min(end + 30, latest_end), min(end + 90, latest_end)
+        it.start_time = time(s // 60, s % 60)
+        it.end_time = time(e // 60, e % 60)
+    return start
+
+
+def _resync_day_base_cities(plan, *, from_day: int) -> list[str]:
+    """腿换天后，按腿序重算每天归属哪座城（2026-12-04）。
+
+    盘面口径（与生成端一致，见用户实录 D3 北京→成都 base=成都、D9 重庆→上海
+    base=上海）：**某天 = 当天/之前最后一条跨城腿的到达城**，还没有腿的天 =
+    全程首条腿的出发城。腿被拖到别的天后，旧盘面仍按原样记着城序——腿挪到
+    前一天、原转场日还写着出发城，于是 `_check_base_city_jumps` 报「基准城
+    跳变却无跨城交通」、城市日一致性闸又把当天景点当异城卡搬走，用户手上看到
+    的就是「挪了腿，行程散了」。只重算 from_day 及之后的天，返回披露用的改城
+    记录。"""
+    legs = [
+        (d.day, i)
+        for d in plan.days
+        for i in (d.items or [])
+        if isinstance(i, TransferItem) and not _is_incity_transfer(i)
+    ]
+    if not legs:
+        return []
+    legs.sort(key=lambda t: t[0])
+    notes: list[str] = []
+    for day in plan.days:
+        if day.day < from_day:
+            continue
+        prev: tuple[int, TransferItem] | None = None
+        for day_no, leg in legs:
+            if day_no <= day.day and (prev is None or day_no >= prev[0]):
+                prev = (day_no, leg)
+        want = (prev[1].to_city if prev is not None else legs[0][1].from_city) or ""
+        if not want.strip():
+            continue
+        if _norm_city_key(want) == _norm_city_key(day.base_city):
+            continue
+        notes.append(
+            L(
+                f"第{day.day}天按{want}安排（城际交通换天）",
+                f"Day {day.day} now runs in {want} (the intercity leg moved)",
+            )
+        )
+        day.base_city = want
+    return notes
+
+
+def _transfer_insert_index_by_time(day: DayPlan, leg: TransferItem) -> int:
+    """落点锚认不出时的兜底落位（2026-12-03 用户实报「城际腿挪不到前一
+    天 · 不许重排」）：按腿自身出发时刻插到当天第一条「更晚出发」的卡之
+    前，没有更晚的就殿后。腿是固定窗锚点，位置按时刻落最接近用户预期；
+    无时刻的腿（罕见）直接殿后，交 _fallback_sequence_times 兜。"""
+    items = day.items or []
+    if leg.start_time is None:
+        return len(items)
+    for k, it in enumerate(items):
+        if it is leg:
+            continue
+        st = getattr(it, "start_time", None)
+        if st is not None and st > leg.start_time:
+            return k
+    return len(items)
+
+
 # 班次号识别（2026-11-04 规划页「输入航班号/车次号自动校时」；确定性正则，
 # 不走 LLM——铁律 14 解析期零写权限的反面是这里根本不需要解析）：
 #   车次 = 一个车次字母（G 高铁/D 动车/C 城际/Z 直达/T 特快/K 快速/Y 旅游/
@@ -6315,10 +6456,26 @@ def _meal_city_at(day_plan: DayPlan, at: time | None) -> str:
     transfer 均已落地。
     """
     city = day_plan.base_city
-    for t in sorted(
+    legs = sorted(
         (i for i in day_plan.items if isinstance(i, TransferItem)),
-        key=lambda x: x.seq,
-    ):
+        key=lambda x: x.seq or 0,
+    )
+    # 转场日的 base_city 记的是**当天城市**（生成端口径：D 天=当天/之前最后
+    # 一条跨城腿的到达城，见 _resync_day_base_cities），不等于「醒来在哪」。
+    # 直接从 base_city 起算会把当天上午（还在出发城）的午饭卡标成到达城
+    # （2026-12-04 腿挪前一天实录：第5天上午还在成都杜甫草堂，午饭卡写重庆）。
+    # 有跨城腿的天，醒来城 = 当天首条城际腿的出发城。
+    first_leg = next(
+        (
+            t
+            for t in legs
+            if not _is_incity_transfer(t) and (t.from_city or "").strip()
+        ),
+        None,
+    )
+    if first_leg is not None:
+        city = first_leg.from_city
+    for t in legs:
         end = t.end_time
         if end is None and t.start_time is not None and t.duration_minutes is not None:
             end = _time_of(_minutes_of(t.start_time) + t.duration_minutes)
@@ -6407,6 +6564,7 @@ def _reconcile_transfer_days(
     protect: frozenset[str] = frozenset(),
     tier_by_name: dict[str, int] | None = None,
     user_edit: bool = False,
+    keep_stranded: bool = False,
 ) -> list[str]:
     """Deterministic repair for transfer-day layout conflicts (rule 4).
 
@@ -6418,6 +6576,10 @@ def _reconcile_transfer_days(
     (must-visits) are never dropped — a user-demanded place must not
     vanish silently; the solver fits it around the transfer instead and
     an assumption note tells the user the day is tight.
+
+    ``keep_stranded=True``（用户拖城际腿搬家的路径用，2026-12-03）：挪不动
+    的卡也不删，留在原日只清时刻、交 fallback 重新找空档，并在 notes 里点
+    名——拖一手腿不该顺手吞掉用户当天的景点。
     """
     notes: list[str] = []
     # 景点日始 9 点（2026-10-31 拍板）：离城日上午容量按 9 点起算；
@@ -6563,6 +6725,22 @@ def _reconcile_transfer_days(
                 # Must-visits are never dropped — the user deserves to
                 # know it sits on their departure day.
                 protected_stranded.append(visit.name)
+                continue
+            if keep_stranded:
+                # 用户拖腿搬家时绝不静默吞卡（2026-12-03 用户令「要允许重排，
+                # 包括景点插入删除」）：同城前日挪不动的卡留在原地，只清时刻
+                # 交 fallback 重新找空档，并在回复里点名——用户自己能再拖走。
+                visit.start_time = None
+                visit.end_time = None
+                notes.append(
+                    L(
+                        f"「{visit.name}」与第{day.day}天离城交通时间冲突，"
+                        f"已保留在第{day.day}天，可拖到其它天或改时间",
+                        f'"{visit.name}" clashes with the day-{day.day} '
+                        "outbound transfer; kept on that day — drag it to "
+                        "another day or retime it",
+                    )
+                )
                 continue
             day.items.remove(visit)
             notes.append(
@@ -10764,6 +10942,11 @@ def heal_arrival_light(plan: ItineraryPlan, *, reconcile: bool = True) -> None:
     _ensure_meal_cards(plan, reconcile=reconcile)
     # 补卡后按时刻口径吸收同槽占位（真餐厅漂到本槽 → 撤自由卡）。
     _absorb_free_card_beside_named(plan)
+    # 补出来的餐卡可能排在夜卡之后（2026-12-04 腿挪前一天：晚饭 21:00、
+    # 夜卡却还贴在腿尾 19:30）——夜卡语义是「当天末件收尾后回房」，补卡后
+    # 必须再按末件顺延一次（只后移不回拨，幂等）。只顺夜卡：读路径不做
+    # 孤儿晨卡清理/晨卡回拨，免得动到用户手上的晨卡。
+    reanchor_hotel_nights(plan.days)
 
 
 def _endpoint_day_light_sweep(
@@ -14935,7 +15118,15 @@ def _place_meal_card(
                         _reanchor_meal_to_host(item, host)
                     return t, dur
                 if move and _make_room_for_meal(day, item, t, dur):
-                    return t, dur
+                    # 让位只对**可动观光件**有效：转场 ±90/落地缓冲、酒店卡窗
+                    # 属于硬阻挡，让不动。旧口径让位成功即收位，于是被腿窗
+                    # 挡住的晚饭仍落在 19:00——2026-12-04 用户实报「城际腿拖
+                    # 到前一天晚上」后，晚饭(19:00-20:30)、腿(17:00-19:00)、
+                    # 夜卡(19:30-20:30) 三卡叠在一起、还报缓冲不足。
+                    if not any(
+                        t < be and t + dur > bs for bs, be in (extra_blockers or [])
+                    ):
+                        return t, dur
     return None
 
 
@@ -34987,10 +35178,18 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         target = next((d for d in plan.days if d.day == new_day), None)
         if target is None:
             raise ValueError("day_not_found")
-        if after_item_id is not None and after_item_id not in {
-            i.item_id for i in target.items if isinstance(i, VisitItem)
-        }:
-            raise ValueError("after_not_found")
+        # 落点锚放宽（2026-12-03 用户实报「城际腿挪不到前一天 · 不许重排」）：
+        # 前端落点前一格可能只是**响应副本上的渲染件**（桥卡 leg-bridge-*、
+        # 打车卡 taxi-board-*、回城卡 access-return-*）——这些 id 在真盘面
+        # 里根本不存在；并发编辑也可能刚把锚卡删掉。旧口径一律 422
+        # after_not_found 把整手拖拽打断（线上取证 23:28
+        # items/xfer-d3/move 422）。现降级为「认不出落点 = 落到当天日首」，
+        # 用户顺序仍权威；真落点由前端只认出得手的块保证。锚也可以是交通腿
+        # 行（同日腿序同样可排）——不再只认 VisitItem。
+        if after_item_id is not None and not any(
+            i.item_id == after_item_id for i in target.items
+        ):
+            after_item_id = None
 
         candidate = plan.model_copy(deep=True)
         target = next(d for d in candidate.days if d.day == new_day)
@@ -35868,32 +36067,65 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         if src_day is None:
             raise ValueError("item_not_found")
         dst_day = candidate.days[new_day - 1]
-        after: VisitItem | None = None
+        # 落点锚（2026-12-03 用户实报「城际腿挪不到前一天」根因修复）：
+        # ① 锚不再限定 VisitItem——腿行之间同样可排（同日两条腿换序）；
+        # ② 认不出锚（前端前一格是响应副本渲染件 leg-bridge-/taxi-board-/
+        #    access-return-，或并发编辑刚删了锚卡）不再 422 打断拖拽，
+        #    改按腿自身时刻找落脚位（_transfer_insert_index_by_time）。
+        after = None
         if after_item_id:
             after = next(
-                (
-                    i
-                    for i in (dst_day.items or [])
-                    if isinstance(i, VisitItem) and i.item_id == after_item_id
-                ),
+                (i for i in (dst_day.items or []) if i.item_id == after_item_id),
                 None,
             )
-            if after is None:
-                raise ValueError("after_not_found")
+        src_day_no = src_day.day
         if edited in (src_day.items or []):
             (src_day.items or []).remove(edited)
         if dst_day.items is None:
             dst_day.items = []
-        idx = (dst_day.items.index(after) + 1) if after is not None else 0
+        if after is not None:
+            # 夜卡是「回房休息」语义卡：用户把腿拖到当天最末（夜卡下面）＝
+            # 玩完再走，腿要落在夜卡之前，而不是把夜卡挤到航班之后。
+            if is_hotel_night(after):
+                idx = dst_day.items.index(after)
+            else:
+                idx = dst_day.items.index(after) + 1
+        elif after_item_id:
+            idx = _transfer_insert_index_by_time(dst_day, edited)
+        else:
+            idx = 0
         dst_day.items.insert(idx, edited)
         edited.day = new_day
+        # 落点即时刻（2026-12-04 用户实报「拖到前一天晚上失败」）：拖到当天
+        # 末尾＝当天玩完再走，腿要按前面的卡收尾往后退；只改列表序会让 9 点
+        # 的腿被 fallback 按时刻顶回日首，落点等于白拖。
+        new_start = _retime_transfer_at_drop(dst_day, edited)
+        if new_start is not None:
+            # 腿上时刻一变，同日后面的卡原时刻可能压进腿窗——清掉非钉/非酒店
+            # 卡的时刻交 fallback 在腿窗前后重新落位（与景点搬家同口径）。
+            for it in dst_day.items[idx + 1 :]:
+                if not isinstance(it, VisitItem) or it.pinned:
+                    continue
+                if (it.category or "") in ("food", "hotel"):
+                    continue
+                st = _minutes_of(it.start_time)
+                if st is None:
+                    continue
+                en = _item_end_minutes(it) or st
+                if st < (_item_end_minutes(edited) or new_start) and en > new_start:
+                    it.start_time = None
+                    it.end_time = None
         for d in candidate.days:
             seq = 0
             for it in d.items or []:
                 if isinstance(it, TransferItem):
                     seq += 1
                     it.seq = seq
-        notes = _reconcile_transfer_days(candidate, user_edit=True)
+        notes = _reconcile_transfer_days(candidate, user_edit=True, keep_stranded=True)
+        if src_day_no != new_day:
+            notes.extend(
+                _resync_day_base_cities(candidate, from_day=min(src_day_no, new_day))
+            )
         _fallback_sequence_times(candidate, keep_list_order=True)
         reanchor_hotel_cards(candidate.days)
         report = validate_plan(candidate, poi_hours=[])
@@ -35902,13 +36134,22 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         session.plan = candidate
         src_ref = _find_transfer_item(plan, item_id)
         assert src_ref is not None
+        moved_leg = _find_transfer_item(candidate, item_id)
+        when = ""
+        if moved_leg is not None and moved_leg.start_time is not None and (
+            new_start is not None or moved_leg.day != src_day_no
+        ):
+            when = L(
+                f"，{moved_leg.start_time.strftime('%H:%M')} 出发",
+                f", departing {moved_leg.start_time.strftime('%H:%M')}",
+            )
         summary = ChangeSummary(
             change_summary=[
                 L(
                     f"城际交通 {src_ref.from_city}→{src_ref.to_city} 已移到"
-                    f"第{new_day}天",
+                    f"第{new_day}天{when}",
                     f"Intercity transfer {src_ref.from_city}→{src_ref.to_city} "
-                    f"moved to day {new_day}",
+                    f"moved to day {new_day}{when}",
                 )
             ],
             affected_items_count=1,
@@ -36744,10 +36985,11 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         撤了谁、也能从「想去」chip 拖回来。纯计算 + 库内一次同名查询，零
         LLM。
 
-        422 码：item_not_found / day_not_found / after_not_found /
+        422 码：item_not_found / day_not_found /
         poi_store_unavailable / no_match（库里没有这个点）/
         city_mismatch（拖到别的城市那天）/ duplicate_in_plan（行程里已有
         同名或同体验替代组）/ no_slot（当天连让位都排不出，原行程不动）。
+        落点锚 after_not_found 已取消（2026-12-03）：认不出的锚按日首插入。
         """
         plan = session.plan
         if plan is None:
@@ -36766,10 +37008,14 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         target = next((d for d in plan.days if d.day == new_day), None)
         if target is None:
             raise ValueError("day_not_found")
-        if after_item_id is not None and after_item_id not in {
-            i.item_id for i in target.items if isinstance(i, VisitItem)
-        }:
-            raise ValueError("after_not_found")
+        if after_item_id is not None and not any(
+            i.item_id == after_item_id for i in target.items
+        ):
+            # 落点锚放宽（2026-12-03 与 /move 同口径）：chip 拖进的落点前一格
+            # 常是响应副本渲染件（桥卡/打车卡/回城卡），其 id 不在真盘面；
+            # 旧口径 422 after_not_found 会把「往行程里插景点」整手打断。
+            # 认不出就按「当天日首」落位，插入本身照做。
+            after_item_id = None
         if self._poi_details is None:
             raise ValueError("poi_store_unavailable")
         wanted = (name or "").strip()

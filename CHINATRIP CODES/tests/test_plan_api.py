@@ -1710,6 +1710,56 @@ def test_move_cross_day_to_head():
     assert slots["v2"][0] >= slots["v1"][1]  # 时链单调不重叠
 
 
+def test_move_transfer_leg_to_previous_day_evening_via_api():
+    """2026-12-04 用户实报「城市间交通腿拖到前一天晚上失败」端到端回归：
+    落点=前一天末尾时，腿要退到当天末卡之后（不是被 fallback 按原时刻顶回
+    早上），次日城序随腿改，接口 200 且住宿卡收口不抛错。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    body = start(
+        client, {"cities": ["上海", "杭州"], "days": 2, "preferences": "博物馆"}
+    ).json()
+    sid = body["session_id"]
+    store = client.app.dependency_overrides[get_plan_sessions]()
+    session = store.get(sid, device_id="device-1")
+    session.plan.days[1].items.append(
+        TransferItem(
+            item_id="t-return",
+            day=2,
+            seq=9,
+            mode="flight",
+            from_city="杭州",
+            to_city="上海",
+            start_time=time(17, 0),
+            end_time=time(20, 0),
+            duration_minutes=180,
+        )
+    )
+    day1 = session.plan.days[0]
+    anchor = next(
+        i.item_id
+        for i in reversed(day1.items)
+        if isinstance(i, VisitItem) and (i.category or "") not in ("food", "hotel")
+    )
+    resp = client.post(
+        f"/api/v1/plan/{sid}/items/t-return/move",
+        json={"day": 1, "after_item_id": anchor},
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 200
+    plan = resp.json()["plan"]
+    d1_legs = [
+        it
+        for it in next(d for d in plan["days"] if d["day"] == 1)["items"]
+        if it.get("from_city") and it.get("to_city")
+    ]
+    moved = next(it for it in d1_legs if it["item_id"] == "t-return")
+    assert moved["start_time"] > "12:00:00"  # 退到当天后半场，不是早上
+    assert moved["end_time"] > moved["start_time"]
+    # 腿换天 → 次日醒来城跟着改成到达城
+    assert next(d for d in plan["days"] if d["day"] == 2)["base_city"] == "上海"
+
+
 def test_move_pinned_item_returns_422():
     agent = PlanningAgent(StubAdapter([V0_JSON]))
     client = client_for(agent)
@@ -1763,13 +1813,16 @@ def test_move_guard_chain_400_404_422():
     )
     assert resp.status_code == 422
     assert resp.json() == {"detail": "day_not_found"}
+    # 落点锚放宽（2026-12-03 用户令「要允许重排」）：认不出的 after_item_id
+    # （前端落点前一格是响应副本渲染件桥卡/打车卡，或并发编辑刚删了锚卡）
+    # 不再 422 打断拖拽——降级为「落到当天日首」，用户拖拽照样生效。
     resp = client.post(
         f"/api/v1/plan/{sid}/items/v1/move",
         json={"day": 1, "after_item_id": "v_none"},
         headers=DEVICE_HEADERS,
     )
-    assert resp.status_code == 422
-    assert resp.json() == {"detail": "after_not_found"}
+    assert resp.status_code == 200
+    assert resp.json().get("plan") is not None
 
 
 def test_fallback_sequence_keeps_list_order_then_sorts_by_time():

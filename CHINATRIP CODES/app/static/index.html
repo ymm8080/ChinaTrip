@@ -1684,6 +1684,10 @@ function planAltDrop(evt, box, plan) {
   const kids = Array.prototype.slice.call(to.children);
   let afterId = null;
   for (let k = kids.indexOf(chip) - 1; k >= 0; k--) {
+    // data-synth=1 是只在响应副本出现的渲染件（桥卡/打车卡/回城卡），盘面
+    // 上没有实体——拿它当 after_item_id 会被后端判成认不出的锚
+    // （2026-12-03 用户实报「城际腿挪不到前一天」根因），跳过继续往前找。
+    if (kids[k].getAttribute && kids[k].getAttribute("data-synth") === "1") continue;
     if (kids[k].classList && kids[k].classList.contains("visit-block")) { afterId = kids[k].getAttribute("data-id"); break; }
   }
   chip.remove(); // 克隆件先撤：别在时间轴里留半截假条目
@@ -1717,9 +1721,13 @@ function initPlanDrag(box, plan) {
         // 非 transfer 卡块序仍=visit-block（腿行不参与，既有口径不变）；transfer 行块序=
         // visit-block+transfer-row 全量交错序，origAfter 同口径按全量链取——否则旧 origVisits
         // 过滤把腿行算成 oi=-1→after=null，同日重排会误发/错发 move。
-        const blocks = isTransferRow
+        // data-synth=1（桥卡/打车卡/回城卡）只是响应副本渲染件、盘面无实体：
+        // 从块序里剔除，落点锚永远落在真条目上（2026-12-03 用户实报「城际腿
+        // 挪不到前一天」根因——锚=桥卡 id，后端 422 after_not_found）。
+        const blocks = (isTransferRow
           ? Array.prototype.slice.call(to.children).filter(n => n.classList && (n.classList.contains("visit-block") || n.classList.contains("transfer-row")))
-          : Array.prototype.slice.call(to.querySelectorAll(":scope > .visit-block"));
+          : Array.prototype.slice.call(to.querySelectorAll(":scope > .visit-block")))
+          .filter(n => n.getAttribute("data-synth") !== "1");
         const pos = blocks.indexOf(evt.item);
         const afterId = pos > 0 ? blocks[pos - 1].getAttribute("data-id") : null;
         const newDay = parseInt(to.getAttribute("data-day"), 10);
@@ -2305,6 +2313,11 @@ function planCard(plan) {
         // 合成卡（2026-11-16 独立回城卡）：后端只在响应副本上生成，卡上没有可编辑实体
         const isSynth = !!it.synthetic;
         const isHotelSlot = isNight || isMorning; // ✏️ 走 set-hotel 验证写回
+        // 仅响应副本渲染件（桥卡 leg-bridge-* / 打车卡 taxi-board-* / 回城卡
+        // access-return-*）：盘面上没有这个实体，拖拽落点绝不能拿它当锚
+        // （2026-12-03 用户实报「城际腿挪不到前一天」：锚=桥卡 id，后端
+        // 认不出直接 422 打断整手拖拽）。这类卡也不挂把手。
+        const isRenderOnly = isSynth && !isHotelSlot;
         const isHotelCard = it.category === "hotel"; // R44/R44d：三类酒店卡（入住/夜/晨）——不出 ✏️/📌/🗑；预订外链挪「预订」页
         const isFoodCard = it.category === "food"; // R44c：餐卡（系统餐位+命名餐厅）——右侧不出 ✏️/📌/🗑（🍚 MORE 保留）
         // 🍚 MORE（2026-11-26 用户令「改成〈饭菜的图标〉MORE，点击就直接 CALL 美团APP」）：
@@ -2419,7 +2432,7 @@ function planCard(plan) {
         const navDest = isTaxiCard ? taxiBoardDest(it) : null; // R57：打车卡终点=乘车点（dest 参数）
         const brRow = (isBridgeCard || isTaxiCard) && !trivialLeg(it) ? legRowParts(it, d.items, idx, navDest) : null;
         const spP = legPoint(it); // R41c：站点名=高德导航链接（起点=当前位置，终点=所点站点）
-        const blk = el('<div class="visit-block" data-id="' + esc(it.item_id) + '"' + bridgeAttrs + '><div class="row">' + (handle || timePad) + timeCell + ((isBridgeCard || isTaxiCard) ? '<span class="muted" style="flex:0 1 auto;min-width:0">' + (brRow || esc(I18N.pick(it, "name", "name_en"))) + "</span>" : '<span style="flex:1 1 auto;min-width:170px">' + (isTransferLeg ? esc(I18N.pick(it, "name", "name_en")) : it.category === "hotel" ? '<a class="site-link hotel-link" data-action="hotelbook" data-name="' + esc(it.name) + '" data-name-en="' + esc(it.name_en || "") + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" title="' + I18N.tf("card.hotel.rsv.title", "点酒店名 → 预订页（Trip / Booking / Agoda 三家比价）") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>" : '<a class="site-link" data-action="brief" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" data-hours="' + esc(it.opening_hours || "") + (spP ? '" data-lon="' + spP.lon + '" data-lat="' + spP.lat : "") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>") + I18N.tf("card.paren.pre","（") + esc(I18N.city(it.city)) + I18N.tf("card.paren.suf","）") + (isNight ? hotelStayLabel(plan, it) : isMorning ? "" : (it.duration_minutes || 0) + I18N.t("card.minutes")) + tail + "</span>") + altChips + "</div></div>");
+        const blk = el('<div class="visit-block" data-id="' + esc(it.item_id) + '"' + (isRenderOnly ? ' data-synth="1"' : "") + bridgeAttrs + '><div class="row">' + (handle || timePad) + timeCell + ((isBridgeCard || isTaxiCard) ? '<span class="muted" style="flex:0 1 auto;min-width:0">' + (brRow || esc(I18N.pick(it, "name", "name_en"))) + "</span>" : '<span style="flex:1 1 auto;min-width:170px">' + (isTransferLeg ? esc(I18N.pick(it, "name", "name_en")) : it.category === "hotel" ? '<a class="site-link hotel-link" data-action="hotelbook" data-name="' + esc(it.name) + '" data-name-en="' + esc(it.name_en || "") + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" title="' + I18N.tf("card.hotel.rsv.title", "点酒店名 → 预订页（Trip / Booking / Agoda 三家比价）") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>" : '<a class="site-link" data-action="brief" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" data-hours="' + esc(it.opening_hours || "") + (spP ? '" data-lon="' + spP.lon + '" data-lat="' + spP.lat : "") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>") + I18N.tf("card.paren.pre","（") + esc(I18N.city(it.city)) + I18N.tf("card.paren.suf","）") + (isNight ? hotelStayLabel(plan, it) : isMorning ? "" : (it.duration_minutes || 0) + I18N.t("card.minutes")) + tail + "</span>") + altChips + "</div></div>");
         // 同街族并卡（2026-11-07 拍板「同街族合成一卡，时长取最大」）：
         // 子站折在主卡名下只读展示（删除/换点作用于整卡），主卡时长已
         // 是族内最长一站，不再叠加。二拍（并卡不消失案）：每子站独立
