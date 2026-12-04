@@ -1,0 +1,18 @@
+
+=== 北京5天/40池 | 候选=40 ===
+tier=4.0  wall= 36.34s status=FEASIBLE  items= 19 sights= 19 unplaced=  0 objs[coverage=0, preference=2530]
+tier=2.0  wall= 18.18s status=FEASIBLE  items= 19 sights= 19 unplaced=  0 objs[coverage=0, preference=2498]
+tier=1.0  wall=  7.99s status=FEASIBLE  items= 18 sights= 18 unplaced=  0 objs[coverage=0, preference=2354]
+tier=0.5  wall=  4.82s status=FEASIBLE  items= 14 sights= 14 unplaced=  0 objs[coverage=0, preference=1565]
+
+=== 上海5天/20池 | 候选=20 ===
+tier=4.0  wall= 34.01s status=FEASIBLE  items= 18 sights= 18 unplaced=  0 objs[coverage=0, preference=2382]
+tier=2.0  wall= 17.65s status=FEASIBLE  items= 17 sights= 17 unplaced=  0 objs[coverage=0, preference=2336]
+tier=1.0  wall= 11.25s status=FEASIBLE  items= 17 sights= 17 unplaced=  0 objs[coverage=0, preference=2336]
+tier=0.5  wall=  5.67s status=FEASIBLE  items= 17 sights= 17 unplaced=  0 objs[coverage=0, preference=2292]
+
+=== 双城5天/40池 | 候选=40 ===
+tier=4.0  wall= 31.54s status=FEASIBLE  items= 18 sights= 18 unplaced=  0 objs[coverage=0, preference=2390]
+tier=2.0  wall= 16.10s status=FEASIBLE  items= 18 sights= 18 unplaced=  0 objs[coverage=0, preference=2388]
+tier=1.0  wall=  8.34s status=FEASIBLE  items= 18 sights= 18 unplaced=  0 objs[coverage=0, preference=2376]
+tier=0.5  wall=  4.41s status=FEASIBLE  items= 17 sights= 17 unplaced=  0 objs[coverage=0, preference=2282]
