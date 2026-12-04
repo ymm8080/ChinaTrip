@@ -301,6 +301,43 @@ def test_route_blocks_refuse_closed_route_with_origin_stay():
     assert chunked._route_blocks(snap) is None
 
 
+def test_solve_prepared_abandons_wall_capped_block_without_placement(monkeypatch):
+    """墙帽截断 + 整块没落点 = 残缺块：不承接，回落原盘。
+
+    R83 的失灵形态：机器忙时墙帽先于 dtime 触发，块 1 的 FEASIBLE 只剩食宿
+    行、景点一个没排上；合并后仍「严格更优」于全空原盘，于是被当成增益服务，
+    用户拿到「分 2 段重解」却有四天没内容。增益路径只接完整块。
+    """
+    cands = [_cand(i, "西安市") for i in range(6)] + [
+        _cand(100 + i, "杭州") for i in range(6)
+    ]
+    snap = _snapshot(days=8, cities=("北京", "西安市", "杭州"), candidates=cands)
+    prepared, _forced = chunked._prepare_blocks(snap, chunked._route_blocks(snap))
+    assert [b.city for b, _sub in prepared] == ["西安市", "杭州"]
+
+    from app.services.trip_solver.model import solve as solve_mod
+
+    def capped(items):
+        def fake(enriched, budget_s=0.0, tier_det=None, tier2_det=None):
+            return SimpleNamespace(
+                status="FEASIBLE",
+                items=tuple(items),
+                wall_capped=True,
+                wall_ms=45000,
+            )
+
+        return fake
+
+    only_lodging = [SimpleNamespace(cid="h1", category="hotel", day=1)]
+    monkeypatch.setattr(solve_mod, "solve_snapshot", capped(only_lodging))
+    assert chunked._solve_prepared(prepared, 3.0) is None
+
+    # 同样被墙帽截断、但确实排上了景点：仍算有效块，照常承接。
+    placed = [SimpleNamespace(cid="x1", category="sight", day=1)]
+    monkeypatch.setattr(solve_mod, "solve_snapshot", capped(placed))
+    assert len(chunked._solve_prepared(prepared, 3.0) or ()) == 2
+
+
 def test_block_budget_keeps_total_within_two_single_raises():
     assert chunked._block_budget(2, 3.0) == 45.0
     assert chunked._block_budget(3, 3.0) == 30.0
