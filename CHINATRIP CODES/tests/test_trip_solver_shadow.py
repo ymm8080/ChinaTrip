@@ -10,11 +10,17 @@ detected, and the model engine must come back clean.
 
 from __future__ import annotations
 
+import re
+
 from app.services.trip_solver.inputs.enrich import enrich
 from app.services.trip_solver.model.solve import solve_snapshot
 from app.services.trip_solver.shadow.asserts import AssertContext, evaluate
-from app.services.trip_solver.shadow.compare import shadow_compare
-from app.services.trip_solver.shadow.corpus import load_corpus, load_scenario
+from app.services.trip_solver.shadow.compare import _run_model, shadow_compare
+from app.services.trip_solver.shadow.corpus import (
+    default_corpus_dir,
+    load_corpus,
+    load_scenario,
+)
 from app.services.trip_solver.shadow.metrics import acceptance_metrics
 from app.services.trip_solver.shadow.views import (
     CardView,
@@ -52,10 +58,12 @@ V2_STEMS = (
     "g11_trip_scale",
     "g12_closed_weekday",
     "g13_twin_content_dup",
+    "g14_city_days_windows",
+    "g15_food_must_meal_card",
 )
 
 
-def test_corpus_v2_loads_thirteen():
+def test_corpus_v2_loads_all():
     from app.services.trip_solver.types import validate_snapshot
 
     scenarios = load_corpus()
@@ -63,7 +71,7 @@ def test_corpus_v2_loads_thirteen():
     assert "g01" in names
     for stem in V2_STEMS:
         assert stem in names, names
-    assert len(scenarios) == 13  # M9 floor is 12
+    assert len(scenarios) == 15  # M9 floor is 12
     for s in scenarios:
         assert validate_snapshot(s.snapshot) == [], s.name
         assert s.expect, s.name
@@ -491,7 +499,8 @@ def test_no_entry_cap_breach_breach_and_skip():
     snapshot = _mini_snapshot()
     enriched = enrich(snapshot)
     cap, reason = enriched.caps["c2"]
-    assert cap == 930 and reason == "big-site"  # tower capped at 15:30
+    # R12-H23：大点入场闸 16:00
+    assert cap == 960 and reason == "big-site"
 
     breacher = CardView(
         name="上海中心大厦上海之巅观光厅",
@@ -625,7 +634,14 @@ def test_acceptance_metrics_verdict_and_gates():
     assert gates["determinism_rate"]["pass"] is True
     assert gates["not_worse_vs_recording"]["pass"] is True
     assert gates["legacy_no_solution_disclosures"]["pass"] is True
-    assert gates["plan_score_delta"]["pass"] is None  # pending P1-D/P1-F
+    # P2-B final: both F-62 gates are EVALUATED (no longer pending)
+    psd = gates["plan_score_delta"]
+    # R5: 12/12 within −2% — the burn-down is complete (violations 0,
+    # remote-day anchor strand exemption, morning/colocate mirrors)
+    assert psd["pass"] is True
+    assert re.match(r"\d+/\d+ scored within", str(psd["value"]))
+    parity = gates["parity_domains_14"]
+    assert parity["value"] == "14/14" and parity["pass"] is True  # P4 landed
     assert metrics["verdict"]["mode"] == "shadow-instrument+legacy-replay (P2-B)"
     assert metrics["verdict"]["switch_ready"] is False
     side = metrics["legacy_side"]
@@ -838,3 +854,16 @@ def test_corpus_v2_builder_matches_disk():
     for name, fixture in built.items():
         on_disk = json.load(open(os.path.join(golden_dir, name), encoding="utf-8"))
         assert on_disk == fixture, name
+
+
+def test_determinism_load_immune_when_wall_capped(monkeypatch):
+    """R13g（2026-11-20）：墙帽截断的实预算双跑（=负载形态）改判无墙压
+    对照对——确定性不再被机器负载误报（实锤：影子 CLI 与全量套件并发
+    跑 g01/g11 双红，隔离复跑全确定；0.2s 预算强制每层墙帽触发）。"""
+    import os
+
+    monkeypatch.setenv("TRIP_SOLVER", "cpsat")
+    scenario = load_scenario(os.path.join(default_corpus_dir(), "g01.json"))
+    first, _second, deterministic = _run_model(scenario, 0.2)
+    assert first.view.wall_capped is True  # 墙帽确实触发（污染路径）
+    assert deterministic is True  # 无墙压对照对判——负载免疫

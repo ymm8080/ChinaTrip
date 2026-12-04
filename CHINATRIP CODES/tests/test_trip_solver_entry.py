@@ -71,10 +71,15 @@ def _g02_snapshot() -> FactSnapshot:
 
 
 def test_flag_resolution_default_env_and_invalid():
-    assert entry.engine_flag({}) == ENGINE_LEGACY
+    # R29（2026-11-24 用户令「ALWAYS USE CP-SAT」）：缺省引擎改为 CP-SAT；
+    # 旧断言「缺省=legacy」是被用户令取代的行为，显式回滚仍可 ENV=legacy。
+    assert entry.engine_flag({}) == ENGINE_CPSAT
+    assert entry.engine_flag({ENV_FLAG: "legacy"}) == ENGINE_LEGACY
     assert entry.engine_flag({ENV_FLAG: "cpsat"}) == ENGINE_CPSAT
     assert entry.engine_flag({ENV_FLAG: "SHADOW"}) == ENGINE_SHADOW
-    assert entry.engine_flag({ENV_FLAG: "bogus"}) == ENGINE_LEGACY  # typo degrades
+    assert (
+        entry.engine_flag({ENV_FLAG: "bogus"}) == ENGINE_CPSAT
+    )  # typo degrades to default
     assert entry.engine_flag({ENV_FLAG: " cpsat "}) == ENGINE_CPSAT
 
 
@@ -243,3 +248,104 @@ def test_telemetry_record_shape_p1e_fields():
     assert record["slack_level"] == 0
     assert record["n_vars"] is None and record["n_cons"] is None
     assert isinstance(record["solver_version"], str) and record["solver_version"]
+
+
+# --- 二期形状闸（2026-11-18）：纯表单开局才走模型引擎 ------------------------
+
+
+def test_seam_plain_shape_gates_unsupported_start_shapes():
+    from app.services.trip_solver.entry import seam_plain_shape
+
+    base = dict(
+        brief=None,
+        images=None,
+        arrival_date=None,
+        departure_date=None,
+        start_date="2026-11-20",
+        days=3,
+        cities=["上海"],
+    )
+    # R8（2026-11-18 全量切）：映射类字段（城际方式/override/行前卡
+    # 标志）由 api 缝折算透传，形状闸不再拦——这里只验形状本身。
+    assert seam_plain_shape(**base) is True
+    assert seam_plain_shape(**{**base, "arrival_date": "2026-11-20"}) is True
+    assert seam_plain_shape(**{**base, "departure_date": "2026-11-22"}) is True
+    assert seam_plain_shape(**{**base, "start_date": None}) is True
+    assert (
+        seam_plain_shape(**{**base, "start_date": None, "arrival_date": "2026-11-25"})
+        is True
+    )
+    # R60（2026-11-29 用户令「EVERYTHING SHOULD GO TO CP-SAT」）：
+    # 读点/带图确认轮在上游 api 层完成，生成阶段 brief/带图不再分流
+    # legacy；R9-2：中途转移日已由 arrival_day/departure_day 建模
+    # （C-05 地板/顶盖挪日），端点闸拆除——非端点行前日期照常放行
+    assert seam_plain_shape(**{**base, "brief": "想去杭州三天"}) is True
+    assert seam_plain_shape(**{**base, "brief": "  "}) is True
+    assert seam_plain_shape(**{**base, "images": ["x"]}) is True
+    assert seam_plain_shape(**{**base, "arrival_date": "2026-11-21"}) is True
+    assert seam_plain_shape(**{**base, "departure_date": "2026-11-21"}) is True
+    # 缺天数/缺城市（追问轮形态）→ legacy
+    assert seam_plain_shape(**{**base, "days": 0}) is False
+    assert seam_plain_shape(**{**base, "cities": None}) is False
+    assert seam_plain_shape(**{**base, "cities": []}) is False
+
+
+# --- R8 二期重解（偏好重排换引擎）-------------------------------------------
+
+
+def test_replan_seam_shape_guards():
+    from types import SimpleNamespace
+
+    from app.services.trip_solver.entry import replan_seam_shape
+
+    base = dict(
+        city_days={},
+        created_sites=[],
+        site_kinds={},
+        must_visits=["外滩"],
+        cities=["上海"],
+        days=2,
+    )
+    assert replan_seam_shape(SimpleNamespace(**base)) is True
+    # R8-S2：分城天数已由 C-17 承载 → 换道（不再留 legacy）
+    assert (
+        replan_seam_shape(SimpleNamespace(**{**base, "city_days": {"杭州": 1}})) is True
+    )
+    # R9-1（2026-11-19 拍板「复杂开局也走 CP-SAT」）：自造点折 musts 由
+    # 快照绑定链骨架兜底（B-01 缝不吞点）→ 放行
+    assert (
+        replan_seam_shape(SimpleNamespace(**{**base, "created_sites": ["自造点"]}))
+        is True
+    )
+    # R8-S2b：餐类必去已由 C-09 any-槽承载 → 换道
+    assert (
+        replan_seam_shape(
+            SimpleNamespace(
+                **{
+                    **base,
+                    "site_kinds": {"福和慧": "food"},
+                    "must_visits": ["福和慧"],
+                }
+            )
+        )
+        is True
+    )
+    assert replan_seam_shape(SimpleNamespace(**{**base, "cities": []})) is False
+    assert replan_seam_shape(SimpleNamespace(**{**base, "days": 0})) is False
+    # 2026-11-22 起始城停留拆闸：origin_days 语义已进引擎（C-17 shift 窗
+    # + 到达端点右移 k+1）→ 放行（此前此形状被闸死回落 legacy）
+    assert replan_seam_shape(SimpleNamespace(**{**base, "origin_days": 2})) is True
+
+
+def test_seam_attempted_contextvar_roundtrip():
+    from app.services.trip_solver.entry import (
+        reset_seam_attempted,
+        seam_attempted,
+        set_seam_attempted,
+    )
+
+    assert seam_attempted() is False
+    token = set_seam_attempted()
+    assert seam_attempted() is True
+    reset_seam_attempted(token)
+    assert seam_attempted() is False

@@ -4,11 +4,12 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
 from app.api.amap import router as amap_router
+from app.api.app_ready import router as app_ready_router
 from app.api.asr import router as asr_router
 from app.api.auth import router as auth_router
 from app.api.backfill import router as backfill_router
@@ -99,6 +100,25 @@ async def _lifespan(_app: FastAPI):
         worker_task.cancel()
 
 
+class _RevalidatedStaticFiles(StaticFiles):
+    """H5 静态文件一律 ``Cache-Control: no-cache``（R57c，2026-11-29）。
+
+    此前响应只有 ETag/Last-Modified、没有 Cache-Control，浏览器按启发式
+    新鲜度复用旧副本：发布后首开会出现「新 index.html + 旧 i18n.js」的
+    中英混版，并行开发期间还命中过写盘中途的残缺快照（整段脚本不执行）。
+    no-cache=每次带 If-None-Match / If-Modified-Since 协商：没变走 304
+    （照样快），变了立刻拿到新文件；Service Worker 的预缓存同样受益。
+    只作用于 /h5/ 静态目录，不动 API 响应。（与并行会话主树暂存实现同形）
+    """
+
+    def file_response(
+        self, full_path, stat_result, scope, status_code: int = 200
+    ) -> Response:
+        resp = super().file_response(full_path, stat_result, scope, status_code)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     # settings.log_level existed but was never applied — the root
@@ -152,11 +172,16 @@ def create_app() -> FastAPI:
     app.include_router(payments_router)
     app.include_router(call_router)
     app.include_router(travelers_router)
+    app.include_router(app_ready_router)
     app.include_router(tasks_router)
     app.include_router(metrics_router)
 
     static_dir = Path(__file__).resolve().parent / "static"
-    app.mount("/h5", StaticFiles(directory=static_dir, html=True), name="h5")
+    app.mount(
+        "/h5",
+        _RevalidatedStaticFiles(directory=static_dir, html=True),
+        name="h5",
+    )
     return app
 
 

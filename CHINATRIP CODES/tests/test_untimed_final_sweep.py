@@ -359,9 +359,9 @@ def test_finalize_retries_moved_stray_on_other_city_days():
         duration_minutes=240,
         location=xy,
     )
-    # day1 到达日：落地地板 14:30 + 武侯祠占 14:30-16:00 → 240min 大块
-    # 越大点 15:30 带无档；day2 结构可行（3 件）但傍晚演出钉死、fallback
-    # 排不出；day3 只有一件 → rehome 挪 day2 仍无时刻，回头重试落 day3。
+    # R12-H23 后口径：大点带 16:00+30 弹性=16:30——武侯祠推到 15:00-
+    # 16:30，240min 大块最早 17:00 开场 > 16:30 无档；day2 结构可行
+    # （3 件）但傍晚演出钉死；day3 只有一件 → 回头重试落 day3。
     day1 = DayPlan(
         day=1,
         base_city="成都",
@@ -376,7 +376,7 @@ def test_finalize_retries_moved_stray_on_other_city_days():
                 start_time=_t(8, 0),
                 end_time=_t(12, 0),
             ),
-            _mk("武侯祠", 1, 90, 14),
+            _mk("武侯祠", 1, 90, 15),
             big,
         ],
     )
@@ -1031,14 +1031,51 @@ def _stay_violator_on_return_day(curated: bool = False) -> ItineraryPlan:
     )
 
 
-def test_rescue_removes_unplaceable_endpoint_stay_violator():
-    """11-13 第三拍：违例必去全候选日（端点日不作宿主——双向同闸）结
-    构性排不下=移除出行程落 plan.unplaced（想去 chip），绝不留违例卡
-    在到达/离城日，也不得「孤窗兜底」搬进另一侧端点日；披露加回路径。"""
+def test_rescue_keeps_endpoint_must_compressed_when_others_full():
+    """R57 压缩收口（2026-11-29 用户拍板「故宫/长城最重要，优先级最高」）：
+    违例必去全候选日结构性排不下时，先试同天压缩档（营业窗内逐级收缩时长），
+    落得下就保留+披露——不再直接移除（旧 11-13 第三拍口径对必去让位）。
+    物理不可行才走移除，见 test_rescue_removes_unplaceable_endpoint_stay_violator。"""
     plan = _stay_violator_on_return_day()
     agent = PlanningAgent.__new__(PlanningAgent)
     agent._wish_bindings = {}
     agent._solve = _greedy_solve(max_minutes=400)  # type: ignore[method-assign]
+    out, notes = agent._must_visit_crossday_rescue(plan, protect={"离城日大点"})
+    kept = next((i for d in out.days for i in d.items if i.item_id == "must-d3"), None)
+    assert kept is not None and kept.day == 3 and kept.start_time is not None, (
+        "压缩档落得下时必去保留在端点日原天"
+    )
+    assert (kept.duration_minutes or 180) < 180, "保留档必须是压缩档"
+    assert any("压缩为约" in n for n in notes), "压缩保留必留披露"
+    assert all(u.name != "离城日大点" for u in out.unplaced)
+
+
+def test_rescue_keeps_curated_stay_violator_compressed_when_unplaceable():
+    """curated 卡永不删（第三拍保留口径）；R57 起保留形态升级为压缩档：
+    营业窗内收缩时长落位+披露，不再依赖「无时刻暂保留」灰态。"""
+    plan = _stay_violator_on_return_day(curated=True)
+    agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
+    agent._solve = _greedy_solve(max_minutes=400)  # type: ignore[method-assign]
+    out, notes = agent._must_visit_crossday_rescue(plan, protect={"离城日大点"})
+    must = next(i for d in out.days for i in d.items if i.item_id == "must-d3")
+    assert must.day == 3 and must.start_time is not None, "curated 压缩保留原天"
+    assert (must.duration_minutes or 180) < 180, "保留档必须是压缩档"
+    assert any("压缩为约" in n for n in notes), "压缩保留必留披露"
+    assert all(u.name != "离城日大点" for u in out.unplaced)
+
+
+def test_rescue_removes_unplaceable_endpoint_stay_violator(monkeypatch):
+    """11-13 第三拍（R57 修订）：违例必去全候选日结构性排不下且端点日
+    压缩档也物理落不下（CP 不可行、兜底无档）=移除出行程落 plan.unplaced
+    （想去 chip），绝不留违例卡在到达/离城日；披露加回路径。"""
+    plan = _stay_violator_on_return_day()
+    agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
+    agent._solve = lambda *a, **kw: None  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        "app.services.agent.plan._fallback_sequence_times", lambda p: None
+    )
     out, notes = agent._must_visit_crossday_rescue(plan, protect={"离城日大点"})
     assert all(
         not (isinstance(i, VisitItem) and i.item_id == "must-d3")
@@ -1048,23 +1085,9 @@ def test_rescue_removes_unplaceable_endpoint_stay_violator():
     chip = next((u for u in out.unplaced if u.name == "离城日大点"), None)
     assert chip is not None and chip.reason == "endpoint_stay"
     assert any("已从行程移除" in n for n in notes), "移除必留披露+加回路径"
-    assert not any("超出端点日轻量口径" in n for n in notes), (
+    assert not any("已救生改排" in n for n in notes), (
         "未采纳不得留「已救生改排」式挪卡披露"
     )
-
-
-def test_rescue_keeps_curated_stay_violator_when_unplaceable():
-    """curated 卡永不删：违例必去无宿主同样保留原天+披露（第三拍移除
-    只适用于非 curated 卡）。"""
-    plan = _stay_violator_on_return_day(curated=True)
-    agent = PlanningAgent.__new__(PlanningAgent)
-    agent._wish_bindings = {}
-    agent._solve = _greedy_solve(max_minutes=400)  # type: ignore[method-assign]
-    out, notes = agent._must_visit_crossday_rescue(plan, protect={"离城日大点"})
-    must = next(i for d in out.days for i in d.items if i.item_id == "must-d3")
-    assert must.day == 3 and must.start_time == _t(9, 0), "curated 保留原天原档"
-    assert any("暂保留" in n for n in notes), "保留必留披露"
-    assert all(u.name != "离城日大点" for u in out.unplaced)
 
 
 def test_rescue_stay_bad_gate_ignores_normal_day():

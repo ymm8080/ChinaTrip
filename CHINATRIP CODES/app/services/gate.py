@@ -36,9 +36,12 @@ _RULE_PLACE_VISIT = re.compile(
     r"(?:请|麻烦)?(?:帮我)?(?:我)?(?:想|要|打算|计划|准备)?"
     r"(?:去|到|参观|游览|逛逛|逛|打卡|吃|尝尝|住|入住)"
 )
+# 2026-12-03：补 add/include 动词（与 wish_fast._EN_ADD 同口径）——
+# 「ADD 慕田峪长城」这类英文单点加心愿不再落 Flash 分类器（配额死时
+# 空一次调用；活着时可能误判 slow 道变「后台重排」假受理）。
 _RULE_PLACE_VISIT_EN = re.compile(
     r"^(?:please\s+)?(?:i\s+(?:want|would\s+like|'d\s+like)\s+to\s+"
-    r"(?:go\s+to|visit|see)|(?:go\s+to|visit))\s+\S",
+    r"(?:go\s+to|visit|see|add|include)|(?:go\s+to|visit|add|include))\s+\S",
     re.IGNORECASE,
 )
 

@@ -25,6 +25,7 @@ HOTEL. 加酒店卡」）：前一晚住店（当天有 hotel-night 卡）的次
 
 from datetime import time
 
+from app.services.itinerary.legs import OUTBOUND_CARD_PREFIX
 from app.services.itinerary.models import (
     HOTEL_SETTLE_MINUTES,
     INTERCITY_BUFFER_MINUTES,
@@ -37,6 +38,12 @@ from app.services.itinerary.models import (
 from app.services.itinerary.rules import (
     morning_departure_anchor,
     travel_gap_needed,
+)
+from app.services.itinerary.stay_city import (
+    apply_stay_cities,
+    is_intercity_transfer,
+    last_stop,
+    stay_city,
 )
 from app.services.lang_ctx import L
 from app.services.restaurants import is_dinner_placeholder, is_lunch_placeholder
@@ -212,9 +219,10 @@ def attach_hotel_nights(day_plans: list[DayPlan]) -> list[str]:
     （末件为离程 transfer 的回家日不插，同入住卡「末段回家不插」口径）；
     幂等：已有夜卡的天不重复插。卡不带 poi/坐标/地址——回填与小时链按
     is_hotel_night 跳过（同入住卡口径，防「搜『回酒店』烧配额」）；手输
-    酒店名经 set-hotel 端点验证后写回名称+地址+坐标。城取当天最后一个
-    观光件的城（晚间换城日夜宿新城），夕发朝至末件取到达城，无观光件
-    回落醒来城。仅初次排程插入；编辑/修复路径不复活已删卡。
+    酒店名经 set-hotel 端点验证后写回名称+地址+坐标。城=当天**实际睡在
+    哪儿**（`itinerary.stay_city`：末段城际腿到达城优先，回落到时刻最晚的
+    落脚点，再回落醒来城）——跨城日的夜卡恒落在到达城，不落出发城。
+    仅初次排程插入；编辑/修复路径不复活已删卡。
     """
     inserted_days: list[int] = []
     for dp in day_plans:
@@ -222,25 +230,24 @@ def attach_hotel_nights(day_plans: list[DayPlan]) -> list[str]:
             continue
         # 末件=离程 transfer（到达城不再是任何更晚日子的宿城）：当晚在途/
         # 到家，不插夜卡（同入住卡「末段回家不插」口径）；反之夕发朝至
-        # 落在宿城，则夜宿到达城（city 覆写为 to_city）。
-        arr_city: str | None = None
-        last = dp.items[-1] if dp.items else None
-        if isinstance(last, TransferItem):
-            to_key = _city_key(last.to_city)
-            arrives_stay = bool(to_key) and any(
-                later.day > dp.day and _city_key(later.base_city) == to_key
-                for later in day_plans
-            )
-            if not arrives_stay:
+        # 落在宿城，则夜宿到达城。
+        # 2026-11-22（用户实录「第四天西安→北京，酒店应该住北京，测试显示
+        # 西安」）：末件按**时链**取（`last_stop` = 结束时刻最晚的非酒店落脚
+        # 点），不再读 `items[-1]`——列表顺序是排程相位的副作用，跨城日能吃
+        # 到出发城的卡；宿城口径统一走 `itinerary.stay_city`（末段到达城优先，
+        # 离程腿不算落脚）。
+        stay_scope = {
+            _city_key(later.base_city)
+            for later in day_plans
+            if later.day > dp.day and _city_key(later.base_city)
+        }
+        last = last_stop(dp.items)
+        if is_intercity_transfer(last):
+            to_key = _city_key(getattr(last, "to_city", None))
+            if not to_key or to_key not in stay_scope:
                 continue
-            arr_city = (last.to_city or "").strip()
-        city = dp.base_city
-        for item in dp.items:
-            if isinstance(item, VisitItem) and item.city:
-                city = item.city
+        city = stay_city(dp.items, dp.base_city, stay_cities=stay_scope or None)
         last_end = _last_timed_end_minutes(dp)
-        if arr_city:
-            city = arr_city
         s, e = _night_window(last_end)
         dp.items.append(
             VisitItem(
@@ -701,6 +708,51 @@ def attach_hotel_mornings(day_plans: list[DayPlan]) -> list[str]:
     ]
 
 
+def sync_stay_cities(day_plans: list[DayPlan]) -> int:
+    """交付边界保险闸：夜卡/晨卡城市拨回「实际睡哪儿」（2026-11-22 用户实录
+    「第四天西安→北京，酒店应该住北京，测试显示西安。第五天早上也是从北京
+    酒店出发，测试结果是从西安酒店出发」）。
+
+    引擎缝物化的酒店卡在排程期就落了城（当日多数城，跨城日=出发城），
+    `attach_hotel_nights` 因「已有夜卡」幂等跳过、改不到它；本闸在夜卡/晨卡
+    都落定后统一收口：夜卡城=当天晚宿城，晨卡城=前一晚夜卡城。只改占位卡
+    （无 poi/地址/坐标）；用户手输验证过的真实酒店一律不动。返回改写卡数，
+    幂等（干净盘面 0）。
+
+    2026-11-22 二拍（用户「D5 晨卡时刻仍是 05:15（慕田峪远郊锚，reanchor 只
+    回拨不后移）」）：城一变，晨卡上的**时刻**就是旧城算出来的——05:15 =
+    「08:30 班车 − 西安酒店→前门打车 195 分」。换城后 reanchor 只回拨不后移，
+    这张早于日始的卡再也回不到 08:30，只能一直挂着 05:15。故拨正城市的晨卡
+    同步把时刻复位到日始窗口（08:30-09:00），当天再走一次 reanchor：需要更早
+    离店（班次锚）由它回拨，不需要就停在日始。
+    """
+    before = {
+        m.item_id: m.city
+        for dp in day_plans
+        for m in dp.items
+        if is_hotel_morning(m) and _hotel_placeholder(m)
+    }
+    fixed = apply_stay_cities(day_plans)
+    if not fixed:
+        return fixed
+    for dp in day_plans:
+        card = _morning_card_of(dp)
+        if card is None or card.item_id not in before:
+            continue
+        if (card.city or "").strip() == (before[card.item_id] or "").strip():
+            continue
+        # 城变了=旧时刻作废：先复位日始窗口，再让当天 reanchor 按班次锚回拨。
+        card.start_time = time(
+            HOTEL_MORNING_EARLIEST_MINUTES // 60, HOTEL_MORNING_EARLIEST_MINUTES % 60
+        )
+        card.end_time = time(
+            HOTEL_MORNING_READY_MINUTES // 60, HOTEL_MORNING_READY_MINUTES % 60
+        )
+        card.duration_minutes = HOTEL_MORNING_MINUTES
+        reanchor_hotel_mornings([dp])
+    return fixed
+
+
 def _day_with(day_plans: list[DayPlan], day: int) -> DayPlan | None:
     return next((dp for dp in day_plans if dp.day == day), None)
 
@@ -744,6 +796,86 @@ def sync_hotel_pair(
     return pair
 
 
+def _morning_window_exact(dp: DayPlan) -> bool:
+    """当天晨窗是否「唯一解」——离店时刻不由用户偏好决定（2026-11-22）。
+
+    首件是城际/班车转场件，或当天本来就是空天：离店要么贴着班次倒推
+    （铁律 4 的缓冲），要么就是日始 08:30，没有「我想更早」的余地。
+    """
+    first = _first_timed_item(dp, skip_placeholders=True)
+    return first is None or isinstance(first, TransferItem)
+
+
+def _day_has_live_early_anchor(dp: DayPlan) -> bool:
+    """当天是否还有「撑得住日始（08:30）前离店」的活锚。
+
+    晨卡早于日始只在两类情况下成立：首件是转场件（离港值机缓冲）、或
+    当天有早于 09:00 的官方场次（升旗 fixed_sessions——07:27 旗 →
+    06:27 离店是设计内正确）。点选过班次 / 引擎接驳卡在场的天一律视为
+    有锚（点选值是用户权威，残值复位不碰）。
+    """
+    first = _first_timed_item(dp, skip_placeholders=True)
+    if first is None or isinstance(first, TransferItem):
+        return True
+    for it in dp.items:
+        if getattr(it, "access_chosen_depart", None) or getattr(
+            it, "access_chosen_return", None
+        ):
+            return True
+        if str(getattr(it, "item_id", "") or "").startswith(OUTBOUND_CARD_PREFIX):
+            return True
+        sessions = getattr(it, "fixed_sessions", None)
+        if sessions:
+            try:
+                earliest = min(_minutes_of(t) for t in sessions)
+            except Exception:  # noqa: BLE001 — 场次脏值=保守当有锚
+                return True
+            if earliest - HOTEL_MORNING_GAP_MINUTES < HOTEL_MORNING_EARLIEST_MINUTES:
+                return True
+    return False
+
+
+def _stale_early_morning(card: VisitItem, dp: DayPlan, cur_end: int, end: int) -> bool:
+    """晨卡（占位或已验证）上「早于日始、又没有锚撑着」的时刻 = 旧锚残值，允许后移。
+
+    2026-11-22 用户实录「D5 晨卡时刻仍是 05:15（慕田峪远郊锚，reanchor 只
+    回拨不后移）」：05:15 = 「08:30 班车 − 西安酒店→前门打车 195 分」，是按
+    **错城**算出来的离店时刻。城被拨正的那天由 `sync_stay_cities` 复位时刻，
+    这里先兜「窗唯一」的天（首件是城际/班车转场件、或空天）：那种天离店
+    没有偏好的余地，早于日始的占位卡只能是旧锚残值。
+
+    2026-11-30 续（用户实录「DAY7 首站故宫，酒店出发 06:27」）：景点日也
+    兜——06:27 = 「07:27 升旗 − 30 − 30」，升旗卡被移除后首站变故宫
+    09:00，残值永挂（06:57 出发 + 33 分车程 = 07:30 到场空等 90 分钟）。
+    景点日放行过用户权威三闸 + 活锚检查（`_day_has_live_early_anchor`）：
+      ① 占位卡或已验证酒店卡皆放行（2026-11-30 二拍 用户拍板：残值时刻
+         复位扩大到已验证酒店——只动时刻，身份/名称/坐标永不动）；
+      ② 现时刻早于日始 08:30，且重算窗口更晚；
+      ③ 卡未钉住（pinned）、未 depart_locked（用户改过离店时刻）、
+         未 access_chosen_depart（点选过班次）；
+      ④ 当天确无活锚（转场件 / 早于 09:00 的场次 / 点选班次 / 引擎接驳卡）。
+    """
+    # ① 拍板续（2026-11-30 二拍）：占位卡与已验证酒店卡皆放行——残值
+    #    时刻复位只动时刻；身份/名称/坐标永不动（sync_stay_cities 契约
+    #    不变）。已验证卡按真实坐标重算：真远郊的诚实早出发由数学保住
+    #    （need 大 → 重算 end 不晚于现值 → 本函数首闸就挡住）。
+    if end <= cur_end:
+        return False
+    if card.start_time is None:
+        return False
+    if _minutes_of(card.start_time) >= HOTEL_MORNING_EARLIEST_MINUTES:
+        return False
+    if _morning_window_exact(dp):
+        return True
+    if getattr(card, "pinned", False):
+        return False
+    if getattr(card, "depart_locked", False):
+        return False
+    if getattr(card, "access_chosen_depart", None):
+        return False
+    return not _day_has_live_early_anchor(dp)
+
+
 def reanchor_hotel_mornings(
     day_plans: list[DayPlan], *, keep_ids: set[str] | None = None
 ) -> None:
@@ -752,8 +884,10 @@ def reanchor_hotel_mornings(
     晨卡语义=「离店去当天首站」：首件开场或酒店坐标变化后，卡尾须
     回到「首件 − max(30, 实际打车腿)」（首件是跨城交通则按铁律 4 的
     90 分钟衔接缓冲），卡占前 30 分钟。只回拨不后移（用户手拖更早的
-    卡不动）；keep_ids 内的卡（本回合被用户拖/改的目标）完全不动；
-    不复活已删卡（同夜卡 reanchor 口径）。
+    卡不动）；例外=占位卡落在「窗唯一」的天（`_morning_window_exact`：
+    首件是转场件/空天），早于日始的旧锚允许后移（2026-11-22 用户
+    「D5 晨卡仍是 05:15」）；keep_ids 内的卡（本回合被用户拖/改的目标）
+    完全不动；不复活已删卡（同夜卡 reanchor 口径）。
     """
     keep = keep_ids or set()
     touched: set[int] = set()
@@ -834,7 +968,10 @@ def reanchor_hotel_mornings(
             continue
         cur_end = _minutes_of(card.end_time) if card.end_time is not None else None
         if cur_end is not None and cur_end <= end:
-            continue
+            # 只回拨不后移（保护手拖，2026-11-13）；占位卡的旧锚例外，见
+            # `_stale_early_morning`（2026-11-22 用户「D5 晨卡仍是 05:15」）。
+            if not _stale_early_morning(card, dp, cur_end, end):
+                continue
         card.start_time = time(start // 60, start % 60)
         card.end_time = time(end // 60, end % 60)
         card.duration_minutes = HOTEL_MORNING_MINUTES

@@ -133,6 +133,61 @@ def is_show_banquet_item(item: VisitItem) -> bool:
     return any(m in text for m in BANQUET_SHOW_TEXT_MARKS)
 
 
+#: 夜游/游船体验语素（2026-11-29 上海黄浦江游览案）：**单一事实源**——
+#: plan（legacy 选点/收尾桶，dict 形态）、trip_solver.live（引擎缝池外
+#: 补扫）与入场闸豁免（is_night_cruise_item）都从本模块取词元组/信号核，
+#: 不再各抄一份。「黄浦江游/浦江游览」承接名里不含「船」字的码头行
+#: （十六铺/东方明珠码头）。
+NIGHT_CRUISE_NAME_MARKS = (
+    "游船",
+    "游轮",
+    "游艇",
+    "夜游",
+    "浦江游览",
+    "黄浦江游",
+)
+NIGHT_CRUISE_HOURS_MARKS = ("夜游", "夜航", "夜场", "夜班船")
+NIGHT_CRUISE_EVENING_TIME_MARKS = ("18:", "19:", "20:", "21:", "22:", "23:")
+NIGHT_CRUISE_OPEN_EVENING_MARKS = ("19:", "20:", "21:", "22:", "23:")
+
+
+def night_cruise_signal(name: str, opening_hours: str, best_visit_time: str) -> bool:
+    """夜游/游船运营形态信号核（无演出互斥——互斥留在各调用侧）：名含
+    「夜游」/营业文本含夜游·夜航·夜场·夜班船段=直认；bvt=evening/night
+    须再证——hours 空=回填层真值直认，hours 在场须有 ≥18 点时刻佐证
+    （西湖外事游船 bvt=evening 而营业 08:00-17:00 反例不收）。
+    bvt=any 时营业明示晚间运营（收盘 ≥19 点）也收：外秦淮河游船
+    （16:00-19:00/20:00，夫子庙夜航主流产品）案；纯日间船（玄武湖
+    17:30 闭园）不收。"""
+    if not any(m in name for m in NIGHT_CRUISE_NAME_MARKS):
+        return False
+    if "夜游" in name or any(m in opening_hours for m in NIGHT_CRUISE_HOURS_MARKS):
+        return True
+    bvt = str(best_visit_time or "").strip().lower()
+    if bvt in ("evening", "night"):
+        if not opening_hours:
+            return True
+        if any(t in opening_hours for t in NIGHT_CRUISE_EVENING_TIME_MARKS):
+            return True
+    # R60b：bvt=any 的船，营业明示晚间运营（收盘 ≥19 点）也算夜航向——
+    # 外秦淮河游船（16:00-19:00/20:00，夫子庙夜航主流产品，bvt=any）案；
+    # 纯日间船（北海公园游船无时段、玄武湖 17:30 闭园）仍不收。
+    if any(t in opening_hours for t in NIGHT_CRUISE_OPEN_EVENING_MARKS):
+        return True
+    return False
+
+
+def is_night_cruise_item(item: VisitItem) -> bool:
+    """夜游/游船体验条目（演出条目不重复命中，_is_show 已有通道）。"""
+    if _is_show(item):
+        return False
+    return night_cruise_signal(
+        str(item.name or ""),
+        str(item.opening_hours or ""),
+        str(item.best_visit_time or ""),
+    )
+
+
 #: 同址圈（2026-11-12 用户拍板「近距离地址的街区和景点天然相容的...特别
 #: 是餐厅的地址就在街区里」）：≤此半径的一张 food 卡与一张非餐卡=同院/
 #: 同址——food 卡时段可整体嵌进宿主卡窗（街区时间包含餐厅时间），不判
@@ -307,7 +362,7 @@ _GENERIC_ENTRY_CAP_MINUTES = 16 * 60 + 30
 # ③ 大点先排：同日「大点开场晚于轻点」的逆序对计罚（大点先、
 #    轻点后）——插入/打磨双向对称，与插入次序无关。
 BIG_SITE_MIN_MINUTES = 80
-BIG_SITE_ENTRY_CAP_MINUTES = 15 * 60 + 30
+BIG_SITE_ENTRY_CAP_MINUTES = 16 * 60  # R12-H23 大点入场闸 16:00
 AFTERNOON_START_MINUTES = 13 * 60
 # 近距同日圈（2026-11-07 用户拍板 5km 口径，plan 兜底层 _NEAR_SAMEDAY_KM
 # 同源——本常量是唯一真值，agent.plan 引用它）：圈内=同片区连游，大点
@@ -425,7 +480,13 @@ def _is_big_site(item: VisitItem) -> bool:
     用户自钉且有时刻（铁律 19）不计。"""
     if item.pinned and item.start_time is not None:
         return False
-    if (item.category or "") in ("food", "hotel", "entertainment"):
+    if (item.category or "") in (
+        "food",
+        "hotel",
+        "entertainment",
+        "transport",  # iter3：接驳/回城卡=乘车腿（对齐 TransferItem 语义）
+        "transfer",
+    ):
         return False
     if (item.best_visit_time or "") in _EVENING_OK_BEST:
         return False
@@ -699,6 +760,15 @@ def generic_entry_cap(item: VisitItem, window: PoiHours | None) -> int | None:
         return None
     if _hours_evening_only(window):
         return None
+    if is_night_cruise_item(item):
+        # 夜游/游船体验（2026-11-29）：晚档收尾体验与夜属性点同豁免面——
+        # 班次制营业文本（「日游11:00-17:45，夜游18:00-21:00」）的夜段
+        # 不是封闭景区的日间入场语义，16:30 开场闸会把夜班锁死成日游档。
+        return None
+    if (item.best_visit_time or "") == "sunrise":
+        # R12-H11 镜像（与引擎 hours_caps 同口径）：升旗卡=晨锁带
+        # ≤08:30 开场（锚=升旗真值，_apply_flag_schedule 落时刻）
+        return 8 * 60 + 30
     if _is_theme_block(item):
         # 主题街区整类开晚场（2026-11-08 拍板「所有街区都可以作为夜场，
         # 也可以白天」）：不吃白天开场闸/大点 15:30 带——主题街区 240min
@@ -719,7 +789,7 @@ def _after_transfer_buffer(transfer: TransferItem, visit: VisitItem) -> int:
     if transfer.mode not in ("train", "flight"):
         return INTERCITY_BUFFER_MINUTES
     if (visit.category or "") in ("hotel", "food"):
-        # 酒店入住卡按落地缓冲落（飞机 3h/火车 2h，2026-11-14）
+        # 酒店入住卡按落地缓冲落（飞机 2.5h/火车 2h，2026-11-14）
         return arrival_buffer_minutes(transfer.mode)
     return arrival_floor_minutes(transfer.mode)
 
@@ -767,6 +837,8 @@ def _city_side(item: VisitItem, transfer: TransferItem) -> str | None:
 # 天然豁免——铁律 19。
 LEAVING_MORNING_END_MINUTES = 12 * 60
 _LEAVING_DAY_MODES = frozenset({"train", "bus", "flight"})
+#: 夜晚发车放开下午的门槛（2026-11-22 拍板）：≥18:00 发车收尾=发车−缓冲
+_LEAVING_NIGHT_FREEDOM_MINUTES = 18 * 60
 
 
 def _leaving_morning_cap(mode: str | None, dep_min: int) -> int | None:
@@ -775,7 +847,14 @@ def _leaving_morning_cap(mode: str | None, dep_min: int) -> int | None:
         return None
     if dep_min < LEAVING_MORNING_END_MINUTES:
         return DAY_START_MINUTES
-    # 离城侧按交通方式留缓冲（飞机 3h / 火车 2h，2026-11-14）
+    # 夜晚发车放开下午（2026-11-22 拍板，北京 Day8 案）：≥18:00 发车不再
+    # 一刀切正午收尾——21:30 航班把整个下午锁死空排（慕田峪被降级后
+    # 13:00-19:00 谁也补不进）。改为「发车−缓冲」：21:30 航班 → 19:00
+    # 收尾，午后空档交补点层按市区圈填近点。12:00-18:00 发车维持旧口径
+    # min(12:00, 发车−缓冲)，午后留白赶车不变。
+    if dep_min >= _LEAVING_NIGHT_FREEDOM_MINUTES:
+        return dep_min - departure_buffer_minutes(mode)
+    # 离城侧按交通方式留缓冲（飞机 2.5h / 火车 2h，2026-11-14）
     return min(LEAVING_MORNING_END_MINUTES, dep_min - departure_buffer_minutes(mode))
 
 
@@ -852,6 +931,13 @@ def _visit_spec(
     # 区塞进中午（十二时辰 12:30-16:30 案）。无标的行 .get 落空=None，
     # 豁免语义不变。
     best = _BEST_VISIT_WINDOWS.get(str(item.best_visit_time or "").strip().lower())
+    if best is None and is_night_cruise_item(item):
+        # R80（2026-12-02，R60c 残留收口）：夜游/游船信号件（bvt=any/缺省
+        # 但名或营业含夜航证据，R60b 信号核收件）在 legacy CP 也吃 evening
+        # 硬晚窗——与引擎 enrich R60b 钉窗（17:00-21:00）同口径，防「兜底/
+        # 旧路径把珠江夜游排 15:35 早场」回潮。纯日间船被信号核挡在门外；
+        # 夜段缺失的数据照下方 multi 段相交判不可行（诚实 unplaced，不硬掰）。
+        best = _BEST_VISIT_WINDOWS["evening"]
     if best is not None:
         lo = max(lo, best[0])
         hi = min(hi, best[1] - dur)

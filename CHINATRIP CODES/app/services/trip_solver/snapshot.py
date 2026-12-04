@@ -59,6 +59,10 @@ def _cand(raw: dict[str, Any]) -> CandidateItem:
         family_id=raw.get("family_id"),
         meal_slot=raw.get("meal_slot"),
         same_venue=raw.get("same_venue"),
+        cuisine=raw.get("cuisine"),
+        # R28：地址显示糖字段，旧语料无键 → None（零漂移兼容）。
+        address=raw.get("address"),
+        address_en=raw.get("address_en"),
     )
 
 
@@ -98,8 +102,14 @@ def snapshot_from_dict(raw: dict[str, Any]) -> FactSnapshot:
         avoid=tuple(req_raw.get("avoid", ())),
         arrival_time=req_raw.get("arrival_time"),
         departure_time=req_raw.get("departure_time"),
+        arrival_mode=req_raw.get("arrival_mode"),
+        departure_mode=req_raw.get("departure_mode"),
         day1_start=req_raw.get("day1_start"),
         lang=req_raw.get("lang", "zh"),
+        preferences=str(req_raw.get("preferences", "") or ""),
+        city_days=tuple(
+            (str(k), int(v)) for k, v in dict(req_raw.get("city_days") or {}).items()
+        ),
         pins=tuple(
             FixedPin(
                 rid=str(p["rid"]),
@@ -170,7 +180,11 @@ def snapshot_hash(snapshot: FactSnapshot) -> str:
             "departure_time": snapshot.request.departure_time,
             "day1_start": snapshot.request.day1_start,
             "lang": snapshot.request.lang,
+            "preferences": snapshot.request.preferences,
+            "arrival_day": snapshot.request.arrival_day,
+            "departure_day": snapshot.request.departure_day,
             "pins": [(p.rid, p.day, p.start_min, p.cid) for p in snapshot.request.pins],
+            "city_days": [list(pair) for pair in snapshot.request.city_days],
             "hotel_anchors": snapshot.request.hotel_anchors,
             "day_load_budget_min": snapshot.request.day_load_budget_min,
             "sight_cap_per_day": snapshot.request.sight_cap_per_day,

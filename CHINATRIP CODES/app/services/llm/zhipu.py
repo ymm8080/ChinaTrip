@@ -2,7 +2,7 @@
 
 import asyncio
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import httpx
 
@@ -39,33 +39,61 @@ class LLMQuotaError(LLMError):
 
 
 _QUOTA_RECOVER_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})")
+# OpenCode 网关月度额度死（2026-12-03「ADD 慕田峪长城」无响应案）：429 正文
+# 是 {"error": {"type": "GoUsageLimitError", "message": "... usage limit
+# reached (monthly, resets in 10d 12h) ..."}}——无 code、无「限额」、无绝对
+# 时间戳，旧判定整体漏识别 → 当瞬态 429 空重试后抛裸 LLMError，上层回复
+# 「模型暂时无响应，请再发一次」，用户在额度恢复前每次重发都是死循环。
+_QUOTA_TYPE_RE = re.compile(r"usagelimit|quota", re.IGNORECASE)
+_QUOTA_MSG_RE = re.compile(
+    r"usage\s+limit|quota\s+(?:exceeded|exhausted)|限额", re.IGNORECASE
+)
+_RESETS_IN_RE = re.compile(
+    r"resets\s+in\s+(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?",
+    re.IGNORECASE,
+)
 
 
-def _quota_recover_at(resp: httpx.Response) -> str | None:
-    """Provider quota-dead body (code 1310…) 的恢复时间戳；窗口已过或
-    无戳（如纯每秒限流）返回 None，走常规 spaced retry。"""
+def _quota_dead(resp: httpx.Response) -> tuple[bool, str | None]:
+    """429 正文是否「配额死」（区别于每秒限流这类瞬态 429）。
+
+    返回 (True, 恢复时刻|None)：恢复时刻优先取正文绝对时间戳，其次把
+    「resets in Xd Yh」折算成绝对时刻，都没有则 None（上层照实说稍后
+    再试）。窗口已过的配额死与纯限流一样按 (False, None) 维持旧重试。
+    """
     try:
         body = resp.json()
     except ValueError:
-        return None
+        return False, None
     err = body.get("error") if isinstance(body, dict) else None
     if not isinstance(err, dict):
-        return None
+        return False, None
     message = err.get("message")
-    if not isinstance(message, str):
-        return None
-    if err.get("code") != 1310 and "限额" not in message:
-        return None
+    message = message if isinstance(message, str) else ""
+    err_type = err.get("type")
+    err_type = err_type if isinstance(err_type, str) else ""
+    is_quota = (
+        str(err.get("code")) == "1310"
+        or bool(_QUOTA_TYPE_RE.search(err_type))
+        or bool(_QUOTA_MSG_RE.search(message))
+    )
+    if not is_quota:
+        return False, None
     match = _QUOTA_RECOVER_RE.search(message)
-    if match is None:
-        return None
-    recover_at = f"{match.group(1)} {match.group(2)}"
-    try:
-        if datetime.strptime(recover_at, "%Y-%m-%d %H:%M:%S") <= datetime.now():
-            return None  # 窗口已过——按普通 429 重试
-    except ValueError:
-        pass
-    return recover_at
+    if match is not None:
+        recover_at = f"{match.group(1)} {match.group(2)}"
+        try:
+            if datetime.strptime(recover_at, "%Y-%m-%d %H:%M:%S") <= datetime.now():
+                return False, None  # 窗口已过——按普通 429 重试
+        except ValueError:
+            pass
+        return True, recover_at
+    rel = _RESETS_IN_RE.search(message)
+    if rel is not None and any(rel.groups()):
+        days, hours, minutes = (int(g) if g else 0 for g in rel.groups())
+        recover = datetime.now() + timedelta(days=days, hours=hours, minutes=minutes)
+        return True, recover.strftime("%Y-%m-%d %H:%M:%S")
+    return True, None
 
 
 def _opt_str(value: object) -> str | None:
@@ -215,16 +243,18 @@ class ZhipuGLMAdapter:
                     # spaced retries usually squeeze through (probe 2026-10-19).
                     if resp.status_code != 429 or attempt == 2:
                         break
-                    # 配额死到某个未来时间点（code 1310 + 恢复戳）：窗口内
+                    # 配额死到某个未来时间点（code 1310 + 恢复戳，或
+                    # OpenCode GoUsageLimitError + resets in …）：窗口内
                     # 2s/4s 重试不可能挤进去——fail fast 让上层照实披露。
-                    recover_at = _quota_recover_at(resp)
-                    if recover_at is not None:
+                    is_quota, recover_at = _quota_dead(resp)
+                    if is_quota:
                         snippet = (resp.text or "")[:200].replace("\n", " ")
                         # 「http status 429」子串保留：视觉链按它识别 429 走
                         # 备用模型（chat_vision），改措辞会静默断链。
                         raise LLMQuotaError(
-                            "zhipu http status 429 (quota exhausted until "
-                            f"{recover_at}): {snippet}",
+                            "zhipu http status 429 (quota exhausted"
+                            + (f" until {recover_at}" if recover_at else "")
+                            + f"): {snippet}",
                             recover_at=recover_at,
                         )
                     await asyncio.sleep(2 * (attempt + 1))

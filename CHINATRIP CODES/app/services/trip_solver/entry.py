@@ -23,6 +23,7 @@ The adapter is synchronous; callers invoke it via ``asyncio.to_thread``
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import logging
 import os
@@ -65,17 +66,25 @@ class ServingNotReady(TripSolverError):
 
 
 def engine_flag(env: Optional[dict] = None) -> str:
-    """Resolved engine flag. Unknown values degrade to legacy with a
-    warning — a typo in the env var must never half-switch the engine."""
+    """Resolved engine flag. R29: default = CP-SAT (user ruling 2026-11-24
+    "always CP-SAT, never legacy"); TRIP_SOLVER=legacy is an explicit
+    emergency rollback. Unknown values degrade to the default engine with
+    a warning — a typo in the env var must never half-switch the engine."""
     source = env if env is not None else os.environ
     value = str(source.get(ENV_FLAG, "") or "").strip().lower()
     if value in ENGINES:
         return value
     if value:
         logger.warning(
-            "trip_solver: unknown %s=%r — degrading to legacy", ENV_FLAG, value
+            "trip_solver: unknown %s=%r — degrading to the default engine",
+            ENV_FLAG,
+            value,
         )
-    return ENGINE_LEGACY
+    # R29（2026-11-24 用户令「WE SHOULD NOT USE LEGACY, WE SHOULD
+    # ALWAYS USE CP-SAT」）：缺省引擎=CP-SAT——未设环境变量时不再静默
+    # 回落 legacy（生产实测 263/263 全 cpsat；旧缺省语义会让漏配 env
+    # 的实例悄悄走老管线）。TRIP_SOLVER=legacy 仍可显式应急回滚。
+    return ENGINE_CPSAT
 
 
 def serving_ready() -> tuple[bool, str]:
@@ -96,6 +105,65 @@ def should_sample(key: str, rate: float = SHADOW_SAMPLE_RATE) -> bool:
     return bucket < int(rate * 10000)
 
 
+def seam_plain_shape(
+    *,
+    brief=None,
+    images=None,
+    arrival_date=None,
+    departure_date=None,
+    start_date=None,
+    days=None,
+    cities=None,
+    origin_days=None,
+) -> bool:
+    """F-35 形状闸（R60 2026-11-29 用户令「WE SHOULD NOT GO WITH
+    LEGACY..EVERYTHING SHOULD GO TO CP-SAT」——出计划全量走引擎）：
+    读点/带图确认轮在上游 api 层完成（F-03 缝不吞点），生成阶段不再
+    分流 legacy；days/cities 齐备才可解（缺=追问轮）。映射类字段
+    （intercity_mode/班次 override/intake）由 api 缝折算透传；中途
+    转移日 R9-2 已由 C-08 建模（C-05 地板/顶盖挪日）；origin_days
+    C-17 shift（2026-11-22 拆闸）。引擎解不出时走既有 M8 回落链
+    （_engine_declines → legacy + 披露），那是防崩底座不是分流。"""
+    if not days or not cities:
+        return False
+    return True
+
+
+# 二期（2026-11-18）：api 缝（start/restart）已在本请求尝试过引擎的
+# 标记——_generate_v0 重解钩子不再重试（防双跑/双披露）。ContextVar 按
+# 请求上下文隔离：换局消息等新请求拿到干净默认值，钩子照常工作。
+_SEAM_ATTEMPTED = contextvars.ContextVar("trip_solver_seam_attempted", default=False)
+
+
+def set_seam_attempted():
+    """api 缝尝试引擎前调用；返回 token 供 reset（测试用）。"""
+    return _SEAM_ATTEMPTED.set(True)
+
+
+def reset_seam_attempted(token):
+    """测试复位（生产无需：每请求上下文自带默认 False）。"""
+    _SEAM_ATTEMPTED.reset(token)
+
+
+def seam_attempted() -> bool:
+    return _SEAM_ATTEMPTED.get()
+
+
+def replan_seam_shape(session) -> bool:
+    """R9-1 重解形状闸（2026-11-19 拍板「复杂开局也走 CP-SAT」）：全形状
+    放行——自造点折 musts 由快照绑定链接住（库内→行、库外→骨架兜底，
+    B-01 缝不吞点）；餐类必去=C-09 any-槽（S2b）；分城天数=C-17（S2）。
+    唯余中途转移日（到达/离开≠端点日）留 R9-2 C-08 建模。天数/城市齐备
+    才可解（缺=追问轮）。
+    2026-11-22 起始城停留拆闸：origin_days 语义已进引擎（C-17 shift 窗 +
+    到达端点右移 k+1），重解缝同样放行。"""
+    if not getattr(session, "cities", None):
+        return False
+    if not (getattr(session, "days", 0) or 0) > 0:
+        return False
+    return True
+
+
 @dataclass
 class SolveOutcome:
     """What the adapter decided. `engine` is who SERVED; `requested` is
@@ -113,6 +181,25 @@ class SolveOutcome:
 
 def _legacy_outcome(requested: str) -> SolveOutcome:
     return SolveOutcome(engine=ENGINE_LEGACY, requested=requested)
+
+
+def _flag_times_for(snapshot) -> dict:
+    """R12-H25：升旗真值（flag_schedule 批次库）→ {day: minute}。
+
+    R18（2026-11-22）：日期→升旗分钟的换算收进 flag_schedule
+    （flag_minutes_by_day），装配侧落 fixed_sessions 同读一份——两处各自
+    查表会让下半场口径漂移。查不到/异常恒空 dict（模型侧回落静态
+    06:30）——纯 seam 侧 I/O。
+    """
+    try:
+        from ..flag_schedule import flag_minutes_by_day
+
+        return flag_minutes_by_day(
+            getattr(snapshot.request, "start_date", None),
+            getattr(snapshot.request, "days", 0),
+        )
+    except Exception:
+        return {}
 
 
 def solve_trip(
@@ -143,7 +230,10 @@ def solve_trip(
         if sample_key is not None and not should_sample(sample_key):
             return _legacy_outcome(requested)
         try:
-            solution = solve_snapshot(enrich(snapshot), budget_s=budget_s)
+            solution = solve_snapshot(
+                enrich(snapshot, flag_times=_flag_times_for(snapshot)),
+                budget_s=budget_s,
+            )
             record = emit(solve_telemetry(snapshot, solution, engine=ENGINE_SHADOW))
             return SolveOutcome(
                 engine=ENGINE_LEGACY,  # the cascade serves in shadow mode
@@ -180,7 +270,9 @@ def solve_trip(
         )
     try:
         solution = solve_snapshot(  # F-24: hint seeds the re-solve (P4)
-            enrich(snapshot), budget_s=budget_s, hint=hint
+            enrich(snapshot, flag_times=_flag_times_for(snapshot)),
+            budget_s=budget_s,
+            hint=hint,
         )
         record = emit(
             solve_telemetry(

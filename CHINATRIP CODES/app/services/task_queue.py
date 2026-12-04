@@ -24,12 +24,19 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from app.services.trip_orchestrator.session import ChatMessage
+
 logger = logging.getLogger(__name__)
 
 STATUS_QUEUED = "queued"
 STATUS_RUNNING = "running"
 STATUS_DONE = "done"
 STATUS_FAILED = "failed"
+
+# R20③ 异步重排基线：连续因盘面漂移而丢弃重投的次数上限。用户连续拖卡时
+# 每次都会让 rev 前进，无上限会造成重排任务风暴；超上限即放弃本次重排并
+# 明确告知用户（盘面已被手排改动，重排意图不丢失但需用户稍后重试）。
+_REPLAN_MAX_REBASE = 3
 
 # 批量解析上限（§6.12 慢车道「批量任务」是有界的，不是无限吞吐承诺）
 BULK_EXTRACT_MAX_TEXTS = 10
@@ -228,9 +235,20 @@ class TaskWorker:
         self._store = store
         self._poll_seconds = poll_seconds
         self._handlers: dict[str, TaskHandler] = {}
+        # R87: 任务失败的用户回执钩子（kind -> async hook(task, exc)）。
+        # 类级机制：worker 不认识任何具体任务类型，谁注册 kind 谁负责
+        # 把失败翻译给用户；异常吞掉，绝不影响 fail() 落库与 worker 存活。
+        self._failure_hooks: dict[
+            str, Callable[[TaskRecord, BaseException], Awaitable[None]]
+        ] = {}
 
     def register(self, kind: str, handler: TaskHandler) -> None:
         self._handlers[kind] = handler
+
+    def register_failure_hook(
+        self, kind: str, hook: Callable[[TaskRecord, BaseException], Awaitable[None]]
+    ) -> None:
+        self._failure_hooks[kind] = hook
 
     @property
     def kinds(self) -> list[str]:
@@ -251,6 +269,17 @@ class TaskWorker:
                 "slow-lane task %s (%s) failed: %s", task.task_id, task.kind, exc
             )
             self._store.fail(task.task_id, str(exc) or type(exc).__name__)
+            hook = self._failure_hooks.get(task.kind)
+            if hook is not None:
+                try:
+                    await hook(task, exc)
+                except Exception:  # noqa: BLE001 — 回执失败不掩盖原始失败
+                    logger.warning(
+                        "slow-lane task %s (%s) failure hook errored",
+                        task.task_id,
+                        task.kind,
+                        exc_info=True,
+                    )
         else:
             self._store.finish(task.task_id, result or {})
             logger.info("slow-lane task %s (%s) done", task.task_id, task.kind)
@@ -336,7 +365,16 @@ async def _bulk_extract_handler(payload: dict, _task: TaskRecord) -> dict:
 async def _replan_handler(payload: dict, _task: TaskRecord) -> dict:
     """结构性重排：后台跑完整 agent.message 管线并落库；H5 轮询任务
     结果拿 reply/change。懒加载——task_queue 被 app.api.plan 导入，
-    反向 import 只能在函数体内。"""
+    反向 import 只能在函数体内。
+
+    R20③ 基线锁（乐观锁、无阻塞、handler 内 bounded 重跑）：
+    - 窗口 A（排队期）：执行前重读会话，rev 已前进 → 盘面被用户改过，
+      对齐到最新基线再跑（还没花 LLM 成本，不消耗重跑额度）；
+    - 窗口 B（执行期）：agent.message 是深拷贝+异步，期间用户手排推进
+      rev，落盘前再读比对，变了就丢弃这张过期快照、按最新基线重跑。
+    重跑用同一 task_id——H5 轮询不变、无需改前端；次数封顶防重投风暴。
+    无 baseline_rev 的旧 payload 跳过全部校验，向后兼容存量任务/测试。
+    """
     from app.api.plan import get_plan_sessions, get_planning_agent
     from app.services.agent.plan import current_violations
 
@@ -345,17 +383,61 @@ async def _replan_handler(payload: dict, _task: TaskRecord) -> dict:
     text = payload.get("text") or ""
     if not (session_id and device_id and text):
         raise ValueError("missing_payload_fields")
+    baseline_rev = payload.get("baseline_rev")
+
     sessions = get_plan_sessions()
-    session = sessions.get(session_id, device_id=device_id)
-    if session is None:
-        raise ValueError("session_not_found")
     agent = get_planning_agent()
-    session, reply, change = await agent.message(session, text)
-    # 2026-10-30 用户拍板「加入/减少 SITE，距离/步数重新从 API 算」：慢车道
-    # 后台重排与主车道同款——变更后实测腿刷新（缓存对零网络回放，新对走
-    # 图商链，配额死降级估算）。
-    if session.plan is not None:
-        await agent.refresh_legs(session)
+    # 从 payload 起算，避免旧的手动重投 payload 绕过次数上限。
+    rebase_count = int(payload.get("rebase_count") or 0)
+
+    for _ in range(_REPLAN_MAX_REBASE + 1 - rebase_count):
+        session = sessions.get(session_id, device_id=device_id)
+        if session is None:
+            raise ValueError("session_not_found")
+
+        # 窗口 A：排队期间用户已操作 → 当前 rev 即最新基线，就地对齐。
+        if baseline_rev is not None and session.rev != baseline_rev:
+            logger.warning(
+                "replan %s: baseline drift before start (%s -> %s), "
+                "re-running on latest",
+                _task.task_id,
+                baseline_rev,
+                session.rev,
+            )
+            baseline_rev = session.rev
+
+        start_rev = session.rev
+        session, reply, change = await agent.message(session, text)
+        # 2026-10-30 用户拍板「加入/减少 SITE，距离/步数重新从 API 算」：慢车道
+        # 后台重排与主车道同款——变更后实测腿刷新（缓存对零网络回放，新对走
+        # 图商链，配额死降级估算）。
+        if session.plan is not None:
+            await agent.refresh_legs(session)
+
+        # 窗口 B：异步管线跑完后重读权威会话——期间用户若拖卡/点选，rev 前进，
+        # 本张快照已过期，丢弃、按最新基线重跑，绝不覆盖用户最新手排状态。
+        if baseline_rev is not None:
+            latest = sessions.get(session_id, device_id=device_id)
+            if latest is None or latest.rev != start_rev:
+                rebase_count += 1
+                baseline_rev = latest.rev if latest is not None else start_rev
+                logger.warning(
+                    "replan %s: baseline drift during execution (%s -> %s), "
+                    "re-run %d/%d",
+                    _task.task_id,
+                    start_rev,
+                    latest.rev if latest is not None else "?",
+                    rebase_count,
+                    _REPLAN_MAX_REBASE,
+                )
+                continue
+        break
+    else:
+        raise ValueError(
+            f"replan_rebase_exhausted after {_REPLAN_MAX_REBASE} re-runs "
+            "(session kept changing)"
+        )
+
     sessions.save(session)
     change_payload = (
         change.model_dump(mode="json")
@@ -374,9 +456,58 @@ async def _replan_handler(payload: dict, _task: TaskRecord) -> dict:
     return result
 
 
+def _failure_user_note(exc: BaseException) -> str:
+    """把慢车道失败翻译成用户可懂的双语附言（类级映射，按异常类型不按
+    任务/POI 名）。配额死照实给恢复时间（与主车道 conversation 口径一致）。"""
+    from app.services.llm import LLMQuotaError
+
+    if isinstance(exc, LLMQuotaError):
+        recover = getattr(exc, "recover_at", None)
+        if recover:
+            return (
+                f"模型额度已用尽（服务商预计 {recover} 恢复），"
+                "恢复后再发一次即可。"
+                f" The model quota is exhausted (recovers at {recover}); "
+                "please send your request again after that time."
+            )
+        return (
+            "模型额度已用尽，请稍后再发一次。"
+            " The model quota is exhausted; please try again later."
+        )
+    return (
+        "后台处理出了点问题，这次没有改动行程，可换个说法再试。"
+        " Something went wrong in the background; the itinerary is "
+        "unchanged — please try again."
+    )
+
+
+async def _replan_failure_note(task: TaskRecord, exc: BaseException) -> None:
+    """R87: 慢车道重排失败 → 往会话历史写一条用户可见回执。
+
+    此前失败只有 GET /tasks/{id} 的 error 字段——用户关页/超时/换设备
+    就永远看不到失败（2026-12-03 「ADD 慕田峪长城」无响应案的残留面）。
+    回执落 session.history（双语一条），与配额死主车道回复同形态，
+    下次打开会话即可见。会话已不在（重启清内存）时静默跳过。
+    """
+    from app.api.plan import get_plan_sessions
+
+    session_id = (task.payload or {}).get("session_id") or ""
+    device_id = (task.payload or {}).get("device_id") or ""
+    if not (session_id and device_id):
+        return
+    sessions = get_plan_sessions()
+    session = sessions.get(session_id, device_id=device_id)
+    if session is None:
+        return
+    note = _failure_user_note(exc)
+    session.history.append(ChatMessage(role="assistant", content=note))
+    sessions.save(session)
+
+
 def register_default_handlers(worker: TaskWorker) -> None:
     worker.register("bulk_extract", _bulk_extract_handler)
     worker.register("replan", _replan_handler)
+    worker.register_failure_hook("replan", _replan_failure_note)
 
 
 _store_singleton: TaskStore | None = None
