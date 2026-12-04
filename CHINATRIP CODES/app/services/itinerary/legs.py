@@ -646,6 +646,7 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
     _lift_return_over_placeholders(plan)
     _attach_leg_returns(plan)
     _attach_engine_outbound_legs(plan)  # R13m: 引擎去程卡班次显示链
+    _attach_hotel_gap_legs(plan)  # 酒店未验证：出发/回酒店腿改上限口径（2026-12-04）
     _gate_item_links(plan)
     _scrub_board_day_taxi_fields(plan)
     return plan
@@ -1667,6 +1668,114 @@ def attach_outbound_taxi_cards(plan: ItineraryPlan) -> ItineraryPlan:
     return plan
 
 
+#: 酒店信息缺失的腿上限分钟（2026-12-04 用户令「first transportation leg
+#: from hotel in the morning is not able to calculate due to missing hotel
+#: information ... show as <maximum 1 hour estimation due to missing hotel
+#: information>, then have that transportation leg click into 高德 in the
+#: same way as others」；同令「last transportation leg back to hotel is the
+#: same」）：酒店卡没验证（无真坐标）时，晨卡出发腿与末站回酒店腿两端缺
+#: 一端，距离/车程/费用全失真——按「最多约 1 小时」上限口径出腿，不报
+#: 假公里数假费用；前端统一腿行照常渲染、点击照常进高德（起点=我的位置，
+#: 不依赖酒店坐标）。酒店验证后有真坐标，annotate 每轮全量重算即恢复
+#: 真实测算。
+HOTEL_MISSING_LEG_MINUTES = 60
+
+
+def _hotel_gap_leg_fields(item: VisitItem, *, to_hotel: bool) -> None:
+    """把一条腿改写成「酒店信息缺失·最多约 1 小时」上限口径。"""
+    item.next_leg_mode = "taxi"
+    item.distance_to_next_km = None  # 酒店未知：公里数失真，宁缺毋假
+    item.next_walk_minutes = None
+    item.leg_source = "estimate"
+    item.next_leg_minutes = HOTEL_MISSING_LEG_MINUTES
+    item.next_leg_cost_cny = None
+    item.next_leg_cost_note = L(
+        "酒店信息缺失，按最多约 1 小时估算",
+        "hotel not set — capped at ~1 hour",
+    )
+    # detail 不写 direction=return：出站 attach_return_cards 按该标投影
+    # 「回城」卡——酒店缺失没有真实落点，不投影成卡，只出统一腿行。
+    item.next_leg_detail = {
+        "mode": "taxi",
+        "hotel_missing": True,
+        "to_hotel": to_hotel,
+    }
+    item.next_leg_hotel_missing = True
+
+
+def _attach_hotel_gap_legs(plan: ItineraryPlan) -> None:
+    """晨卡出发 / 末站回酒店：酒店没验证时的上限腿（2026-12-04 用户令）。
+
+    酒店卡有真坐标 → 常规腿链照旧（真距离真车程）；酒店卡没坐标 → 这两条
+    腿的两端缺一端，此前要么完全不出（回酒店腿整段消失）、要么按城市锚点
+    报一个失真的「精确」车程——统一改挂「最多约 1 小时」上限腿。放在
+    _attach_leg_returns / _attach_engine_outbound_legs 之后跑：真实回城链
+    与班次接驳链是档案数据，优先保留，本函数只补缺口。
+    """
+    for day in plan.days:
+        # ① 晨卡出发腿：hotel-morning 无真坐标且腿不是接驳链（班次链=真档案
+        # 数据不动）→ 上限腿。跨城/换乘日晨卡的下一站是机场/车站（换乘卡
+        # 负责），只认同城的带坐标下一站。
+        for item in day.items:
+            if not isinstance(item, VisitItem) or not _is_morning_hotel(item):
+                continue
+            if item.location is not None or item.next_leg_mode == "access":
+                break  # 酒店已验证或已挂班次链：真实测算在场，不动
+            nxt_ok = False
+            for cand in day.items:
+                if (
+                    cand is item
+                    or not isinstance(cand, VisitItem)
+                    or cand.start_time is None
+                ):
+                    continue
+                if getattr(cand, "category", "") == "transfer":
+                    continue  # 桥卡/去程卡是渲染件，不是落脚点
+                if cand.city != item.city or _point(cand) is None:
+                    continue
+                nxt_ok = True
+                break
+            if nxt_ok:
+                _hotel_gap_leg_fields(item, to_hotel=False)
+            break  # 每天最多一张晨卡
+        # ② 回酒店腿：夜卡无真坐标 → 当天最后一张带坐标的真实停靠卡挂上限腿。
+        night = None
+        for item in day.items:
+            if (
+                isinstance(item, VisitItem)
+                and str(item.item_id or "").startswith("hotel-night")
+            ):
+                night = item
+                break
+        if night is None or night.location is not None:
+            continue  # 无夜卡（离境日等）没有「回酒店」；酒店已验证=真测算照旧
+        if any(
+            _has_return_chain(i) for i in day.items if isinstance(i, VisitItem)
+        ):
+            continue  # 当天已有真实回城链（班次/远郊打车回城）：回程已安排，
+            # 不再往同址占位卡上叠「回酒店」上限腿（慕田峪 test_leg_fares 回归）
+        last: VisitItem | None = None
+        for item in day.items:
+            if not isinstance(item, VisitItem) or item.start_time is None:
+                continue
+            if _is_morning_hotel(item) or str(item.item_id or "").startswith(
+                "hotel-night"
+            ):
+                continue
+            if getattr(item, "category", "") == "transfer":
+                continue  # 桥卡/回城卡/去程卡是渲染件，不是停靠点
+            if _point(item) is None:
+                continue
+            last = item
+        if last is None:
+            continue
+        if _has_return_chain(last) or last.next_leg_mode == "access":
+            continue  # 真回城链/班次链在场：那是档案数据，不覆盖
+        if last.distance_to_next_km is not None:
+            continue  # 已有到真实下一站（带坐标卡）的腿：那条腿负责
+        _hotel_gap_leg_fields(last, to_hotel=True)
+
+
 def _gate_item_links(plan: ItineraryPlan) -> None:
     """行程卡预约按钮的链接也过白名单闸（2026-11-16 用户拍板「链接先验证」）。
 
@@ -2024,4 +2133,5 @@ def _clear_leg(item: VisitItem) -> None:
     item.next_leg_mode = None
     item.next_leg_cost_cny = None
     item.next_leg_cost_note = None
+    item.next_leg_hotel_missing = False  # 酒店缺失上限腿每轮重推导（幂等）
     item.next_leg_detail = None

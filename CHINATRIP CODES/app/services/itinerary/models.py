@@ -123,6 +123,13 @@ class VisitItem(BaseModel):
     next_leg_mode: Literal["taxi", "walk", "access", "same_venue"] | None = None
     next_leg_cost_cny: int | None = None
     next_leg_cost_note: str | None = None
+    # 酒店信息缺失的上限腿（2026-12-04 用户令「first transportation leg from
+    # hotel ... show as maximum 1 hour estimation due to missing hotel
+    # information, click into 高德 in the same way as others」）：酒店卡没验证
+    # （无真坐标）时，晨卡出发腿/末站回酒店腿算不出真实车程——annotate_legs
+    # 挂「最多约 1 小时」上限腿并打此标；前端统一腿行照常渲染与点击，
+    # 文案换上限口径，不报假公里数。酒店验证后 annotate 全量重算即恢复真测算。
+    next_leg_hotel_missing: bool = False
     # 独立回城卡（2026-11-16 用户拍板「回程卡应该是独立卡」）：合成卡只在
     # 响应副本上生成，前端据 synthetic 隐藏改点/钉住/删除等编辑入口。
     synthetic: bool = False

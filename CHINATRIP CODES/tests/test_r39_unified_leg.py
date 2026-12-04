@@ -92,18 +92,15 @@ def test_hotel_morning_becomes_departure_card_with_city_anchor():
     annotate_legs(plan)
     leg = plan.days[0].items[0]
     assert leg.next_leg_mode == "taxi"
-    # 出发点=北京城市锚（39.9042, 116.4074）——直线距离按同一公式算，不靠手算常数
-    from app.services.itinerary.rules import haversine_km
-
-    expect_km = haversine_km(
-        GeoPoint(lon=116.4074, lat=39.9042),
-        GeoPoint(lon=SUMMER_PALACE[0], lat=SUMMER_PALACE[1]),
-    )
-    assert leg.distance_to_next_km == pytest.approx(expect_km, abs=0.01)
-    assert expect_km > 10  # 确实是从市中心到颐和园的量级，不是同址
-    assert isinstance(leg.next_leg_minutes, int) and leg.next_leg_minutes > 0
-    assert isinstance(leg.next_leg_cost_cny, (int, float))
-    assert leg.next_walk_minutes is not None  # H5 footer gate
+    # 2026-12-04 用户令：酒店未验证（晨卡无真坐标）→ 出发腿不再按城市锚
+    # 报失真的「精确」车程，改挂「最多约 1 小时」上限腿（公里数/费用宁缺
+    # 毋假），前端照常可点进高德（起点=当前位置，不依赖酒店坐标）。
+    assert leg.next_leg_hotel_missing is True
+    assert leg.distance_to_next_km is None
+    assert leg.next_leg_minutes == 60
+    assert leg.next_leg_cost_cny is None
+    assert (leg.next_leg_detail or {}).get("hotel_missing") is True
+    assert (leg.next_leg_detail or {}).get("to_hotel") is False
 
 
 def test_real_hotel_coordinates_win_over_city_anchor():
@@ -116,6 +113,28 @@ def test_real_hotel_coordinates_win_over_city_anchor():
     )
     ((_a, _b, km),) = leg_pairs(plan)
     assert km == pytest.approx(51.0, abs=3.0)  # not the 13.9 km city-anchor figure
+
+
+def test_verified_hotel_morning_keeps_real_leg_numbers():
+    """酒店验证后（晨卡带真坐标）：真距离真车程，上限腿退场。"""
+    plan = _plan(
+        [
+            _morning(loc=(116.4074, 39.9042)),
+            _v("s1", "颐和园", time(9, 20), time(11, 55), loc=SUMMER_PALACE),
+        ]
+    )
+    annotate_legs(plan)
+    leg = plan.days[0].items[0]
+    assert leg.next_leg_hotel_missing is False
+    from app.services.itinerary.rules import haversine_km
+
+    expect_km = haversine_km(
+        GeoPoint(lon=116.4074, lat=39.9042),
+        GeoPoint(lon=SUMMER_PALACE[0], lat=SUMMER_PALACE[1]),
+    )
+    assert leg.distance_to_next_km == pytest.approx(expect_km, abs=0.01)
+    assert isinstance(leg.next_leg_minutes, int) and leg.next_leg_minutes > 0
+    assert isinstance(leg.next_leg_cost_cny, (int, float))
 
 
 def test_hotel_morning_to_scheduled_remote_gets_access_chain():
@@ -475,7 +494,11 @@ def test_get_plan_with_coordless_morning_card_does_not_500():
         r = client.get("/api/v1/plan/s-r39-morning")
     assert r.status_code == 200, r.text
     items = {i["item_id"]: i for i in r.json()["plan"]["days"][0]["items"]}
-    assert items["hotel-morning-d1"]["distance_to_next_km"] is not None
+    # 2026-12-04 用户令：酒店未验证 → 晨卡腿=「最多约 1 小时」上限腿
+    # （公里数不再报失真城市锚值，改打 hotel_missing 标）。
+    assert items["hotel-morning-d1"]["next_leg_hotel_missing"] is True
+    assert items["hotel-morning-d1"]["next_leg_minutes"] == 60
+    assert items["hotel-morning-d1"]["next_leg_detail"]["hotel_missing"] is True
 
 
 def test_bridge_after_anchored_placeholder_meal_estimates_from_anchor():
