@@ -158,7 +158,10 @@ def test_site_list_card_wiring_and_i18n_keys():
     ]
     assert order == sorted(order), order
     assert 'I18N.tf("plan.sites.confirmPlan", "✅ 确认，按此规划")' in html
-    assert "planConfirmSites(all, must, null, { planRound: true, kept: kept, extra: extraByCity })" in html
+    assert (
+        "planConfirmSites(all, must, null, { planRound: true, kept: kept, extra: extraByCity })"
+        in html
+    )
     for key in _NEW_KEYS:
         # 行序驱动的四条（extraTitle/wishTitle/plannedTitle/notIncluded）中文
         # 兜底必须贴在 tf() 调用点上——写成 rows 三列数组时 ops/check_h5_static.js
@@ -179,9 +182,7 @@ def test_sw_version_bumped_with_changelog():
     ver = int(m.group(1))
     assert ver >= 180
     ours = [
-        ln
-        for ln in sw.splitlines()
-        if ln.startswith("// v") and "景点清单确认" in ln
+        ln for ln in sw.splitlines() if ln.startswith("// v") and "景点清单确认" in ln
     ]
     assert ours, "sw.js 头部缺本功能的变更日志"
     # 本功能的日志条目必须已被当前 VERSION 覆盖：并行会话顺延 bump（v185 之类）
@@ -376,7 +377,9 @@ def test_named_scheduled_sites_share_the_top_priority_row():
         "state": "site_confirm",
         "sites_source": "plan",
         "sites": ["南京路步行街", "外滩", "豫园"],
-        "site_cities": {n: "上海" for n in ("南京路步行街", "外滩", "豫园", "田子坊", "上海博物馆")},
+        "site_cities": {
+            n: "上海" for n in ("南京路步行街", "外滩", "豫园", "田子坊", "上海博物馆")
+        },
         "site_kinds": {},
         "site_names_en": {},
         "site_groups": [
@@ -435,8 +438,10 @@ console.log(JSON.stringify({ rows, muted, cap }));
         '<div class="muted">未纳入：</div>',
     ]
     # 计数按合并后的不重复名单：wants 1 + 已排 2 + 心愿 1 = 4
-    assert out["cap"] == "已选 4 / 本城本次可排 3 个，超出 1 个——" \
+    assert (
+        out["cap"] == "已选 4 / 本城本次可排 3 个，超出 1 个——"
         "按 手填/对话 > 心愿单 > 已排 > 未纳入 的优先级扣减并告知"
+    )
 
 
 def test_plan_confirm_sites_echo_and_payload():

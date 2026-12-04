@@ -1918,7 +1918,9 @@ async def start_plan(
                 seam_wish_musts, seam_wish_notes = await agent._absorb_wishlist(
                     wish_probe
                 )
-                seam_wish_names = list(getattr(wish_probe, "absorbed_wish_names", None) or [])
+                seam_wish_names = list(
+                    getattr(wish_probe, "absorbed_wish_names", None) or []
+                )
             except Exception:
                 logger.warning("plan/start seam wishlist absorb failed", exc_info=True)
                 seam_wish_musts, seam_wish_notes, seam_wish_names = [], [], []
@@ -2440,7 +2442,11 @@ async def message_plan(
                         "plan/message restart seam wishlist absorb failed",
                         exc_info=True,
                     )
-                    restart_wish_musts, restart_wish_notes, restart_wish_names = [], [], []
+                    restart_wish_musts, restart_wish_notes, restart_wish_names = (
+                        [],
+                        [],
+                        [],
+                    )
 
                 def _ts_restart():
                     # R13k：镜像 legacy restart_with_brief 的 fresh-start
@@ -3339,7 +3345,8 @@ def _site_groups_payload(session) -> list[dict]:
             if _from_wishlist(n) and not any(_same_site(n, w) for w in _w)
         ]
         _want = [n for n in names if _by_user(n) and not _from_wishlist(n)]
-        _in_wish = lambda n: any(_same_site(n, w) for w in _w)
+        def _in_wish(n):
+            return any(_same_site(n, w) for w in _w)
         out.append(
             {
                 "city": city,
@@ -3358,6 +3365,8 @@ def _site_capacity_payload(session) -> dict[str, int]:
     try:
         from app.services.trip_orchestrator.rounds import (
             _SITE_CAP_PER_DAY,
+        )
+        from app.services.trip_orchestrator.rounds import (
             _canonical_city as _cc,
         )
 

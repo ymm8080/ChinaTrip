@@ -281,13 +281,12 @@ def test_fallback_telemetry_record_and_emit(caplog, monkeypatch):
         for m in msgs
     )
 
+
 def test_fallback_telemetry_survives_odd_snapshot():
     # R79b：异形快照（无 hash 所需字段）不得崩回落路径——hash 记 None。
     from app.services.trip_solver import telemetry as _tel
 
-    record = _tel.fallback_telemetry(
-        SimpleNamespace(), reason="plan is None"
-    )
+    record = _tel.fallback_telemetry(SimpleNamespace(), reason="plan is None")
     assert record["status"] == "FALLBACK"
     assert record["snapshot_hash"] is None
     assert record["schema_version"] is None

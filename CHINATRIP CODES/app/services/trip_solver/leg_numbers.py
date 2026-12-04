@@ -28,9 +28,7 @@ logger = logging.getLogger(__name__)
 # 「第3天 北京→成都 自动选定flight MU1001（按当日时刻表）」——本模块自己
 # 生成的披露行。重解/重填后旧行会与新班次并存（卡面已经换号、披露还写着
 # 上一个号），所以要能认出来并撤掉。
-_AUTO_NOTE_RE = re.compile(
-    r"^第(\d+)天 (.+?)→(.+?) 自动选定\w+ (\S+)（按当日时刻表）$"
-)
+_AUTO_NOTE_RE = re.compile(r"^第(\d+)天 (.+?)→(.+?) 自动选定\w+ (\S+)（按当日时刻表）$")
 
 
 def _drop_superseded_auto_notes(plan, decided: set, extra=None) -> int:

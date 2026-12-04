@@ -6466,11 +6466,7 @@ def _meal_city_at(day_plan: DayPlan, at: time | None) -> str:
     # （2026-12-04 腿挪前一天实录：第5天上午还在成都杜甫草堂，午饭卡写重庆）。
     # 有跨城腿的天，醒来城 = 当天首条城际腿的出发城。
     first_leg = next(
-        (
-            t
-            for t in legs
-            if not _is_incity_transfer(t) and (t.from_city or "").strip()
-        ),
+        (t for t in legs if not _is_incity_transfer(t) and (t.from_city or "").strip()),
         None,
     )
     if first_leg is not None:
@@ -36207,8 +36203,10 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         assert src_ref is not None
         moved_leg = _find_transfer_item(candidate, item_id)
         when = ""
-        if moved_leg is not None and moved_leg.start_time is not None and (
-            new_start is not None or moved_leg.day != src_day_no
+        if (
+            moved_leg is not None
+            and moved_leg.start_time is not None
+            and (new_start is not None or moved_leg.day != src_day_no)
         ):
             when = L(
                 f"，{moved_leg.start_time.strftime('%H:%M')} 出发",

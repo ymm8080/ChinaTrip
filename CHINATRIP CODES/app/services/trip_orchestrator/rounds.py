@@ -461,9 +461,7 @@ class RoundsMixin:
         ]
         planned = [n for names in groups.values() for n in names]
         planned_cities = {_canonical_city(c) for c in groups}
-        single_city = (
-            next(iter(planned_cities)) if len(planned_cities) == 1 else ""
-        )
+        single_city = next(iter(planned_cities)) if len(planned_cities) == 1 else ""
         out: dict[str, list[str]] = {}
         for row in rows:
             name = str(row.get("name") or "").strip()
@@ -534,11 +532,7 @@ class RoundsMixin:
                 for names in (session.pending_site_wishes or {}).values()
                 for n in names
             ),
-            *(
-                n
-                for names in (session.pending_site_alts or {}).values()
-                for n in names
-            ),
+            *(n for names in (session.pending_site_alts or {}).values() for n in names),
         ]
         all_names = pending + alt_names
         if _site_keep_all(text, all_names):
@@ -731,7 +725,13 @@ class RoundsMixin:
             for _w in unmatched
         ]
         change: ChangeSummary | None = None
-        if not unchecked and not added and not deducted and not displaced and not wish_cut:
+        if (
+            not unchecked
+            and not added
+            and not deducted
+            and not displaced
+            and not wish_cut
+        ):
             reply = L(
                 "好的，就按这版行程走。",
                 "Great — here's your itinerary as drafted.",
@@ -829,9 +829,10 @@ class RoundsMixin:
                     c for _n, c, _cap in [*deducted, *wish_cut, *displaced] if c
                 )
             )
-            _cap_txt = "、".join(
-                f"{c} 本次可排 {cap.get(c, 0)} 个" for c in _dc
-            ) or f"每城每次可排 {max(cap.values() or [0])} 个"
+            _cap_txt = (
+                "、".join(f"{c} 本次可排 {cap.get(c, 0)} 个" for c in _dc)
+                or f"每城每次可排 {max(cap.values() or [0])} 个"
+            )
             _back = _pn[0] if _pn else (_wn[0] if _wn else _dn[0])
             zh = (
                 "安排容量不够："
@@ -855,7 +856,9 @@ class RoundsMixin:
                 zh += f"，这次多勾的 {len(_dn)} 个先移出——" + "、".join(_dn)
                 en += f"; {len(_dn)} pick(s) were deducted for now: " + ", ".join(_dn)
             zh += "。想加回来就先减掉其它景点，再说「加上 " + _back + "」。"
-            en += '. Free up slots first, then say "add ' + _back + '" to bring one back.'
+            en += (
+                '. Free up slots first, then say "add ' + _back + '" to bring one back.'
+            )
             reply += " " + L(zh, en)
         if notes:
             reply += L(f"（{'；'.join(notes)}）", f" ({'; '.join(notes)})")

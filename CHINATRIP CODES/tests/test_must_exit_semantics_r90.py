@@ -28,8 +28,19 @@ from app.services.itinerary.request_coverage import (
 )
 
 
-def _visit(name, *, day=1, must=False, pinned=False, created=False, curated=False,
-           tier=None, start=None, end=None, city="上海"):
+def _visit(
+    name,
+    *,
+    day=1,
+    must=False,
+    pinned=False,
+    created=False,
+    curated=False,
+    tier=None,
+    start=None,
+    end=None,
+    city="上海",
+):
     return VisitItem(
         item_id=f"v-{name}",
         name=name,
@@ -87,8 +98,13 @@ def _rule4(plan):
 
 def test_rule4_exempts_must_untimed_on_transfer_day():
     tr = TransferItem(
-        item_id="t1", day=1, seq=1, start_time=time(14, 0), end_time=time(16, 0),
-        from_city="上海", to_city="苏州",
+        item_id="t1",
+        day=1,
+        seq=1,
+        start_time=time(14, 0),
+        end_time=time(16, 0),
+        from_city="上海",
+        to_city="苏州",
     )
     must = _visit("颐和园", must=True)
     plan = _plan([tr, must])
@@ -97,24 +113,36 @@ def test_rule4_exempts_must_untimed_on_transfer_day():
 
 def test_rule4_exempts_created_curated_tier3():
     tr = TransferItem(
-        item_id="t1", day=1, seq=1, start_time=time(14, 0), end_time=time(16, 0),
-        from_city="上海", to_city="苏州",
+        item_id="t1",
+        day=1,
+        seq=1,
+        start_time=time(14, 0),
+        end_time=time(16, 0),
+        from_city="上海",
+        to_city="苏州",
     )
-    plan = _plan([
-        tr,
-        _visit("手建", created=True),
-        _visit("精选", curated=True),
-        _visit("王牌", tier=3),
-        _visit("钉住", pinned=True),
-    ])
+    plan = _plan(
+        [
+            tr,
+            _visit("手建", created=True),
+            _visit("精选", curated=True),
+            _visit("王牌", tier=3),
+            _visit("钉住", pinned=True),
+        ]
+    )
     assert _rule4(plan) == []
 
 
 def test_rule4_still_errors_on_plain_untimed():
     """普通无时刻卡在跨城日仍必须硬失败——不静默漏检。"""
     tr = TransferItem(
-        item_id="t1", day=1, seq=1, start_time=time(14, 0), end_time=time(16, 0),
-        from_city="上海", to_city="苏州",
+        item_id="t1",
+        day=1,
+        seq=1,
+        start_time=time(14, 0),
+        end_time=time(16, 0),
+        from_city="上海",
+        to_city="苏州",
     )
     plan = _plan([tr, _visit("普通景点")])
     hits = _rule4(plan)
@@ -125,13 +153,13 @@ def test_rule4_still_errors_on_plain_untimed():
 
 
 def test_r3_demote_follows_must_visit_order():
-    plan = _plan([
-        _visit("后点名", must=True),
-        _visit("先点名", must=True),
-    ])
-    notes = demote_untimed_musts(
-        plan, must_order=["先点名", "后点名"]
+    plan = _plan(
+        [
+            _visit("后点名", must=True),
+            _visit("先点名", must=True),
+        ]
     )
+    notes = demote_untimed_musts(plan, must_order=["先点名", "后点名"])
     assert [u.name for u in plan.unplaced] == ["先点名", "后点名"]
     assert len(notes) == 2
 
