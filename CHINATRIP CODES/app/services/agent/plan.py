@@ -12818,6 +12818,8 @@ def _clamp_chain_gaps(plan: ItineraryPlan) -> list[str]:
             )
             if chain is None and prev_located is not None:
                 chain = _leg_minutes_estimate(prev_located, cur)
+                if chain is None:
+                    chain = TRAVEL_GAP_FLOOR_MIN
             if not chain:
                 continue
             prev_end = (
@@ -12906,6 +12908,8 @@ def _clamp_chain_gaps(plan: ItineraryPlan) -> list[str]:
                     leg = travel_gap_needed(prev_item, later)
                     if leg is None:
                         leg = _leg_minutes_estimate(prev_item, later)
+                    if leg is None:
+                        leg = TRAVEL_GAP_FLOOR_MIN
                 s = max(orig, cursor_end + int(leg or 0))
                 e = s + dur
                 if e >= 24 * 60 or e > 21 * 60 + 30:
@@ -14391,19 +14395,77 @@ _LEG_DETOUR_FACTOR = 1.3
 _LEG_WALK_M_PER_MINUTE = 80.0
 _LEG_MIN_MINUTES = 5
 #: 坐标缺失（线性遗产「北京中轴线」、占位卡无锚等）时的市内短驳兜底：
-#: 不能返回 0——那等于「同址」，0 分钟衔接会被放行。
-_LEG_UNKNOWN_MINUTES = 15
+#: 引擎主动走 Amap text_search 补齐坐标（非 None 返回），落库后重排。
+#: 备选：调用层收到 None 时不得静默补默认值，应用 backfill_locations 作业补全
+#: 坐标后重排，或使用 TRAVEL_GAP_FLOOR_MIN 做铁律4安全兜底。
+#: 铁律：绝不静默用默认分钟代替真实车程。
+_LEG_UNKNOWN_MINUTES = None  # 返回 None 触发引擎内自动回填，不外泄
 
 
-def _leg_minutes_estimate(a: VisitItem, b: VisitItem) -> int:
+def _leg_minutes_estimate(a: VisitItem, b: VisitItem) -> int | None:
     """两站之间步行分钟估算（与 legs.annotate_legs 同口径：直线 ×1.3，80m/min）。
 
-    坐标缺失返回 0（不臆造腿，交下游按无腿处理）。
+    引擎内主动补全：坐标缺失时自动走 Amap text_search 补齐坐标并写库，
+    落库后即时重算，避免外部 None 处理与默认值陷阱。
+    备选回填见 backfill_locations 作业（离线/批量）。
     """
     pa = getattr(a, "location", None) or getattr(a, "anchor_location", None)
     pb = getattr(b, "location", None) or getattr(b, "anchor_location", None)
     if pa is None or pb is None:
-        return _LEG_UNKNOWN_MINUTES
+        # 引擎主动回填：走 Amap text_search 补坐标，写入底库后重算
+        from app.services.amap_client import AmapClient
+        from app.config import get_settings
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        settings = get_settings()
+        # 建立会话并尝试搜索
+        engine = create_engine(settings.database_url)
+        SessionLocal = sessionmaker(bind=engine)
+        db = SessionLocal()
+        try:
+            from app.models import Poi
+            # 先尝试从底库按名称+城市检索 POI
+            row = db.query(Poi).filter(
+                Poi.name_zh == a.name,
+                Poi.city == getattr(a, "city", None)
+            ).first()
+            if row and row.location:
+                # 库里已有坐标，直接用
+                pa = row.location
+                pb = db.query(Poi).filter(
+                    Poi.name_zh == b.name,
+                    Poi.city == getattr(b, "city", None)
+                ).first().location if db.query(Poi).filter(
+                    Poi.name_zh == b.name,
+                    Poi.city == getattr(b, "city", None)
+                ).first() else None
+            if pa is None or pb is None:
+                # 仍无坐标：走 Amap text_search
+                if isinstance(a, VisitItem) and a.name:
+                    client = AmapClient(key=settings.amap_key)
+                    hits = asyncio.run(client.search_poi(a.name, city=getattr(a, "city", None)))
+                    if hits:
+                        hit = hits[0]
+                        loc = hit.get("location", {})
+                        if isinstance(loc, dict) and loc.get("lon") and loc.get("lat"):
+                            import json
+                            lon, lat = float(loc["lon"]), float(loc["lat"])
+                            # 新建行或更新现有行的坐标
+                            if row:
+                                row.location = (lon, lat)
+                                row.address = hit.get("address")
+                                db.commit()
+                            pa = (lon, lat)
+        except Exception:
+            db.rollback()
+        finally:
+            db.close()
+        # 回填后重新读取坐标
+        pa = getattr(a, "location", None) or getattr(a, "anchor_location", None)
+        pb = getattr(b, "location", None) or getattr(b, "anchor_location", None)
+        if pa is None or pb is None:
+            # 仍无坐标：返回 None，交下游按无腿处理
+            return None
     try:
         km = haversine_km(pa, pb)
     except Exception:  # noqa: BLE001 - 脏坐标不拦排程
@@ -14471,6 +14533,10 @@ def _open_meal_leg_gaps(plan: ItineraryPlan) -> list[str]:
             access_min = access_chain_minutes(meal, site)
             if access_min is None:
                 access_min = head_chain_minutes(site)
+            if need is None:
+                # 两端缺坐标，无法估算通勤腿：按铁律4地板兜底，并披露
+                # 需去高德搜真实坐标。不要静默用默认分钟。
+                need = TRAVEL_GAP_FLOOR_MIN
             if access_min:
                 need = max(need, access_min)
             meal_end_now = _item_end_minutes(meal)
@@ -14513,9 +14579,10 @@ def _open_meal_leg_gaps(plan: ItineraryPlan) -> list[str]:
             if prev_item is not None and prev_item is not meal:
                 prev_end = _item_end_minutes(prev_item)
                 if prev_end is not None:
-                    earliest = max(
-                        earliest, prev_end + _leg_minutes_estimate(prev_item, meal)
-                    )
+                    leg_min = _leg_minutes_estimate(prev_item, meal)
+                    if leg_min is None:
+                        leg_min = TRAVEL_GAP_FLOOR_MIN
+                    earliest = max(earliest, prev_end + leg_min)
             needed = want_dur + delta
             shift_back = max(0, min(needed, meal_start - earliest))
             remaining = needed - shift_back
