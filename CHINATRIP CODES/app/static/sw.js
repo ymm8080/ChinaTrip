@@ -135,7 +135,8 @@
 // v182 2026-11-30: 规划前景点清单确认轮（用户令「应该在下面的 CONVERSATION 里互动得到 CONFIRMATION」）——首版行程出图前，对话区先出按城市分组的景点清单确认卡：蓝色＝已排入（点一下取消），每城「未纳入」备选可点选加入，主按钮「✅ 确认，按此规划」；确认后直接出行程，有改动按选择调整。开局请求带 confirm_sites 开关（旧调用方零变化）。新增词条 plan.sites.notIncluded／confirmPlan／echoPlan／echoDropped／echoAdded／applyingPlan。改了 index.html + i18n.js + 后端（api/plan.py、trip_orchestrator/rounds.py 与 session.py、agent/plan.py），必须 bump 拉新缓存壳（v180、v181 被并行轮先用，顺延）。
 // v183 2026-12-03: 计划页重排解卡（用户令「城际交通腿挪不到前一天，要允许重排——景点插入、删除等也一样」）——①落点锚只认真可拖块：桥卡/打车卡/回城卡（leg-bridge-/taxi-board-/access-return-）只是响应副本渲染件，此前被当 after_item_id 上报，后端认不出即 422 打断整手拖拽；现 planCard 给这类卡打 data-synth=1，onEnd 与备选 chip 落点都跳过它往前找真锚。②后端 /move 与 /insert-alt 取消 after_not_found：认不出的锚降级（景点/插入=日首，城际腿=按时刻找位），腿行之间也可互为锚。③拖城际腿搬家不再静默删当天景点（同城前日挪不动就留原地清时刻+回复点名）。④拖到当天末尾＝那天玩完再走：腿按落点重排出发时刻、夜卡顺到落地后、次日城序随腿重算，桥卡不再横跨城际腿。改了 index.html + 后端（agent/plan.py、api/plan.py、assembly/bridges.py），必须 bump 拉新缓存壳。
 // v184 2026-12-03: 景点清单确认卡四改 + 取值优先级（用户四条令 + 纠正令）——①清单卡读心愿单：本行程城市里没排上的心愿行以「❤️ 心愿单」行上卡、默认预选（此前只认已排+每城4个备选，心愿排不上就彻底看不见）。②候选补齐：备选池 4→12 条、候选池 12→40。③每城一枚补充输入框「＋ 加入本城」（顿号/逗号/分号/换行分隔，回车即加），随 mandatory 按城回传。④超选正面回应：卡上给「已选 n / 本城本次可排 m 个（天数×4）」，超出按优先级扣减、回复点名谁被挤掉。⑤优先级重排（纠正令）：手填/对话点名 > 心愿单 > 已排 > 未纳入——已排景点位子不够也让位（只撤卡不记排除，可点回）。同批：✏️ 换景点面板恢复「按城市列全部候选」（长名站点靠名字搜不出东西，功能看着消失的根因）。改了 index.html + i18n.js + 后端（api/plan.py、api/pois.py、rounds.py、session.py、agent/plan.py），必须 bump 拉新缓存壳。
-const VERSION = 'v184';
+// v185 2026-12-04: 输入法组字期间的回车不再触发规划（用户实测：打「上海 2 天，北京」时按回车确认「北京」候选，最后一座城天数还没输完就开局）——规划输入框与翻译输入框统一走 bindImeAwareEnter，拦 isComposing/keyCode 229/紧随 compositionend 的尾随回车；正常回车仍发送。改了 index.html，必须 bump 拉新缓存壳。
+const VERSION = 'v185';
 const CACHE = 'chinatrip-h5-' + VERSION;
 const SHELL = [
   './', './index.html', './i18n.js', './qrcode.min.js', './sortable.min.js', './manifest.webmanifest', './agent.html',

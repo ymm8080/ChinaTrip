@@ -45,7 +45,7 @@ def _visit(iid, name, start=(9, 0), end=(10, 30), name_en=None):
 def _app_with(items, must, unplaced=None):
     agent = PlanningAgent(_NoLLMAdapter())
 
-    async def _noop_refresh_legs(session):
+    async def _noop_refresh_legs(session, **_kw):
         return None
 
     agent.refresh_legs = _noop_refresh_legs
@@ -211,7 +211,7 @@ def test_get_persists_audit_before_save():
     状态）。GET 的审计必须发生在 save 之前。"""
     agent = PlanningAgent(_NoLLMAdapter())
 
-    async def _noop_refresh_legs(session):
+    async def _noop_refresh_legs(session, **_kw):
         return None
 
     agent.refresh_legs = _noop_refresh_legs

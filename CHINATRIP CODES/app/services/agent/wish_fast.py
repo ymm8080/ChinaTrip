@@ -44,6 +44,9 @@ logger = logging.getLogger(__name__)
 _MAX_TEXT_CHARS = 32
 #: 让位上限（同一天最多挤掉几张低档卡）
 _MAX_EVICT = 3
+#: 整日量级件（远郊专线/班车）的让位上限：它要腾的是一整天（含往返接驳
+#: 常超 7 小时），3 张按市内景点拍的额度不够，但也不能把一天清空。
+_MAX_EVICT_FULL_DAY = 5
 
 #: 句子里出现这些词就不是「单点加心愿」——其它动作/条件交 LLM 主车道
 _BLOCKERS = (
@@ -301,6 +304,34 @@ def _insert_position(day, location: GeoPoint | None) -> int:
     return len(items)
 
 
+def _round_trip_access_minutes(item: VisitItem) -> int:
+    """该点往返接驳的净占用分钟（单程车上+末段+候车，往返各一份）。
+
+    只认 train/shuttle/ferry 三种有班次的接驳；市内点返回 0，继续走打车
+    模型（与 poi_access.attach_access 的挂载面一致）。候车按档案里的实测
+    值算一份——去程和回程各等一次，这是保守下界，不含等不到车的兜底。
+    """
+    if (item.access_mode or "") not in ("train", "shuttle", "ferry"):
+        return 0
+    service = item.access_service_minutes or 0
+    last = item.access_last_mile_minutes or 0
+    wait = item.access_wait_minutes or 0
+    if service <= 0:
+        return 0
+    return 2 * (service + last + wait)
+
+
+def _max_evict_for(item: VisitItem) -> int:
+    """让位额度按「这个件要占多久」给：整日量级件给整日额度。
+
+    判据用接驳往返 ≥4 小时（240 分钟）——慕田峪这类单程 90 分钟专线+末段
+    8 分钟，往返约 200 分钟已属整日；市内件恒为 0，额度仍是 _MAX_EVICT。
+    """
+    if _round_trip_access_minutes(item) >= 240:
+        return _MAX_EVICT_FULL_DAY
+    return _MAX_EVICT
+
+
 def _is_removable(item: VisitItem) -> bool:
     """让位候选：非用户钉、非必去、非手建/精选、非餐宿卡。"""
     if not isinstance(item, VisitItem):
@@ -414,6 +445,100 @@ def _rank_days(days, location: GeoPoint | None) -> list[int]:
         scored.append((km, day.day))
     scored.sort()
     return [day for _km, day in scored]
+
+
+#: 顺排日窗（plan.py:13191 的 9:00…21:30）——只用来给「加一天装不装得下」
+#: 一个保守判断，不参与实际排期，也不改变求解口径。
+_DAY_WINDOW_MIN = 750
+
+
+def _effective_occupancy_minutes(poi: dict, city: str) -> int:
+    """这个心愿真正要占多少分钟：游览时长 + 往返接驳（班次件）。
+
+    与 _round_trip_access_minutes 同一口径；此处从 poi dict 直接算（落位
+    失败时还没有 VisitItem）。档案源未注入时只算游览时长，行为与旧版一致。
+    """
+    try:
+        base = int(poi.get("suggested_duration_min") or poi.get("duration_min") or 0)
+    except (TypeError, ValueError):
+        base = 0
+    if base <= 0:
+        base = 90
+    try:
+        from app.services import poi_access
+
+        prof = poi_access.profile_for(city, str(poi.get("name") or "")) or {}
+    except Exception:  # noqa: BLE001 — 档案读失败一律按纯游览时长算
+        prof = {}
+    if (prof.get("access_mode") or "") not in ("train", "shuttle", "ferry"):
+        return base
+    try:
+        service = int(prof.get("access_service_minutes") or 0)
+        wait = int(prof.get("access_wait_minutes") or 0)
+        last = int(prof.get("access_last_mile_minutes") or 0)
+    except (TypeError, ValueError):
+        return base
+    if service <= 0:
+        return base
+    return base + 2 * (service + wait + last)
+
+
+def _unplaced_options(plan: ItineraryPlan, *, city: str, poi: dict) -> dict:
+    """排不下时算出「哪天最空 / 加一天能否装下 / 撤哪几张能腾位」。
+
+    纯读盘、零修改。给用户的选项必须算得成立：餐宿锚要占掉日窗，撤卡
+    的分钟数也要真够（swap_helps），否则附言改说「加一天更稳」。
+    """
+    days = [d for d in plan.days if _city_eq(d.base_city, city)] or list(plan.days)
+    rows: list[dict] = []
+    for day in days:
+        visits = [
+            it
+            for it in day.items
+            if isinstance(it, VisitItem)
+            and (it.category or "") not in ("food", "hotel")
+        ]
+        minutes = sum(int(it.duration_minutes or 0) for it in visits)
+        fixed = sum(
+            int(it.duration_minutes or 0)
+            for it in day.items
+            if isinstance(it, VisitItem) and (it.category or "") in ("food", "hotel")
+        )
+        weak = sorted(
+            (it for it in visits if _is_removable(it)),
+            key=lambda it: _victim_key(it, None),
+            reverse=True,
+        )[:3]
+        rows.append(
+            {
+                "day": day.day,
+                "visits": len(visits),
+                "minutes": minutes,
+                "fixed_minutes": fixed,
+                "weak": [it.name for it in weak],
+                "weak_minutes": [int(it.duration_minutes or 0) for it in weak],
+            }
+        )
+    least = (
+        min(rows, key=lambda r: (r["visits"], r["minutes"], r["day"])) if rows else None
+    )
+    needed = _effective_occupancy_minutes(poi, city)
+    # 「换掉这几张就能腾出一整天」必须算得成立才说：扣掉餐宿锚后的空档
+    # 加上撤掉的卡时长，得装得下这个件的有效占用，否则就是空头支票。
+    free = 0
+    swap_helps = False
+    if least:
+        free = max(0, _DAY_WINDOW_MIN - least["fixed_minutes"] - least["minutes"])
+        swap_helps = free + sum(least["weak_minutes"][:2]) >= needed
+    return {
+        "least_day": least["day"] if least else None,
+        "least_visits": least["visits"] if least else 0,
+        "least_hours": round(least["minutes"] / 60.0, 1) if least else 0.0,
+        "weak": least["weak"] if least else [],
+        "effective_hours": round(needed / 60.0, 1),
+        "add_day_fits": 0 < needed <= _DAY_WINDOW_MIN,
+        "swap_helps": swap_helps,
+    }
 
 
 def _insert_positions(day, location: GeoPoint | None) -> list[int]:
@@ -568,8 +693,20 @@ def _attempt_on_day(
             continue
         other.start_time = None
         other.end_time = None
+    # 接驳档案挂载（R88c）：班次类远郊件必须先挂上专线链，后面的顺排与
+    # 让位才看得见「往返接驳也是占用」。档案源由 PlanningAgent 显式注入
+    # （plan.py 的 configure_profiles）；未注入时 city_profiles 返回 {}，
+    # 行为与本改动前完全一致（测试/离线不被 DB 口径污染）。
+    try:
+        from app.services import poi_access
+
+        poi_access.attach_access(candidate, poi_access.city_profiles(city))
+    except Exception:  # noqa: BLE001 — 档案不可用一律回退打车模型，不阻断快路径
+        logger.warning("plan: access attach failed for %s in %s", name, city)
     plan_mod._fallback_sequence_times(candidate, keep_list_order=True)
-    removed = _evict_until_clean(candidate, day, item, location)
+    removed = _evict_until_clean(
+        candidate, day, item, location, max_evict=_max_evict_for(item)
+    )
     if removed is None:
         logger.info("plan: fast wish no slot for %s on day %s", name, day_no)
         return None
@@ -599,15 +736,25 @@ def _attempt_on_day(
 
 
 def _evict_until_clean(
-    plan: ItineraryPlan, day, new_item: VisitItem, location: GeoPoint | None
+    plan: ItineraryPlan,
+    day,
+    new_item: VisitItem,
+    location: GeoPoint | None,
+    *,
+    max_evict: int | None = None,
 ) -> list[VisitItem] | None:
     """把当天排不上时刻的弱件按「档号大=弱、远者先走」逐张让出，直到当天
     全部有时刻；让位件记入 plan.unplaced（H5 可替换 chips）。
-    返回 None = 让位到顶仍有未排件（整日真装不下，交回主车道）。"""
+    返回 None = 让位到顶仍有未排件（整日真装不下，交回主车道）。
+
+    max_evict：本次让位额度。整日量级的班次件（远郊专线）要腾的是整天，
+    额度由 `_max_evict_for` 给出；缺省沿用 _MAX_EVICT。
+    """
     from app.services.agent import plan as plan_mod
 
+    cap = _MAX_EVICT if max_evict is None else max_evict
     removed: list[VisitItem] = []
-    while len(removed) < _MAX_EVICT:
+    while len(removed) < cap:
         untimed = [
             other
             for other in day.items
@@ -1140,6 +1287,9 @@ async def try_fast_wish(agent, session, text: str, diag: dict | None = None):
                 "city": city or "",
                 "duration_min": poi.get("suggested_duration_min")
                 or poi.get("duration_min"),
+                # R88d：附言不能再只给方向——把「哪天最空/加一天能否装下/
+                # 撤哪几张」算好带出去。纯读盘，不改变 fast path 的返回语义。
+                "options": _unplaced_options(plan, city=city or "", poi=poi),
             }
         return None
     if _hard_messages(placement.plan) - before:

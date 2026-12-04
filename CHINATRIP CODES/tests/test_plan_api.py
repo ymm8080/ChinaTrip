@@ -2079,7 +2079,7 @@ def test_duration_refreshes_legs_and_persists():
     agent = PlanningAgent(StubAdapter([V0_JSON]))
     calls: list[str] = []
 
-    async def _spy(session) -> None:
+    async def _spy(session, **_kw) -> None:
         calls.append("refresh")
 
     agent.refresh_legs = _spy  # type: ignore[method-assign]
@@ -2283,7 +2283,7 @@ def test_item_mutations_trigger_leg_refresh():
     agent = PlanningAgent(StubAdapter([V0_JSON] * 4))
     calls: list[str] = []
 
-    async def _spy(session) -> None:
+    async def _spy(session, **_kw) -> None:
         calls.append("refresh")
 
     agent.refresh_legs = _spy  # type: ignore[method-assign]

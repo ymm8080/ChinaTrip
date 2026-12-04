@@ -25,7 +25,7 @@ import uuid
 from collections.abc import Callable
 from datetime import date as _date
 from datetime import datetime, time, timedelta, timezone
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Literal
 
 from app.services.agent.hotel_stays import (
@@ -34106,6 +34106,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         morning_only: bool = False,
         reopen_days: set[int] | None = None,
         day1_floor_minutes: int | None = None,
+        deadline: float | None = None,
     ) -> list[str]:
         """收尾第③步的候选池装配（2026-11-15 拍板，2026-11-16 接线）。
 
@@ -34124,19 +34125,28 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             if str(u.name or "") in set(avoid or ()):
                 continue
             bench.append(u)
-        for city in plan.cities:
-            try:
-                rows = await asyncio.to_thread(
-                    self._poi_details.top_pois_in_city, city, 200
+        # R91（2026-12-04）读闸墙钟预算：逐城 top200 是本闸最重的 DB 段
+        # （10 天 4 城 = 800 行 + 逐条过滤），冷缓存首开会把它和腿实测串成
+        # 一条分钟级长链。预算一过就只走零 IO 的 unplaced 回流（下面 bench
+        # 里已装好），库池扫描留到下次打开。
+        if not (deadline is not None and monotonic() > deadline):
+            for city in plan.cities:
+                try:
+                    rows = await asyncio.to_thread(
+                        self._poi_details.top_pois_in_city, city, 200
+                    )
+                except Exception:
+                    logger.warning(
+                        "plan: top_pois_in_city failed for %s", city, exc_info=True
+                    )
+                    continue
+                bench.extend(
+                    _bench_candidates_from_library(
+                        rows, city=city, avoid=set(avoid or ())
+                    )
                 )
-            except Exception:
-                logger.warning(
-                    "plan: top_pois_in_city failed for %s", city, exc_info=True
-                )
-                continue
-            bench.extend(
-                _bench_candidates_from_library(rows, city=city, avoid=set(avoid or ()))
-            )
+        else:
+            logger.info("plan: fill-leftover library pool scan skipped (budget)")
         return _fill_leftover_with_diverse_sights(
             plan,
             avoid=set(avoid or ()),
@@ -34147,7 +34157,11 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         )
 
     async def fill_leftover_gaps(
-        self, session: PlanSession, *, morning_only: bool = False
+        self,
+        session: PlanSession,
+        *,
+        morning_only: bool = False,
+        deadline: float | None = None,
     ) -> list[str]:
         """空档补点（收尾第③步）的公开入口：正常生成与开档刷新都调它。
 
@@ -34275,6 +34289,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             morning_only=morning_only,
             reopen_days=set(demoted_days),
             day1_floor_minutes=day1_floor_minutes,
+            deadline=deadline,
         )
         if notes:
             # 补点后必须再过地理不变式：紧簇归位 + 簇日纯度（2026-11-16）。
@@ -34395,7 +34410,9 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             )
         return notes
 
-    async def refresh_legs(self, session: PlanSession) -> None:
+    async def refresh_legs(
+        self, session: PlanSession, *, deadline: float | None = None
+    ) -> None:
         """规划页条目变更后的实测腿刷新（用户拍板 2026-10-28）。
 
         拖拽移动/删除会改变相邻对：annotate 基线（纯数学，覆盖变更后全部
@@ -34442,7 +34459,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         if self._amap is None:
             return
 
-        await self._enrich_legs(session.plan)
+        await self._enrich_legs(session.plan, deadline=deadline)
 
     @staticmethod
     def _adopt_legacy_meal_anchors(plan: ItineraryPlan) -> None:
@@ -34459,7 +34476,11 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     item.anchor_from_prev = True
 
     async def _enrich_legs(
-        self, plan: ItineraryPlan, *, amap_slots: asyncio.Semaphore | None = None
+        self,
+        plan: ItineraryPlan,
+        *,
+        amap_slots: asyncio.Semaphore | None = None,
+        deadline: float | None = None,
     ) -> None:
         """Upgrade straight-line legs to measured route legs.
 
@@ -34595,7 +34616,14 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         for a, city, key in return_jobs:
             jobs.append(("drive_return", a, key, None, None, city))
         done = []
+        _budget_skipped = 0
         for i in range(0, len(jobs), 6):
+            # R91（2026-12-04）读闸墙钟预算：24 对腿 × amap 单次超时叠在一条
+            # 冷缓存首开链上会把 GET 拖到分钟级。预算一过即停发新腿——已发
+            # 的仍收尾，未发的保留直线估算，披露后下次打开继续实测。
+            if deadline is not None and monotonic() > deadline:
+                _budget_skipped += len(jobs) - i
+                break
             chunk = jobs[i : i + 6]
             outcomes = await asyncio.gather(
                 *[
@@ -34664,6 +34692,9 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             ]
             done2 = []
             for i in range(0, len(jobs2), 6):
+                if deadline is not None and monotonic() > deadline:
+                    _budget_skipped += len(jobs2) - i
+                    break
                 chunk = jobs2[i : i + 6]
                 outcomes = await asyncio.gather(
                     *[
@@ -34696,6 +34727,24 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 self._leg_cache[key] = (km_real, minutes)
                 _apply_drive_fields(item, city, value, vendor)
             done.extend(done2)
+        # R91：预算命中要留痕（铁律诚实——「按直线估算」不能被当成实测），
+        # 跑满时撤掉旧的陈旧披露，别让一次限流在 assumptions 里永久挂着。
+        _STALE_MARK = "下次打开继续实测"
+        if _budget_skipped:
+            note = (
+                f"本次打开为控制等待时长，{_budget_skipped} 条车程/步行腿按直线"
+                f"估算，{_STALE_MARK}"
+            )
+            if note not in (plan.assumptions or []):
+                plan.assumptions.append(note)
+            logger.warning(
+                "plan: leg enrich budget hit, %d leg(s) left as estimate",
+                _budget_skipped,
+            )
+        else:
+            plan.assumptions = [
+                a for a in (plan.assumptions or []) if _STALE_MARK not in str(a)
+            ]
         logger.info(
             "plan: legs %d route calls in %.2fs", len(done), perf_counter() - started
         )
