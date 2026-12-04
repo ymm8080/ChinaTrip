@@ -263,7 +263,6 @@ class StartNluMixin:
                 return session
             if notes:
                 session.brief_notes = [*session.brief_notes, *notes]
-        session = await self._generate_v0(session)
         # 生成前清单确认轮（2026-12-04 用户令「PLANNING ENGINE RUNS 3
         # MINUTES TO RESPOND SITE CANDIDATES LIST FOR EACH CITY — FIX」）：
         # confirm_sites_first=True 时不再先跑 ~3 分钟的完整生成才弹各城
