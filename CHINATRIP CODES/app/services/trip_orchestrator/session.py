@@ -60,6 +60,11 @@ class PlanSession(BaseModel):
     # 此；引擎重解物化建腿时应用，跨 replan 存活（此前只活在旧 plan 的
     # TransferItem 上，重解重建腿即丢）。缺省空 = 零行为变化。
     leg_overrides: dict[str, dict[str, str]] = Field(default_factory=dict)
+    # 2026-12-03 用户令「景点清单确认卡没有读心愿单」：清单轮开着时，行程
+    # 城市里还没排进行程的心愿单行（城市 → 景点名）也要上卡——之前卡片只
+    # 认「已排景点 + 每城 4 个备选」，心愿单里明确想去的点排不上就彻底看
+    # 不见。默认预选（心愿=用户自己点过的意图），点掉=本次不排。
+    pending_site_wishes: dict[str, list[str]] = Field(default_factory=dict)
     # 文字里读出的「第一天出发时刻」（2026-11-17「LEAVE HOTEL ON 11AM」
     # 案）：v0 生成后把第 1 天第一张景点卡 retime 到该时刻（酒店晨卡跟
     # 随），不建交通腿；落位一次即清，不跨回合重放。

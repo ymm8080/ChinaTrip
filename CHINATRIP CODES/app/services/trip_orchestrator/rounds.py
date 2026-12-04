@@ -118,8 +118,12 @@ _SITE_LIST_SYSTEM_ID_PREFIXES = (
     "access-return-",
     "xfer-",
 )
-_SITE_LIST_MAX_ALTS = 4  # 每城「未纳入」备选上限
-_SITE_LIST_ALT_POOL = 12  # 取引擎候选池同源的头部若干行
+_SITE_LIST_MAX_ALTS = 12  # 每城「未纳入」备选上限
+_SITE_LIST_ALT_POOL = 40  # 取引擎候选池同源的头部若干行
+# 每城每天能排的景点上限：与 cp-sat 模型同口径（model/c09_c16.py
+# SIGHT_CAP_PER_DAY=4）。清单卡用它算「本城还能排几个」，超选按它扣减并
+# 明确告诉用户扣了哪些（2026-12-03 用户令「超出安排容量要回应扣减」）。
+_SITE_CAP_PER_DAY = 4
 # 清单轮打字回答的保守读法：「去掉 X」只取消点到的、「加上 X」只加入点到的。
 _PLAN_DROP_RE = re.compile(
     r"去掉|去除|不要|不去|删掉|取消|不加|\b(?:drop|remove|without|skip)\b"
@@ -229,15 +233,21 @@ class RoundsMixin:
         session: PlanSession,
         mandatory: list[str],
         sequence: str | None = None,
+        *,
+        extra: dict[str, list[str]] | None = None,
     ) -> tuple[PlanSession, str, ChangeSummary | None]:
         """H5 chip-confirm path (product rule 2026-10-20): the picked
         必去 names ride straight to the wishlist write + pipeline —
-        no composed text, no re-parsing; unpicked sites never land."""
+        no composed text, no re-parsing; unpicked sites never land.
+
+        extra=清单卡上每城手填的补充点（城市 → 地名），只有清单轮用。"""
         session = session.model_copy(deep=True)
         if _site_list_round_open(session):
             # 景点清单确认轮（首版行程已排好）：没改直接放行；有改按「取消=
             # 删卡+排除、加入=必去插位」调整现有行程，不整盘重排。
-            return await self._confirm_plan_sites(session, mandatory, echo=True)
+            return await self._confirm_plan_sites(
+                session, mandatory, echo=True, extra_cities=extra
+            )
         _seq = str(sequence or "").strip().lower()
         if _seq in ("keep", "replan"):
             # R25：站点卡上的顺序选边（keep=按文字日程的天下钉 / replan=天气地理重排）
@@ -302,11 +312,25 @@ class RoundsMixin:
             session.sites_confirmed = True
             return False
         self._write_site_list(session, groups)
-        session.pending_site_alts = self._site_list_alts(session, groups)
-        for city, names in session.pending_site_alts.items():
-            for name in names:
-                session.site_cities.setdefault(name, city)
-        for name in session.pending_sites:
+        wishes = self._site_list_wishes(session, groups)
+        session.pending_site_wishes = wishes
+        session.pending_site_alts = self._site_list_alts(
+            session,
+            groups,
+            extra_blocked=[n for names in wishes.values() for n in names],
+        )
+        # 两张面分开遍历：同城键（「上海」）在心愿/备选里重名，合并会互相覆盖
+        for mapping in (session.pending_site_wishes, session.pending_site_alts):
+            for city, names in mapping.items():
+                for name in names:
+                    # 空值也要补（引擎缝/心愿吸收可能先落了空城键，setdefault 补不进去）
+                    if not session.site_cities.get(name):
+                        session.site_cities[name] = city
+        for name in {
+            *session.pending_sites,
+            *[n for names in session.pending_site_wishes.values() for n in names],
+            *[n for names in session.pending_site_alts.values() for n in names],
+        }:
             session.site_kinds.setdefault(name, "sight")
         session.pending_sites_source = "plan"
         session.state = "site_confirm"
@@ -360,12 +384,17 @@ class RoundsMixin:
         return tier is not None and int(tier) <= 2
 
     def _site_list_alts(
-        self, session: PlanSession, groups: dict[str, list[str]]
+        self,
+        session: PlanSession,
+        groups: dict[str, list[str]],
+        *,
+        extra_blocked: list[str] | None = None,
     ) -> dict[str, list[str]]:
         """每城「未纳入」备选：与引擎候选池同源（top_pois_in_city）——头部
         景点优先，不足再按池序补齐，每城至多 _SITE_LIST_MAX_ALTS 个；已在
-        行程里、已是必去（未排上的必去另有「想去」面）或用户已排除的不列；
-        行程里没有该城的景点就不列（无可对比）。"""
+        行程里、已是必去（未排上的必去另有「想去」面）、心愿单面（
+        extra_blocked）或用户已排除的不列；行程里没有该城的景点就不列
+        （无可对比）。"""
         from app.services.agent.plan import _same_site
 
         store = self._poi_details
@@ -376,6 +405,7 @@ class RoundsMixin:
             *planned,
             *(session.must_visits or []),
             *(session.avoid_sites or []),
+            *(extra_blocked or []),
         ]
 
         planned_cities = {_canonical_city(c) for c in groups}
@@ -404,6 +434,81 @@ class RoundsMixin:
                 out[_canonical_city(city)] = picked
         return out
 
+    def _site_list_wishes(
+        self, session: PlanSession, groups: dict[str, list[str]]
+    ) -> dict[str, list[str]]:
+        """清单卡的「心愿单」面（2026-12-03 用户令「景点清单确认卡没有读
+        心愿单」）：行程城市里、这次行程还没排上的心愿行——含挂在别的行程
+        上的排期行（对新行程视同心愿，与 _absorb_wishlist 同口径）。用户
+        明确不要的（exclusion_flag / 排除项）不列；已在本城清单里的不重复
+        列。空城行：单城行程归该城，多城行程定不出城就不猜（宁缺不错排）。"""
+        if self._trip_items is None:
+            return {}
+        from app.services.agent.plan import _same_site, logger
+
+        cur_itin = session.plan.itinerary_id if session.plan else None
+        account = getattr(session, "account_id", None)
+        try:
+            buckets = self._trip_items.list_groups(None, session.device_id, account)
+        except Exception:
+            logger.warning("plan: site-list wishlist read failed", exc_info=True)
+            return {}
+        rows = list(buckets.get("wishlist") or [])
+        rows += [
+            r
+            for r in (buckets.get("scheduled") or [])
+            if r.get("itinerary_id") != cur_itin
+        ]
+        planned = [n for names in groups.values() for n in names]
+        planned_cities = {_canonical_city(c) for c in groups}
+        single_city = (
+            next(iter(planned_cities)) if len(planned_cities) == 1 else ""
+        )
+        out: dict[str, list[str]] = {}
+        for row in rows:
+            name = str(row.get("name") or "").strip()
+            if not name or name.startswith(("http://", "https://")):
+                continue
+            if row.get("exclusion_flag"):
+                continue
+            if any(_same_site(name, b) for b in planned if b):
+                continue
+            if any(_same_site(name, a) for a in (session.avoid_sites or []) if a):
+                continue
+            city = _canonical_city(str(row.get("city") or ""))
+            if city not in planned_cities:
+                if city or not single_city:
+                    continue
+                city = single_city
+            bucket = out.setdefault(city, [])
+            if any(_same_site(name, b) for b in bucket):
+                continue
+            bucket.append(name)
+        return {
+            city: names[:_SITE_LIST_MAX_ALTS] for city, names in out.items() if names
+        }
+
+    @staticmethod
+    def _site_capacity_by_city(session: PlanSession) -> dict[str, int]:
+        """每城本次能排的景点位数：城基准天数 × SIGHT_CAP_PER_DAY（与 cp-sat
+        同口径）。清单卡用它给出「还能加几个」，超选时按它扣减并披露。"""
+        cap: dict[str, int] = {}
+        plan = session.plan
+        if plan is not None:
+            for day in plan.days:
+                key = _canonical_city(day.base_city or "")
+                if not key:
+                    continue
+                cap[key] = cap.get(key, 0) + _SITE_CAP_PER_DAY
+        if not cap:
+            # 无盘（理论不达）：按总天数均摊给每城，宁可宽一点也不误扣。
+            keys = [_canonical_city(c) for c in (session.cities or []) if c]
+            keys = [k for k in keys if k]
+            if keys:
+                per = max(1, (session.days or 1) * _SITE_CAP_PER_DAY // len(keys))
+                cap = {k: per for k in keys}
+        return cap
+
     async def _answer_plan_site_confirm(
         self, session: PlanSession, text: str
     ) -> tuple[PlanSession, str, ChangeSummary | None]:
@@ -421,8 +526,19 @@ class RoundsMixin:
         )
 
         pending = list(session.pending_sites)
+        # 心愿单面与备选同权可点名加入（2026-12-03）：卡片上列出的点，打字
+        # 「加上 X」也要认。
         alt_names = [
-            n for names in (session.pending_site_alts or {}).values() for n in names
+            *(
+                n
+                for names in (session.pending_site_wishes or {}).values()
+                for n in names
+            ),
+            *(
+                n
+                for names in (session.pending_site_alts or {}).values()
+                for n in names
+            ),
         ]
         all_names = pending + alt_names
         if _site_keep_all(text, all_names):
@@ -459,24 +575,111 @@ class RoundsMixin:
         return session, question, None
 
     async def _confirm_plan_sites(
-        self, session: PlanSession, mandatory: list[str], *, echo: bool = False
+        self,
+        session: PlanSession,
+        mandatory: list[str],
+        *,
+        echo: bool = False,
+        extra_cities: dict[str, list[str]] | None = None,
     ) -> tuple[PlanSession, str, ChangeSummary | None]:
         """清单确认轮的落点：没改 → 直接放行已排好的那版；有改 → 取消的
         删卡并记入排除（同时撤出必去，防重排回魂），加入的按必去插进现有
         行程——其余卡不动，不整盘重排。mandatory=整份保留清单（含加入的）；
-        重排顺手补进来的候选不留在行程里（用户只确认过他看过的那份清单）。"""
+        重排顺手补进来的候选不留在行程里（用户只确认过他看过的那份清单）。
+
+        2026-12-03 三处扩口：①心愿单面（pending_site_wishes）参与匹配，
+        心愿点默认预选、点掉才不排；②每城手填补充点（extra_cities）先落
+        城市/类别映射再进匹配，不再当「不在清单里」丢掉；③每城按
+        城基准天数×4 个景点的容量扣减——超选的部分不塞进行程，回复里点名
+        说明扣了哪些、为什么扣。"""
         from app.services.agent.plan import _same_site
 
         pending = list(session.pending_sites)
+        wish_names = [
+            n for names in (session.pending_site_wishes or {}).values() for n in names
+        ]
         alt_names = [
             n for names in (session.pending_site_alts or {}).values() for n in names
         ]
-        picked, unmatched = _match_picked_sites(pending + alt_names, mandatory)
+        extra_names: list[str] = []
+        for city, names in (extra_cities or {}).items():
+            key = _canonical_city(str(city or ""))
+            for raw in names or []:
+                name = str(raw or "").strip()
+                if not name:
+                    continue
+                # 手填点的城市就是用户填的那一栏：先落映射，插入时按城择日。
+                session.site_cities[name] = key or session.site_cities.get(name, "")
+                session.site_kinds.setdefault(name, "sight")
+                if name not in extra_names:
+                    extra_names.append(name)
+        # 匹配池顺序即优先级（扣减时保前者）：手填/对话输入 > 心愿单 > 已排 >
+        # 备选（2026-12-04 用户令）。
+        pool = list(dict.fromkeys([*extra_names, *wish_names, *pending, *alt_names]))
+        picked, unmatched = _match_picked_sites(pool, mandatory)
         kept = [s for s in pending if s in picked]
         unchecked = [s for s in pending if s not in picked]
-        added = [s for s in alt_names if s in picked]
+        added = [s for s in pool if s in picked and s not in pending]
+        # 容量扣减（2026-12-04 用户令「不是，按以下优先级取景点」）：同城按
+        # 优先级排名取前 cap 个——手填先占位，其次心愿单，再次已排，最后备选；
+        # 已排景点位子不够时同样让位（只删卡，不记「不想去」——用户没拒绝
+        # 它，只是这次排不下，随时可加回）。
+        cap = self._site_capacity_by_city(session)
+
+        def _tier(names: list[str]) -> list[str]:
+            pool_names = set(names)
+            return [n for n in added if n in pool_names]
+
+        # 「用户对话框输入」= 必去/自建名单：这些点即便已被引擎排进行程，
+        # 也属于最高档（用户点名的），不能屈居「已排」普通档。
+        user_named = [*(session.must_visits or []), *(session.created_sites or [])]
+
+        def _by_user(name: str) -> bool:
+            return any(_same_site(name, u) for u in user_named)
+
+        ordered = list(
+            dict.fromkeys(
+                [
+                    *_tier(extra_names),
+                    *[s for s in kept if _by_user(s)],
+                    *_tier(wish_names),
+                    *[s for s in kept if not _by_user(s)],
+                    *_tier(alt_names),
+                ]
+            )
+        )
+        kept_set = set(kept)
+        by_city: dict[str, list[str]] = {}
+        for name in ordered:
+            by_city.setdefault(
+                _canonical_city(session.site_cities.get(name) or ""), []
+            ).append(name)
+        keep_names: set[str] = set()
+        displaced: list[tuple[str, str, int]] = []  # 让位的已排景点
+        deducted: list[tuple[str, str, int]] = []  # 未加入的多勾点
+        for city, names in by_city.items():
+            limit = cap.get(city, len(names))
+            keep_names.update(names[:limit])
+            for n in names[limit:]:
+                if n in kept_set:
+                    displaced.append((n, city, limit))
+                else:
+                    deducted.append((n, city, limit))
+        if displaced or deducted:
+            kept = [s for s in kept if s in keep_names]
+            added = [n for n in added if n in keep_names]
+        if displaced:
+            _dn = [n for n, _c, _p in displaced]
+            self._drop_sites_from_plan(session, _dn, record=False)
+            # 让位的点不能留在必去里，否则下一次重排会被当作必去排回来
+            session.must_visits = [
+                m
+                for m in (session.must_visits or [])
+                if not any(_same_site(m, n) for n in _dn)
+            ]
         session.pending_sites = []
         session.pending_site_alts = {}
+        session.pending_site_wishes = {}
         session.pending_sites_source = "link"
         session.sites_confirmed = True
         session.state = "ready"
@@ -504,7 +707,7 @@ class RoundsMixin:
             for _w in unmatched
         ]
         change: ChangeSummary | None = None
-        if not unchecked and not added:
+        if not unchecked and not added and not deducted and not displaced:
             reply = L(
                 "好的，就按这版行程走。",
                 "Great — here's your itinerary as drafted.",
@@ -576,11 +779,55 @@ class RoundsMixin:
                 )
                 if add_note:
                     notes.append(add_note)
-            reply = (
-                L("已按你的确认调整行程：", "Itinerary updated per your confirmation: ")
-                + "；".join(parts)
-                + L("。", ".")
+            if parts:
+                reply = (
+                    L(
+                        "已按你的确认调整行程：",
+                        "Itinerary updated per your confirmation: ",
+                    )
+                    + "；".join(parts)
+                    + L("。", ".")
+                )
+            else:
+                # 只有让位/扣减时不在前段重复点名——人名在下面的容量回执里说
+                reply = L(
+                    "已按你的确认调整行程。", "Itinerary updated per your confirmation."
+                )
+        if deducted or displaced:
+            # 超选扣减要正面回应（2026-12-03 用户令）：点名扣了哪些、每城
+            # 容量是多少、怎么加回来——不静默丢、也不塞成无时刻灰卡。
+            # 2026-12-04 用户令：按「手填/对话输入 > 心愿单 > 已排 > 备选」
+            # 取值，回执要写明这条优先级，并区分「多勾没加」与「已排让位」。
+            _dn = [n for n, _c, _cap in deducted]
+            _pn = [n for n, _c, _cap in displaced]
+            _dc = list(
+                dict.fromkeys(c for _n, c, _cap in [*deducted, *displaced] if c)
             )
+            _cap_txt = "、".join(
+                f"{c} 本次可排 {cap.get(c, 0)} 个" for c in _dc
+            ) or f"每城每次可排 {max(cap.values() or [0])} 个"
+            _back = _pn[0] if _pn else _dn[0]
+            zh = (
+                "安排容量不够："
+                + _cap_txt
+                + f"（每城每天最多 {_SITE_CAP_PER_DAY} 个景点）。"
+                + "按优先级保留（手填/对话输入 > 心愿单 > 已排 > 备选）"
+            )
+            en = (
+                "Not enough room: "
+                + _cap_txt
+                + f" (max {_SITE_CAP_PER_DAY} sights per city per day). "
+                + "Kept by priority (typed/wished > scheduled > backups)"
+            )
+            if _pn:
+                zh += "，已排景点让位——" + "、".join(_pn)
+                en += "; scheduled sights stepped aside: " + ", ".join(_pn)
+            if _dn:
+                zh += f"，这次多勾的 {len(_dn)} 个先移出——" + "、".join(_dn)
+                en += f"; {len(_dn)} pick(s) were deducted for now: " + ", ".join(_dn)
+            zh += "。想加回来就先减掉其它景点，再说「加上 " + _back + "」。"
+            en += '. Free up slots first, then say "add ' + _back + '" to bring one back.'
+            reply += " " + L(zh, en)
         if notes:
             reply += L(f"（{'；'.join(notes)}）", f" ({'; '.join(notes)})")
         session.history.append(ChatMessage(role="assistant", content=reply))

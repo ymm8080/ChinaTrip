@@ -605,6 +605,29 @@ class PoiSearchHit(BaseModel):
     located: bool = False
 
 
+def _search_hit_from_row(h: dict) -> PoiSearchHit | None:
+    """候选行 → H5 下拉项（关键字检索 / 同城候选池共用同一投影口径）。"""
+    name = str(h.get("name") or "").strip()
+    if not name:
+        return None
+    try:
+        rating = float(h.get("rating")) if h.get("rating") else None
+    except (TypeError, ValueError):
+        rating = None
+    return PoiSearchHit(
+        poi_id=h.get("source_poi_id"),
+        name=name,
+        name_en=h.get("name_en"),
+        city=h.get("city"),
+        category=h.get("category"),
+        tags=list(h.get("tags") or []),
+        rating=rating,
+        address=h.get("address"),
+        opening_hours=h.get("opening_hours"),
+        located=bool(h.get("location")),
+    )
+
+
 @router.get("/search", response_model=list[PoiSearchHit])
 def search_pois(
     q: str = Query(min_length=1, max_length=64),
@@ -623,31 +646,24 @@ def search_pois(
         hits = store.search_keyword(city, [kw], limit=limit)
     except Exception:
         raise HTTPException(status_code=503, detail="poi store unavailable") from None
-    out: list[PoiSearchHit] = []
-    for h in hits:
-        name = str(h.get("name") or "").strip()
-        if not name:
-            continue
-        loc = h.get("location")
-        try:
-            rating = float(h.get("rating")) if h.get("rating") else None
-        except (TypeError, ValueError):
-            rating = None
-        out.append(
-            PoiSearchHit(
-                poi_id=h.get("source_poi_id"),
-                name=name,
-                name_en=h.get("name_en"),
-                city=h.get("city"),
-                category=h.get("category"),
-                tags=list(h.get("tags") or []),
-                rating=rating,
-                address=h.get("address"),
-                opening_hours=h.get("opening_hours"),
-                located=bool(loc),
-            )
-        )
-    return out
+    return [hit for hit in (_search_hit_from_row(h) for h in hits) if hit is not None]
+
+
+@router.get("/candidates", response_model=list[PoiSearchHit])
+def city_candidates(
+    city: str = Query(min_length=1, max_length=32),
+    limit: int = Query(default=20, ge=1, le=50),
+    store: PoiDetailStore = Depends(get_poi_store),
+) -> list[PoiSearchHit]:
+    """同城候选景点列表（2026-12-03）：行程卡「✏️ 换景点」面板打开即
+    列出该城的候选池（与规划引擎同源 top_pois_in_city），供用户直接挑。
+    此前面板用当前站名当关键字检索并排除自身，长名/唯一名站点恒得零条，
+    「按城市列出候选」实际不可见。关键字检索路径原样保留。"""
+    try:
+        rows = store.top_pois_in_city(city, limit=limit) or []
+    except Exception:
+        raise HTTPException(status_code=503, detail="poi store unavailable") from None
+    return [hit for hit in (_search_hit_from_row(h) for h in rows) if hit is not None]
 
 
 # --- 用户可选两级标签树（DESIGN user_tag_two_level_2026-11-10 §一，w12_0022）---

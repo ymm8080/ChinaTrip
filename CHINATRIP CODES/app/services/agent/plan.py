@@ -21072,21 +21072,27 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             if reask:
                 return L(
                     "没认出你的选择。请在卡片上点「确认」；想调整就点掉不要的、"
-                    "点选「未纳入」里想加的，或回复「必去：故宫、长城」"
-                    "（没提到的按取消）。",
+                    "点选「未纳入」里想加的、在每城输入框里补名字，"
+                    "或回复「必去：故宫、长城」（没提到的按取消）。",
                     "Couldn't tell which ones you want. Tap Confirm on the card; "
                     "to adjust, untick the ones to drop, tick backups under "
-                    '"Not included", or reply like "must: ..." (unmentioned '
-                    "ones are dropped).",
+                    '"Not included", add names in a city\'s input box, or reply '
+                    'like "must: ..." (unmentioned ones are dropped).',
                 )
             return L(
-                "先按你的天数排了一版行程，请确认各城市要去的景点：蓝色＝已排入"
-                "（点一下取消），「未纳入」里是想加就点的备选。确认后直接出行程；"
-                "有改动会按你的选择调整。",
+                "先按你的天数排了一版行程，请确认各城市要去的景点：行序即优先级"
+                "——✍️ 你点名/补充的（含对话里要的）> ❤️ 心愿单 > 📍 已排 > "
+                "未纳入；点一下取消、点一下加回，每城还有输入框可补名字。"
+                "每城每天最多排 4 个景点，勾多了就按这条优先级取，"
+                "被挤掉的（含已排景点让位）会点名告诉你。",
                 "I've drafted an itinerary for your dates — please confirm the "
-                "sights for each city: blue = scheduled (tap to remove); under "
-                '"Not included" are backups you can tap to add. Confirm to see '
-                "the plan as drafted; any change is applied first.",
+                "sights for each city. Rows are in priority order: "
+                "✍️ named by you (including chat requests) > ❤️ wishlist > "
+                "📍 on the plan > not included; tap to toggle, and each city has "
+                "an input box for extra names. "
+                "Up to 4 sights per city per day — beyond that we keep them by "
+                "that priority and tell you exactly what was moved out "
+                "(including scheduled sights that stepped aside).",
             )
         origin = {
             "brief": L("你的文字/视频描述里", "your description"),
