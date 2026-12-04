@@ -395,6 +395,9 @@ class PlanSitesConfirmRequest(BaseModel):
     mandatory: list[str] = Field(default_factory=list)  # 点选的必去地点名
     # R25 顺序选边（同一张站点卡）：keep=按文字日程的天下钉；replan=天气/地理重排
     sequence: str | None = None
+    # 2026-12-03 用户令「每城加一个补充输入框」：城市 → 用户手填的地名
+    # （清单卡上填的，前端按城回传；后端落城市映射后当必去加入）。
+    extra: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class PlanPinRequest(BaseModel):
@@ -2222,8 +2225,10 @@ async def start_plan(
         }
         body["site_names_en"] = _site_names_en_payload(session)
         if session.pending_sites_source == "plan":
-            # 景点清单确认轮（2026-11-29）：按城市分组 + 每城「未纳入」备选
+            # 景点清单确认轮（2026-11-29）：按城市分组 + 心愿单面 + 每城
+            # 「未纳入」备选 + 每城容量（2026-12-03 超选扣减口径）。
             body["site_groups"] = _site_groups_payload(session)
+            body["site_capacity"] = _site_capacity_payload(session)
         # R25：文字日程（site_days 非空）→ 同一张卡上问顺序选边
         _sd = {
             str(n): int(d)
@@ -3206,10 +3211,15 @@ def _site_list_round_open(session) -> bool:
 
 
 def _site_card_names(session) -> list[str]:
-    """确认卡上的全部地名：待确认清单 + 「未纳入」备选（英文名/城市/类别
-    映射同样覆盖备选）。"""
+    """确认卡上的全部地名：待确认清单 + 「未纳入」备选 + 心愿单面（英文名/
+    城市/类别映射同样覆盖备选与心愿）。"""
     return [
         *session.pending_sites,
+        *(
+            name
+            for names in (getattr(session, "pending_site_wishes", None) or {}).values()
+            for name in names
+        ),
         *(
             name
             for names in (getattr(session, "pending_site_alts", None) or {}).values()
@@ -3219,20 +3229,68 @@ def _site_card_names(session) -> list[str]:
 
 
 def _site_groups_payload(session) -> list[dict]:
-    """景点清单确认轮的按城市分组载荷：已排景点（行程序）+ 每城「未纳入」
-    备选；城市顺序 = 在行程中首次出现的顺序。"""
+    """景点清单确认轮的按城市分组载荷：已排景点（行程序）+ 用户点名要的
+    （必去/自建）+ 心愿单面 + 每城「未纳入」备选；城市顺序 = 在行程中首次
+    出现的顺序。取值优先级（2026-12-04 用户令）：手填/对话输入 > 心愿单 >
+    已排 > 备选——wants 与 sites 分开，卡面才能按同一优先级排版。"""
+    from app.services.agent.plan import _same_site
+
+    named = [
+        *(getattr(session, "must_visits", None) or []),
+        *(getattr(session, "created_sites", None) or []),
+    ]
+
+    def _by_user(name: str) -> bool:
+        return any(_same_site(name, n) for n in named)
+
     groups: dict[str, list[str]] = {}
     for name in session.pending_sites:
         city = _canonical_city((getattr(session, "site_cities", None) or {}).get(name))
         groups.setdefault(city, []).append(name)
-    # 备选键同样归一——存量会话/旧写入的键可能带「市」尾，按规范键对上
+    # 备选/心愿键同样归一——存量会话/旧写入的键可能带「市」尾，按规范键对上
     alts: dict[str, list[str]] = {}
     for key, names in (getattr(session, "pending_site_alts", None) or {}).items():
         alts.setdefault(_canonical_city(key), []).extend(names)
-    return [
-        {"city": city, "sites": names, "alts": list(alts.get(city) or [])}
-        for city, names in groups.items()
-    ]
+    wishes: dict[str, list[str]] = {}
+    for key, names in (getattr(session, "pending_site_wishes", None) or {}).items():
+        wishes.setdefault(_canonical_city(key), []).extend(names)
+    out: list[dict] = []
+    for city, names in groups.items():
+        # 心愿面与已排面互斥：清单轮开着时用户加了点、sync 重写清单后，
+        # 已排进本城的点不再重复出现在心愿行（同一 chip 两处会重复计数）。
+        _w = [w for w in (wishes.get(city) or []) if w not in names]
+        _want = [n for n in names if _by_user(n)]
+        out.append(
+            {
+                "city": city,
+                "wants": _want,
+                "sites": [n for n in names if n not in _want],
+                "wishes": _w,
+                "alts": list(alts.get(city) or []),
+            }
+        )
+    return out
+
+
+def _site_capacity_payload(session) -> dict[str, int]:
+    """每城本次可排景点位数（城基准天数 × 4），清单卡用来给「还能加几个」
+    与超选提示。与求解器 SIGHT_CAP_PER_DAY 同口径。"""
+    try:
+        from app.services.trip_orchestrator.rounds import (
+            _SITE_CAP_PER_DAY,
+            _canonical_city as _cc,
+        )
+
+        cap: dict[str, int] = {}
+        if session.plan is not None:
+            for day in session.plan.days:
+                key = _cc(day.base_city or "")
+                if key:
+                    cap[key] = cap.get(key, 0) + _SITE_CAP_PER_DAY
+        return cap
+    except Exception:
+        logger.warning("plan: site capacity payload failed", exc_info=True)
+        return {}
 
 
 def _site_names_en_payload(session) -> dict[str, str]:
@@ -3280,8 +3338,10 @@ def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True) -
         }
         body["site_names_en"] = _site_names_en_payload(session)
         if session.pending_sites_source == "plan":
-            # 景点清单确认轮（2026-11-29）：按城市分组 + 每城「未纳入」备选
+            # 景点清单确认轮（2026-11-29）：按城市分组 + 心愿单面 + 每城
+            # 「未纳入」备选 + 每城容量（2026-12-03 超选扣减口径）。
             body["site_groups"] = _site_groups_payload(session)
+            body["site_capacity"] = _site_capacity_payload(session)
         # R25：文字日程（site_days 非空）→ 同一张卡上问顺序选边
         _sd = {
             str(n): int(d)
@@ -3383,7 +3443,7 @@ async def confirm_plan_sites(
     _primary_seq = "keep" if _both else (request.sequence or None)
     try:
         session, reply, change = await agent.confirm_sites(
-            session, request.mandatory, _primary_seq
+            session, request.mandatory, _primary_seq, extra=request.extra or None
         )
     except PoiStoreUnavailableError:
         logger.warning("plan/sites_confirm poi_store_unavailable")

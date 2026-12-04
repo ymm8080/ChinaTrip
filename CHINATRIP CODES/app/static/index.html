@@ -305,6 +305,10 @@
   .visit-block{position:relative}
   .rename-box{margin:2px 0 6px 56px}
   .rename-in{width:min(70vw,320px);font:inherit;border:1px solid var(--muted);border-radius:6px;padding:4px 8px;background:var(--panel);color:var(--text)}
+  /* 景点清单卡每城补充输入框（2026-12-03）：与 chips 行同宽、和上排留点空 */
+  .site-add-row{margin-top:8px;align-items:center}
+  .site-add-in{width:min(58vw,260px)}
+  .site-cap-note{margin-top:4px;font-size:12px}
   .rename-list{max-height:216px;overflow-y:auto;border:1px solid var(--border);border-radius:6px;margin-top:4px;background:var(--panel)}
   .rename-item{padding:6px 8px;cursor:pointer;font-size:13px;display:flex;gap:8px;flex-wrap:wrap;align-items:baseline}
   .rename-item.on,.rename-item:hover{background:rgba(59,130,246,.16)}
@@ -1823,6 +1827,15 @@ function startRenameEditor(btn, box, plan, id) {
   input.value = selfName;
   const list = el('<div class="rename-list"></div>');
   holder.appendChild(input);
+  // 同城候选入口（2026-12-03）：面板打开即列该城候选池；打字后切关键字检索，
+  // 点这枚 chip 随时切回「按城市列全部候选」（长名站点靠名字搜不出东西）。
+  const allRow = el('<div class="rename-dur"></div>');
+  const allBtn = el('<button class="btn mini ghost rename-dur-chip" type="button"></button>');
+  allBtn.textContent = I18N.tf("card.rename.allCandidates", "🏙 同城候选");
+  allBtn.addEventListener("mousedown", (ev) => ev.preventDefault()); // 别让输入框失焦关面板
+  allBtn.addEventListener("click", () => listCity());
+  allRow.appendChild(allBtn);
+  holder.appendChild(allRow);
   holder.appendChild(list);
   blk.appendChild(holder);
   input.focus();
@@ -1846,6 +1859,44 @@ function startRenameEditor(btn, box, plan, id) {
       list.appendChild(row);
     });
     if (!st.items.length) drawHint(I18N.tf("card.rename.noMatch", "库内无匹配——回车留空（当天只保留餐点）"));
+  };
+  // 同城候选池（与引擎 top_pois_in_city 同源）：打开面板/点「🏙 同城候选」
+  // 就列出该城可直接挑的景点。此前初始拿当前站名当 q，像「浙江省杭州市…
+  // 历史风情街区」这种长名只命中自身，排除自己后恒为零条——功能看着消失。
+  const listCity = () => {
+    st.seq += 1;
+    const my = st.seq;
+    const alive = () => !st.done && my === st.seq;
+    const show = rows => {
+      st.loading = false;
+      st.items = (rows || []).filter(r => r && r.name && r.name !== selfName).slice(0, 8);
+      st.hi = st.items.length ? 0 : -1;
+      draw();
+    };
+    const fail = () => { if (!alive()) return; show([]); };
+    st.loading = true;
+    drawHint(I18N.tf("card.rename.searching", "库内检索中…"));
+    api("/api/pois/candidates?city=" + encodeURIComponent(city) + "&limit=20", undefined, "GET")
+      .then(rows => { if (alive()) show(rows); })
+      .catch(err => {
+        if (!alive()) return;
+        // 服务端尚未重启（新端点 404）时用现成的预订景点目录兜住——
+        // 也是按城列候选，字段少些但面板不会退回空列表。
+        if (err && err.status === 404) {
+          api("/api/v1/booking-auto/sites?city=" + encodeURIComponent(city), undefined, "GET")
+            .then(body => {
+              if (!alive()) return;
+              show(((body && body.shows) || []).map(s => ({
+                name: s.name, name_en: s.name_en, city: s.city,
+                category: s.category, tags: s.tags || [], rating: s.rating ?? null,
+                located: false,
+              })));
+            })
+            .catch(fail);
+          return;
+        }
+        fail();
+      });
   };
   const search = () => {
     const q = input.value.trim();
@@ -1934,7 +1985,7 @@ function startRenameEditor(btn, box, plan, id) {
   // 面板内改时长时别被名字输入框的失焦关掉：焦点还在面板里就算继续编辑
   input.addEventListener("blur", () => { setTimeout(() => { if (!st.done && !holder.contains(document.activeElement)) close(); }, 180); });
   drawHint(I18N.tf("card.rename.ph", "输入关键字，从库内匹配替换"));
-  search(); // 打开即列出当前点的同类候选（排除自身）
+  listCity(); // 打开即列出该城候选池（2026-12-03 修：旧实现拿当前站名当关键字，长名站点零候选）
 }
 
 // ✏️ 手输酒店名编辑器（2026-11-07 每晚酒店卡：用户指令「INPUT MANUALLY
@@ -3864,47 +3915,137 @@ function siteReplyNode(text, body) {
 // 确认后出行程。提交走 planConfirmSites（同一确认接口），all=清单+全部备选。
 function planSiteListCard(holder, body) {
   const nmEn = body.site_names_en || {};
-  const cities = body.site_cities || {};
+  const cityOf = Object.assign({}, body.site_cities || {});
   const kinds = body.site_kinds || {};
+  const caps = body.site_capacity || {};
   const enMode = I18N.locale() !== "zh";
-  const groups = body.site_groups;
+  const groups = Array.isArray(body.site_groups) ? body.site_groups : [];
   const kept = Array.isArray(body.sites) ? body.sites.slice() : [];
   const all = kept.slice();
   const must = new Set(kept);
-  groups.forEach(g => (g.alts || []).forEach(a => { if (all.indexOf(a) < 0) all.push(a); }));
-  const chip = (name, city) => {
+  const known = new Set(kept);
+  // 2026-12-03：每城手填的补充点（city → [name]），提交时随 mandatory 一起走
+  const extraByCity = {};
+  const addName = (name, city) => {
+    const n = String(name || "").trim();
+    if (!n) return false;
+    if (city && !cityOf[n]) cityOf[n] = city;
+    if (!known.has(n)) { known.add(n); all.push(n); }
+    return true;
+  };
+  groups.forEach(g => {
+    // 心愿单面（2026-12-03 用户令「确认卡没有读心愿单」）：默认预选，
+    // 点一下取消——不点=本次不排，但仍留在行程中心心愿单里。
+    (g.wishes || []).forEach(w => { addName(w, g.city); must.add(w); });
+    (g.alts || []).forEach(a => addName(a, g.city));
+  });
+  const labelOf = (name) => (enMode && nmEn[name]) || name;
+  const mkChip = (name, city, repaint) => {
     // 与读点确认卡同款：悬停简介挂 data-name/city/kind；EN 显示库内英文名
-    const label = (enMode && nmEn[name]) || name;
     const b = el('<button class="chip site-pop-chip" data-name="' + esc(name) +
-      '" data-city="' + esc(city || cities[name] || "") +
-      '" data-kind="' + esc(kinds[name] || "sight") + '">' + esc(label) + "</button>");
+      '" data-city="' + esc(city || cityOf[name] || "") +
+      '" data-kind="' + esc(kinds[name] || "sight") + '">' + esc(labelOf(name)) + "</button>");
     const paint = () => {
       b.style.background = must.has(name) ? "#2563eb" : "";
       b.style.color = must.has(name) ? "#fff" : "";
     };
     paint();
-    b.onclick = () => { if (must.has(name)) must.delete(name); else must.add(name); paint(); };
+    b.onclick = () => {
+      if (must.has(name)) must.delete(name); else must.add(name);
+      repaint();
+    };
     return b;
   };
   const box = el('<div class="site-confirm-box"></div>');
   if (body.reply) box.appendChild(siteReplyNode(body.reply, body));
   groups.forEach(g => {
+    const city = g.city || "";
+    const sites = (g.sites || []).slice();
+    const wishes = (g.wishes || []).slice();
+    const alts = (g.alts || []).slice();
     const card = el('<div class="card"></div>');
-    card.appendChild(el("<div><b>" + esc(I18N.city(g.city || "")) + "</b></div>"));
-    const row = el('<div class="chips"></div>');
-    (g.sites || []).forEach(s => row.appendChild(chip(s, g.city)));
-    card.appendChild(row);
-    if ((g.alts || []).length) {
-      card.appendChild(el('<div class="muted">' + I18N.tf("plan.sites.notIncluded", "未纳入：") + "</div>"));
-      const rowAlts = el('<div class="chips"></div>');
-      g.alts.forEach(a => rowAlts.appendChild(chip(a, g.city)));
-      card.appendChild(rowAlts);
-    }
+    card.appendChild(el("<div><b>" + esc(I18N.city(city)) + "</b></div>"));
+    const bodyBox = el("<div></div>");
+    card.appendChild(bodyBox);
+    // 用户点名的已排景点（必去/自建）与手填点同属最高档：合成一排置顶
+    const wants = (g.wants || []).slice();
+    // 每城一个补充输入框（2026-12-03 用户令「ADD ADDITIONAL INPUT FIELD
+    // FOR EACH CITY」）：填的点直接进本城清单并默认勾选；逗号/顿号/换行
+    // 分隔可一次填多个。输入框在 bodyBox 之外，重绘不丢焦点。
+    const addWrap = el('<div class="chips site-add-row"></div>');
+    const inp = el('<input class="rename-in site-add-in" type="text" maxlength="60" />');
+    inp.placeholder = I18N.tf("plan.sites.addHint", "补充景点，如：灵隐寺、九溪烟树");
+    const addBtn = el('<button class="chip">' + I18N.tf("plan.sites.addBtn", "＋ 加入本城") + "</button>");
+    const addOne = () => {
+      const raw = (inp.value || "").trim();
+      if (!raw) return;
+      const names = raw.split(/[、,，;；\n]+/).map(x => x.trim()).filter(Boolean).slice(0, 8);
+      if (!names.length) return;
+      names.forEach(n => {
+        addName(n, city);
+        must.add(n);
+        const list = extraByCity[city] || (extraByCity[city] = []);
+        if (list.indexOf(n) < 0) list.push(n);
+      });
+      inp.value = "";
+      render();
+    };
+    addBtn.onclick = addOne;
+    inp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); addOne(); } };
+    addWrap.appendChild(inp);
+    addWrap.appendChild(addBtn);
+    const render = () => {
+      bodyBox.textContent = "";
+      // 取值优先级（2026-12-04 用户令）：手填/对话输入 > 心愿单 > 已排 >
+      // 备选——行序即优先级，容量不够时后端按同一顺序取景点。
+      const extras = (extraByCity[city] || []).filter(
+        n => sites.indexOf(n) < 0 && wishes.indexOf(n) < 0 && wants.indexOf(n) < 0
+      );
+      // 顶排 = 你点名的（已排进行程的必去/自建）+ 你手填的；同名只留一次
+      const byYou = wants.concat(extras.filter(n => wants.indexOf(n) < 0));
+      // 手填点若在服务端备选里也有同名的，只留在手填排（否则同一 chip 出现两次）
+      const altRow = alts.filter(
+        n => byYou.indexOf(n) < 0 && wishes.indexOf(n) < 0 && sites.indexOf(n) < 0
+      );
+      // 标签走 tf 第二参：中文兜底字面量必须贴在 tf() 调用点上，否则 EN 模式
+      // 静态残留门（ops/check_h5_static.js C）把数组里的中文判成漏翻。
+      [
+        [byYou, I18N.tf("plan.sites.extraTitle", "✍️ 你点名/补充的（优先排入，点一下取消）：")],
+        [wishes, I18N.tf("plan.sites.wishTitle", "❤️ 心愿单（默认选上，点一下取消）：")],
+        [sites, I18N.tf("plan.sites.plannedTitle", "📍 已排景点（点一下取消）：")],
+        [altRow, I18N.tf("plan.sites.notIncluded", "未纳入：")],
+      ].forEach(row => {
+        const names = row[0];
+        if (!names.length) return;
+        bodyBox.appendChild(el('<div class="muted">' + row[1] + "</div>"));
+        const chips = el('<div class="chips"></div>');
+        names.forEach(n => chips.appendChild(mkChip(n, city, render)));
+        bodyBox.appendChild(chips);
+      });
+      // 容量提示（2026-12-03）：本城本次能排几个、已选几个；超了说明按优先级扣减
+      const capN = caps[city] || 0;
+      const picked = Array.from(new Set([...wants, ...sites, ...wishes, ...alts, ...extras]))
+        .filter(n => must.has(n));
+      const over = capN > 0 ? picked.length - capN : 0;
+      const note = el('<div class="muted site-cap-note"></div>');
+      if (capN > 0) {
+        note.textContent = I18N.tf("plan.sites.capNote", "已选 @N@ / 本城本次可排 @C@ 个")
+          .replace("@N@", String(picked.length)).replace("@C@", String(capN));
+        if (over > 0) {
+          note.textContent += I18N.tf("plan.sites.capOver", "，超出 @X@ 个——按 手填/对话 > 心愿单 > 已排 > 未纳入 的优先级扣减并告知")
+            .replace("@X@", String(over));
+          note.style.color = "#c2410c";
+        }
+      }
+      bodyBox.appendChild(note);
+    };
+    card.appendChild(addWrap);
+    render();
     box.appendChild(card);
   });
   const row2 = el('<div class="chips"></div>');
   const ok = el('<button class="chip">' + I18N.tf("plan.sites.confirmPlan", "✅ 确认，按此规划") + "</button>");
-  ok.onclick = (e) => busy(e.target, () => planConfirmSites(all, must, null, { planRound: true, kept: kept }));
+  ok.onclick = (e) => busy(e.target, () => planConfirmSites(all, must, null, { planRound: true, kept: kept, extra: extraByCity }));
   row2.appendChild(ok);
   box.appendChild(row2);
   holder.appendChild(box);
@@ -4500,7 +4641,18 @@ async function planConfirmSites(allSites, must, sequence, opts) {
     : I18N.tf("plan.sites.writing","⏳ 正在写入心愿单…"));
   try {
     if (planSession.state !== "site_confirm") throw { status: 409, detail: "not_awaiting_sites" };
-    const body = await api("/api/v1/plan/" + planSession.session_id + "/sites/confirm", { mandatory: mand, sequence: sequence || undefined });
+    // 2026-12-03：每城补充输入框里填的点按城市回传（只回仍勾着的）——后端
+    // 落城市映射后当必去加入，不再被当成「不在清单里」丢弃。
+    const payload = { mandatory: mand, sequence: sequence || undefined };
+    if (planRound && opts && opts.extra) {
+      const ex = {};
+      Object.keys(opts.extra).forEach(c => {
+        const ns = (opts.extra[c] || []).filter(n => must.has(n));
+        if (c && ns.length) ex[c] = ns;
+      });
+      if (Object.keys(ex).length) payload.extra = ex;
+    }
+    const body = await api("/api/v1/plan/" + planSession.session_id + "/sites/confirm", payload);
     planSession.state = body.state;
     // 清单轮确认后才出行程：开局响应那时还没有行程、参数表单没跟着同步，这里补上
     if (planRound && body.plan) planFormSyncFromPlan(body.plan);
