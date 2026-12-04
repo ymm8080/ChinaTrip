@@ -21,6 +21,7 @@ from app.services.agent.hotel_stays import (
     is_hotel_checkin,
     is_hotel_morning,
     is_hotel_night,
+    paired_hotel_card,
     reanchor_hotel_cards,
     reanchor_hotel_mornings,
     sync_hotel_pair,
@@ -199,7 +200,8 @@ def test_cp_first_visit_floor_without_card():
     solved = solve_plan(_plan([day]), poi_hours=[], scheduler="cp")
     assert solved is not None
     v = next(i for i in solved.days[0].items if i.item_id == "w1")
-    assert v.start_time == time(14, 0)
+    # 落地 11:30 + 飞机 3 小时缓冲（2026-11-14）→ 14:30
+    assert v.start_time == time(14, 30)
 
 
 def test_food_keeps_90_buffer_after_landing():
@@ -226,8 +228,9 @@ def test_fallback_floor_with_and_without_card():
     _fallback_sequence_times(plan)
     v1 = next(i for i in with_card.items if i.item_id == "w1")
     v2 = next(i for i in without.items if i.item_id == "w2")
-    assert v1.start_time == time(14, 0)
-    assert v2.start_time == time(14, 0)
+    # 落地 11:30 + 飞机 3 小时（2026-11-14）→ 14:30
+    assert v1.start_time == time(14, 30)
+    assert v2.start_time == time(14, 30)
 
 
 # ------------------------------------------------------------- 午餐槽避让
@@ -292,7 +295,11 @@ def test_final_lunch_placeholder_retimes_after_structural_move():
     )
     day = DayPlan(day=1, base_city="测试城", items=[lunch, visit])
     _retime_meal_placeholders(_plan([day]))
-    assert (lunch.start_time, lunch.end_time) == (time(12, 30), time(14, 0))
+    # 2026-11-14 拍板：午餐默认 1 小时（原 1.5h）——餐窗是硬锚，撞窗的
+    # 参访顺延而不是把午餐推走（冲突由 visit 让位）
+    assert (lunch.start_time, lunch.end_time) == (time(12, 0), time(13, 0))
+    moved = next(i for i in day.items if i.item_id == "moved-visit")
+    assert moved.start_time == time(13, 30)
 
 
 def test_final_dinner_placeholder_moves_or_drops_without_overlap():
@@ -309,12 +316,16 @@ def test_final_dinner_placeholder_moves_or_drops_without_overlap():
     )
     day = DayPlan(day=1, base_city="测试城", items=[dinner, show])
     _retime_meal_placeholders(_plan([day]))
-    assert (dinner.start_time, dinner.end_time) == (time(18, 50), time(19, 50))
+    # 2026-11-14 拍板：晚餐默认 1.5 小时、默认锚 19:00——演出 18:50 散场
+    # 正好接得上，不再把晚饭提前贴场
+    assert (dinner.start_time, dinner.end_time) == (time(19, 0), time(20, 30))
 
     blocked = _meal_placeholder("food-dinner-ph-d1", time(17, 30), 60)
     day = DayPlan(day=1, base_city="测试城", items=[blocked, show])
     _retime_meal_placeholders(_plan([day]))
-    assert blocked not in day.items
+    # 17:30 的晚饭与演出整段相撞 → 让到默认晚锚 19:00-20:30（不丢餐）
+    moved = next(i for i in day.items if i.item_id == "food-dinner-ph-d1")
+    assert (moved.start_time, moved.end_time) == (time(19, 0), time(20, 30))
 
 
 def test_final_placeholder_never_moves_real_meal():
@@ -344,7 +355,8 @@ def test_final_dinner_real_food_keeps_lunch_placeholder():
     day = DayPlan(day=1, base_city="测试城", items=[lunch, dinner_real])
     _retime_meal_placeholders(_plan([day]))
     assert lunch in day.items
-    assert (lunch.start_time, lunch.end_time) == (time(11, 30), time(13, 0))
+    # 午餐占位默认 1 小时（2026-11-14）
+    assert (lunch.start_time, lunch.end_time) == (time(12, 0), time(13, 0))
     assert (dinner_real.start_time, dinner_real.end_time) == (time(17, 30), time(19, 0))
 
 
@@ -553,8 +565,19 @@ def test_morning_window():
     assert _morning_window(540) == (510, 540)
     assert _morning_window(390) == (330, 360)  # 首件 06:30 → 05:30-06:00
     assert _morning_window(30) is None  # 首件 00:30 放不下
-    # 首件是跨城交通：按铁律 4 的 90 分钟衔接缓冲预留
-    assert _morning_window(1080, transfer=True) == (960, 990)  # 18:00 → 16:00-16:30
+    # 2026-11-16 用户实报「day1 酒店出发 09:52」：首件是 2h22 的慕田峪时，
+    # 晨卡应回到 08:30-09:00（09:00 离店），不能按 30 分钟车程贴到 09:52。
+    assert _morning_window(11 * 60 + 22, chain=142) == (510, 540)
+    assert _morning_window(10 * 60 + 52, chain=142) == (510, 540)
+    # 2026-11-16 上海案（用户「FIRST CARD STARTS AT 10:30 WHICH SHOLD B 8:30」）：
+    # 首件是 11:45 午饭（无接驳链）时，卡不能贴到 10:30——出发卡=当天起点。
+    assert _morning_window(11 * 60 + 45) == (510, 540)
+    assert _morning_window(15 * 60) == (510, 540)
+    # 首件是跨城交通：按交通方式留值机/进站缓冲（飞机 3h / 火车 2h）
+    # 18:00 航班：15:00 前离店（卡占最后一档 14:30-15:00）
+    assert _morning_window(1080, transfer=True, transfer_mode="flight") == (870, 900)
+    # 18:00 火车：16:00 前离店（卡占 15:30-16:00）
+    assert _morning_window(1080, transfer=True, transfer_mode="train") == (930, 960)
 
 
 def test_attach_mornings_after_each_hotel_night():
@@ -570,10 +593,10 @@ def test_attach_mornings_after_each_hotel_night():
     assert (d2.start_time, d2.end_time) == (time(8, 30), time(9, 0))
     assert d2.city == "西安" and d2.soft_pin and not d2.pinned
     assert days[1].items[0] is d2  # 当天第一张卡
-    # 回家日（d3 无夜卡）仍从前一晚酒店退房出发：18:00 航班按铁律 4
-    # 90 分钟衔接缓冲 → 16:00-16:30 离店
+    # 回家日（d3 无夜卡）仍从前一晚酒店退房出发：18:00 航班按 3 小时
+    # 值机缓冲 → 卡收在 15:00（2026-11-14）
     d3 = next(i for i in days[2].items if is_hotel_morning(i))
-    assert (d3.start_time, d3.end_time) == (time(16, 0), time(16, 30))
+    assert (d3.start_time, d3.end_time) == (time(14, 30), time(15, 0))
 
 
 def test_attach_morning_empty_day_before_day_start():
@@ -676,11 +699,11 @@ def test_reanchor_morning_pulls_back_for_far_hotel_only_earlier():
         start_time=time(9, 0),
         end_time=time(11, 0),
         duration_minutes=120,
-        location=GeoPoint(lon=120.0, lat=30.18),  # ≈20km → 打车 75 分钟
+        location=GeoPoint(lon=120.0, lat=30.18),  # ≈20km → 37 分钟（70km/h+15 分叫车）
     )
     day = DayPlan(day=2, base_city="西安", items=[card, visit])
     reanchor_hotel_mornings([day])
-    assert (card.start_time, card.end_time) == (time(7, 15), time(7, 45))
+    assert (card.start_time, card.end_time) == (time(7, 53), time(8, 23))
     # 只回拨不后移：已更早的卡不动（用户手拖）
     card.start_time, card.end_time = time(6, 30), time(7, 0)
     reanchor_hotel_mornings([day])
@@ -689,6 +712,39 @@ def test_reanchor_morning_pulls_back_for_far_hotel_only_earlier():
     card.start_time, card.end_time = time(8, 0), time(8, 30)
     reanchor_hotel_mornings([day], keep_ids={"hotel-morning-d2"})
     assert (card.start_time, card.end_time) == (time(8, 0), time(8, 30))
+
+
+def test_reanchor_pulls_late_morning_card_back_to_day_start():
+    """晨卡贴 11:45 午饭滑到 10:30 → 回拨 08:30-09:00（2026-11-16 上海案）。"""
+    card = VisitItem(
+        item_id="hotel-morning-d1",
+        name="🏨 从酒店出发（今日起点）",
+        category="hotel",
+        city="上海",
+        day=1,
+        start_time=time(10, 30),
+        end_time=time(11, 0),
+        duration_minutes=30,
+        soft_pin=True,
+    )
+    lunch = VisitItem(
+        item_id="food-lunch-ph-d1",
+        name="午饭（自由安排）",
+        category="food",
+        city="上海",
+        day=1,
+        start_time=time(11, 45),
+        end_time=time(12, 45),
+        duration_minutes=60,
+        soft_pin=True,
+        anchor_from_prev=True,
+    )
+    day = DayPlan(day=1, base_city="上海", items=[card, lunch])
+    assert reanchor_hotel_mornings([day]) == {1}
+    assert (card.start_time, card.end_time) == (time(8, 30), time(9, 0))
+    # 幂等：已在日始窗口的卡时刻不再变（返回值是「重算过的天」，含空转）
+    reanchor_hotel_mornings([day])
+    assert (card.start_time, card.end_time) == (time(8, 30), time(9, 0))
 
 
 def test_dedupe_keeps_night_and_morning_cards():
@@ -770,15 +826,16 @@ def test_sync_hotel_stay_fills_whole_stay():
     _fill_night(night)
     pair, filled = sync_hotel_stay(days, night, hotel_name="丽枫酒店钟楼店")
     assert pair is not None and pair.item_id == "hotel-morning-d2"
-    # 夜卡 d2/d3/d4 + 晨卡 d3/d4（d2 是配对卡，由 sync_hotel_pair 写）
-    assert filled == 5
+    # 夜卡 d2/d3/d4 + 晨卡 d1/d3/d4（首日晨卡=本段起点当晚夜卡的出发点；
+    # d2 是配对卡，由 sync_hotel_pair 写）
+    assert filled == 6
     for dp in days:
         card = next(i for i in dp.items if is_hotel_night(i))
         assert card.name == "丽枫酒店钟楼店"
         assert card.poi_id == "B1"
         assert card.address == "碑林区南大街1号"
         assert card.location is not None and card.location.lon == 108.95
-    for dp in days[1:]:
+    for dp in days:  # 首日晨卡同样继承本段酒店（2026-11-15）
         card = next(i for i in dp.items if is_hotel_morning(i))
         assert card.name == "🏨 从酒店出发（丽枫酒店钟楼店）"
         assert card.poi_id == "B1"
@@ -791,7 +848,7 @@ def test_sync_hotel_stay_from_morning_card():
     pair, filled = sync_hotel_stay(days, morning, hotel_name="晨卡酒店")
     assert pair is not None and is_hotel_night(pair)
     assert pair.name == "晨卡酒店"
-    assert filled == 5
+    assert filled == 6  # 首日晨卡也随本段铺开（2026-11-15）
 
 
 def test_sync_hotel_stay_keeps_other_verified_hotel():
@@ -801,8 +858,8 @@ def test_sync_hotel_stay_keeps_other_verified_hotel():
     night1 = next(i for i in days[0].items if is_hotel_night(i))
     _fill_night(night1)
     _, filled = sync_hotel_stay(days, night1, hotel_name="丽枫酒店钟楼店")
-    # 夜卡 d2/d4 + 晨卡 d3（别的夜卡都已是别的酒店）
-    assert filled == 3
+    # 夜卡 d2/d4 + 晨卡 d1/d3（别的夜卡都已是别的酒店）
+    assert filled == 4
     assert night3.name == "另一家酒店" and night3.poi_id == "B9"
     morning4 = next(i for i in days[3].items if is_hotel_morning(i))
     assert morning4.poi_id is None  # 第3晚住别家，第4天晨卡不得被本段覆盖
@@ -818,7 +875,7 @@ def test_hotel_stay_bounds_split_by_city():
     night = next(i for i in days[0].items if is_hotel_night(i))
     _fill_night(night)
     _, filled = sync_hotel_stay(days, night, hotel_name="丽枫酒店钟楼店")
-    assert filled == 2  # 夜卡 d2 + 晨卡 d3（d2 是配对卡）
+    assert filled == 3  # 夜卡 d2 + 晨卡 d1/d3（d2 是配对卡；首日晨卡 2026-11-15）
     night3 = next(i for i in days[2].items if is_hotel_night(i))
     morning4 = next(i for i in days[3].items if is_hotel_morning(i))
     assert night3.poi_id is None and morning4.poi_id is None
@@ -860,7 +917,8 @@ def test_reanchor_hotel_cards_pulls_back_for_earlier_first_stop():
     card = next(i for i in d2.items if is_hotel_morning(i))
     card.location = GeoPoint(lon=108.95, lat=34.26)
     reanchor_hotel_cards(days)
-    assert (card.start_time, card.end_time) == (time(5, 50), time(6, 20))
+    # 4.4km → 20 分钟路程，地板 30 分钟：07:00 − 30 = 06:30 收卡
+    assert (card.start_time, card.end_time) == (time(6, 0), time(6, 30))
 
 
 def test_reanchor_hotel_cards_keeps_card_first_in_day_order():
@@ -873,3 +931,85 @@ def test_reanchor_hotel_cards_keeps_card_first_in_day_order():
     reanchor_hotel_cards(days)
     # 回拨后展示序必须按时间重排：晨卡仍是当天第一张卡
     assert d2.items[0] is card
+
+
+def test_attach_morning_card_on_first_whole_day():
+    """整天在城里的首日（无落地腿/无入住卡）同样以酒店卡开头（2026-11-15）。"""
+    d1 = DayPlan(
+        day=1,
+        base_city="上海",
+        items=[
+            _visit(
+                "w1", day=1, city="上海", start_time=time(8, 30), end_time=time(10, 30)
+            ),
+        ],
+    )
+    d2 = DayPlan(
+        day=2,
+        base_city="上海",
+        items=[
+            _visit(
+                "w2", day=2, city="上海", start_time=time(9, 0), end_time=time(11, 0)
+            ),
+        ],
+    )
+    days = [d1, d2]
+    attach_hotel_nights(days)
+    notes = attach_hotel_mornings(days)
+    assert notes and "第1、2天" in notes[0]
+    card = next(i for i in d1.items if is_hotel_morning(i))
+    assert card.item_id == "hotel-morning-d1"
+    assert (card.start_time, card.end_time) == (time(8, 30), time(9, 0))
+    assert d1.items[0] is card  # 当天第一张卡
+    first = next(i for i in d1.items if i.item_id == "w1")
+    assert first.start_time == time(9, 0)  # 首站让到出发卡之后
+    assert any(is_hotel_morning(i) for i in d2.items)
+
+
+def test_attach_morning_first_day_skipped_when_landing():
+    """首日有落地城际腿=落地日：不插出发卡（当天从落地开始排）。"""
+    d1 = DayPlan(
+        day=1,
+        base_city="西安",
+        items=[
+            _flight(1, start=(8, 0), end=(10, 30), frm="上海", to="西安"),
+            _visit("w1", start_time=time(13, 0), end_time=time(15, 0)),
+        ],
+    )
+    d2 = DayPlan(day=2, base_city="西安", items=[_visit("w2", day=2)])
+    days = [d1, d2]
+    attach_hotel_stays(days)
+    attach_hotel_nights(days)
+    attach_hotel_mornings(days)
+    assert not any(is_hotel_morning(i) for i in d1.items)
+    assert any(is_hotel_morning(i) for i in d2.items)
+
+
+def test_attach_morning_first_day_needs_its_own_night_card():
+    """首日当晚不住店（没有夜卡）→ 首日不插出发卡。"""
+    d1 = DayPlan(
+        day=1,
+        base_city="上海",
+        items=[
+            _visit("w1", start_time=time(9, 0), end_time=time(11, 0)),
+        ],
+    )
+    assert attach_hotel_mornings([d1]) == []
+    assert not any(is_hotel_morning(i) for i in d1.items)
+
+
+def test_drop_orphan_first_day_morning():
+    """删首日夜卡=这一晚不住店：首日出发卡随之清理（次日也断了起点）。"""
+    days = _multi_night_days()
+    days[0].items = [i for i in days[0].items if not is_hotel_night(i)]
+    dropped = drop_orphan_hotel_mornings(days)
+    assert dropped == ["hotel-morning-d1", "hotel-morning-d2"]
+    assert not any(is_hotel_morning(i) for d in days[:2] for i in d.items)
+
+
+def test_paired_card_first_day_morning_pairs_same_night():
+    """首日晨卡没有「前一晚」：set-hotel 配对当晚夜卡。"""
+    days = _multi_night_days()
+    morning = next(i for i in days[0].items if is_hotel_morning(i))
+    pair = paired_hotel_card(days, morning)
+    assert pair is not None and is_hotel_night(pair) and pair.day == 1

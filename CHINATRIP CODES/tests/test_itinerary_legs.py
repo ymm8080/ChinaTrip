@@ -109,12 +109,12 @@ def test_blank_lunch_card_inherits_previous_stop_address():
     plan = _plan(site, lunch, nxt)
     annotate_legs(plan)
     assert lunch.address == site.address
-    # 与上一站同址 → 进餐卡的腿不显示（0km），卡片地址仍继承
+    # 2026-11-17 用户口径反转：去华清宫的车发生在午饭之后——「距下一站」
+    # 挂在午饭卡（餐后出发），景区卡不再背这条腿（回城仍由回城链/独立卡负责）
     assert site.distance_to_next_km is None
-    # 餐卡 → 下一站的腿现在算得出来
+    assert site.next_leg_minutes is None
     assert lunch.distance_to_next_km is not None
-    assert lunch.next_walk_minutes is not None
-    assert lunch.leg_source == "estimate"
+    assert lunch.next_leg_minutes is not None
 
 
 def test_meal_card_without_previous_stop_stays_blank():

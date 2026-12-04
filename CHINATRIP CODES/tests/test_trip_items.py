@@ -6,7 +6,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api.itineraries import _trip_items_service, get_store
+from app.api.itineraries import _account_from_auth, _trip_items_service, get_store
 from app.api.itineraries import router as itineraries_router
 from app.api.trip_items import get_trip_item_service, router
 from app.services.itinerary_store import InMemoryItineraryStore, ItineraryService
@@ -30,6 +30,10 @@ CONTRACT_KEYS = {
     "booking_id",
     "created_at",
     "updated_at",
+    # 2026-11-14 心愿草稿标记（未保存行程的行；正式行恒为 None）
+    "draft_session_id",
+    # 2026-11-14 USER ID 键（登录账号；未登录为 None）
+    "owner_account_id",
     # 2026-11-13 心愿单数据库字段
     "created_by",
     "arranged",
@@ -487,118 +491,121 @@ def test_list_items_without_itinerary_id_skip_name_field():
     assert "itinerary_name" not in body["scheduled"][0]
 
 
-# --- 行程删除释放心愿（2026-10-31：删行程 → 已排期心愿回心愿单栏） -------------
+# --- 心愿单随行程走（2026-11-14 用户拍板） -----------------------------------
+#
+# ISSUE1「删行程时它的相关心愿单没被删除」：删行程 = 名下心愿单一并软删，
+# 不再把排期项重建回心愿单；booked 真实订单只摘行程绑定。
+# ISSUE2「没保存行程，心愿单就不该保存」：规划会话建的行带 draft_session_id
+# 草稿标记，看板/接口不返回；点「保存行程」提交后才可见。
 
 
-def test_release_itinerary_rebuilds_scheduled_wishes_without_trip():
-    """2026-11-13 拍板：删整趟 = 旧行软删留档，排期项重建为无行程心愿行
-    （ARRANGED 取消 → 回心愿单）；booked 真实订单只解绑。"""
+def test_same_wish_shows_once_in_global_board_across_trips():
+    """2026-11-15 用户报「颐和园在心愿单出现两行」：全局看板按用户出内容，
+    同一心愿跨行程也只能出一行（已排期优先，其次最早建的行）。"""
+    svc = TripItemService()
+    older = svc.create(
+        "颐和园", source="chat", itinerary_id="t1", city="北京", owner_device_id="dev-1"
+    )
+    newer = svc.create(
+        "颐和园",
+        source="plan_delete",
+        itinerary_id="t2",
+        city="北京",
+        owner_device_id="dev-1",
+    )
+    svc.update(newer["id"], status="wishlist", exclusion_flag=True)
+
+    board = svc.list_groups(None, "dev-1")
+    names = [r["name"] for zone in board.values() for r in zone]
+    assert names.count("颐和园") == 1
+    # 单一心愿在行程视图里仍按行程过滤（各看各的）
+    assert [r["name"] for r in svc.list_groups("t2", "dev-1")["wishlist"]] == ["颐和园"]
+    assert [r["name"] for r in svc.list_groups("t1", "dev-1")["wishlist"]] == ["颐和园"]
+    assert older["id"] != newer["id"]
+
+
+def test_mark_excluded_claims_existing_wish_instead_of_new_row():
+    """删站点（EXCLUSION）要认领同一个人已有的同名心愿行，而不是再建一行
+    ——两行并列正是用户看到的重复。"""
+    svc = TripItemService()
+    wish = svc.create(
+        "颐和园", source="chat", itinerary_id="t1", city="北京", owner_device_id="dev-1"
+    )
+    marked = svc.mark_excluded("颐和园", itinerary_id="t2", city="北京")
+    assert marked["id"] == wish["id"]
+    assert marked["exclusion_flag"] is True
+    all_rows = [r for zone in svc.list_groups(None, "dev-1").values() for r in zone]
+    assert [r["name"] for r in all_rows].count("颐和园") == 1
+
+
+def test_release_itinerary_returns_wishes_with_blank_trip_id():
+    """2026-11-14 二拍：删行程 = 名下心愿行 TRIP ID 清空退回心愿单——
+    排期项回心愿单栏（day/position/booking 清空、ARRANGED 取消、note 剥
+    「已安排」尾段），心愿单/不想去行原地保留只摘绑定，booked 只解绑，
+    别的行程/无行程行不受牵连；不再删除、不再重建克隆。"""
     svc = TripItemService()
     wish = svc.create("灵隐寺", source="chat", itinerary_id="t1", city="杭州")
-    svc.update(wish["id"], status="scheduled", day=2, position=3.0)
-    booked = svc.create("宋城", source="manual", itinerary_id="t1")
-    svc.update(booked["id"], status="scheduled", day=1)
-    svc.update(booked["id"], status="booked", booking_id="BK-9")
-    other = svc.create("外滩", source="manual", itinerary_id="t2")
-    svc.update(other["id"], status="scheduled", day=1)
-    stray = svc.create("随手记", source="manual")  # 不挂行程
-    svc.update(stray["id"], status="scheduled", day=1)
-
-    released = svc.release_itinerary("t1")
-
-    assert len(released) == 1
-    clone = released[0]
-    assert clone["name"] == "灵隐寺"
-    assert clone["status"] == "wishlist"
-    assert clone["itinerary_id"] is None
-    assert clone["arranged"] is False
-    assert clone["day"] is None and clone["position"] is None
-    # 旧行已软删（内存不可见）；新行独立 WISH ID
-    assert svc.get(wish["id"]) is None
-    assert clone["id"] != wish["id"]
-    # booked 保留真实订单、只摘行程绑定；他行程与无行程行不受牵连
-    assert svc.get(booked["id"])["status"] == "booked"
-    assert svc.get(booked["id"])["itinerary_id"] is None
-    assert svc.get(other["id"])["status"] == "scheduled"
-    assert svc.get(stray["id"])["status"] == "scheduled"
-    assert clone["id"] in {r["id"] for r in svc.list_groups()["wishlist"]}
-
-
-def test_site_delete_marks_exclusion_and_returns_to_wishlist():
-    """2026-11-13 用户拍板：删行程里的站点 → 该行回心愿单 + EXCLUSION，
-    规划不得自动再排；用户再手动点名建行走 create 去重会解除排除。"""
-    svc = TripItemService()
-    row = svc.create("灵隐寺", source="chat", itinerary_id="t1", city="杭州")
-    svc.update(row["id"], status="scheduled", day=2)
-
-    excluded = svc.mark_excluded("灵隐寺", itinerary_id="t1", city="杭州")
-
-    assert excluded["status"] == "wishlist"
-    assert excluded["exclusion_flag"] is True
-    assert excluded["arranged"] is False
-    assert excluded["day"] is None
-    # 用户再次点名 → 解除排除（不是永久黑名单）
-    again = svc.create("灵隐寺", source="chat", itinerary_id="t1", city="杭州")
-    assert again["exclusion_flag"] is False
-
-
-def test_arranged_follows_specific_day():
-    """ARRANGED = 有具体日期时刻（已排期/已订且天序在）。"""
-    svc = TripItemService()
-    row = svc.create("外滩", source="manual", city="上海")
-    assert row["arranged"] is False
-    svc.update(row["id"], status="scheduled", day=1)
-    assert svc.get(row["id"])["arranged"] is True
-    svc.update(row["id"], status="wishlist")
-    assert svc.get(row["id"])["arranged"] is False
-    assert svc.get(row["id"])["day"] is None
-
-
-def test_release_itinerary_deletes_plan_rows_keeps_user_rows():
-    """2026-11-12 拍板「心愿单只收用户输入」：死行程释放时 source=plan
-    引擎行删除（2026-11-13 起不再补源重建），用户来源行维持回心愿单。"""
-    svc = TripItemService()
-    engine = svc.create("宽窄巷子", source="plan", itinerary_id="t1", city="成都")
-    svc.update(engine["id"], status="scheduled", day=1)
-    user = svc.create("看熊猫", source="chat", itinerary_id="t1", city="成都")
-    svc.update(user["id"], status="scheduled", day=2)
-
-    released = svc.release_itinerary("t1")
-
-    assert svc.get(engine["id"]) is None
-    assert len(released) == 1 and released[0]["name"] == "看熊猫"
-    assert released[0]["status"] == "wishlist" and released[0]["id"] != user["id"]
-    assert svc.get(user["id"]) is None  # 旧行软删留档，重建为新行
-
-
-def test_release_itinerary_unbinds_rows_so_itinerary_delete_is_not_blocked():
-    """2026-11-13 用户拍板「行程页删行程时排期部分退回心愿单」：释放不只
-    翻状态，还要摘掉行程绑定——trip_items.itinerary_id 外键仍指着被删
-    行程时，PG 的 DELETE 被 FK 挡下（接口照样 204，刷新后行程复活）。"""
-    svc = TripItemService()
-    wish = svc.create("灵隐寺", source="chat", itinerary_id="t1", city="杭州")
-    svc.update(wish["id"], status="scheduled", day=2)
-    booked = svc.create("宋城", source="manual", itinerary_id="t1")
-    svc.update(booked["id"], status="scheduled", day=1)
-    svc.update(booked["id"], status="booked", booking_id="BK-9")
+    svc.update(
+        wish["id"],
+        status="scheduled",
+        day=2,
+        position=3.0,
+        note="来自聊天｜已安排：灵隐寺（第2天 11月20日 09:00）",
+    )
     parked = svc.create("河坊街", source="chat", itinerary_id="t1")
+    unwanted = svc.create("宋城", source="chat", itinerary_id="t1")
+    svc.update(unwanted["id"], status="unwanted")
+    booked = svc.create("西湖游船", source="manual", itinerary_id="t1")
+    svc.update(booked["id"], status="scheduled", day=1)
+    svc.update(booked["id"], status="booked", booking_id="BK-9")
     other = svc.create("外滩", source="manual", itinerary_id="t2")
     svc.update(other["id"], status="scheduled", day=1)
+    stray = svc.create("随手记", source="manual")
 
-    released = svc.release_itinerary("t1")
+    released = svc.release_itinerary("t1", actor="dev-1")
 
-    by_name = {r["name"]: r for r in released}
-    assert set(by_name) == {"灵隐寺", "河坊街"}
-    for row in by_name.values():
-        assert row["itinerary_id"] is None and row["status"] == "wishlist"
-    # 旧行已软删（内存不可见）
-    assert svc.get(wish["id"]) is None and svc.get(parked["id"]) is None
-    # booked 保留真实订单（只摘绑定）；别行程的排期行原样
+    assert {r["name"] for r in released} >= {"灵隐寺", "河坊街"}
+    row = next(r for r in released if r["name"] == "灵隐寺")
+    assert row["status"] == "wishlist"
+    assert row["itinerary_id"] is None  # TRIP ID 清空
+    assert row["arranged"] is False
+    assert row["day"] is None and row["position"] is None
+    assert row["note"] == "来自聊天"  # 「已安排」尾段已剥
+    # 心愿单/不想去行原地保留（只摘绑定）
+    assert svc.get(parked["id"])["itinerary_id"] is None
+    assert svc.get(parked["id"])["status"] == "wishlist"
+    assert svc.get(unwanted["id"])["itinerary_id"] is None
+    assert svc.get(unwanted["id"])["status"] == "unwanted"
+    # booked 保留真实订单、只摘绑定；别的行程与无行程行原样
     assert svc.get(booked["id"])["status"] == "booked"
     assert svc.get(booked["id"])["booking_id"] == "BK-9"
     assert svc.get(booked["id"])["itinerary_id"] is None
     assert svc.get(other["id"])["itinerary_id"] == "t2"
     assert svc.get(other["id"])["status"] == "scheduled"
+    assert svc.get(stray["id"])["status"] == "wishlist"
+    # 心愿单栏可见（退回来了，不是删掉）
+    assert "灵隐寺" in {r["name"] for r in svc.list_groups()["wishlist"]}
+
+
+def test_release_itinerary_commits_orphan_drafts():
+    """挂在被删行程上的会话草稿行：行程没了「保存行程」不会再发生——
+    释放时转正为无行程心愿行（draft 清空 + TRIP ID 清空）。"""
+    svc = TripItemService()
+    draft = svc.create(
+        "豫园",
+        source="chat",
+        itinerary_id="t1",
+        draft_session_id="sess-1",
+    )
+    svc.update(draft["id"], status="scheduled", day=1)
+
+    released = svc.release_itinerary("t1")
+
+    assert [r["name"] for r in released] == ["豫园"]
+    row = svc.get(draft["id"])
+    assert row["draft_session_id"] is None
+    assert row["itinerary_id"] is None
+    assert row["status"] == "wishlist"
 
 
 def test_release_itinerary_without_rows_or_id_is_noop():
@@ -607,9 +614,43 @@ def test_release_itinerary_without_rows_or_id_is_noop():
     assert svc.release_itinerary("") == []
 
 
-def test_delete_itinerary_releases_scheduled_wishes_endpoint():
-    """行程页 🗑 删除：行程连同快照删除，名下 scheduled 心愿自动回心愿单
-    栏（day/position 清空）；booked 保留真实订单；trip_items 不物理删。"""
+def test_drafts_hidden_from_board_until_committed():
+    """没点「保存行程」→ 心愿行是草稿：看板/单条读口都不返回；转正后可见。"""
+    app = make_app()
+    service = app.dependency_overrides[get_trip_item_service]()
+    draft = service.create(
+        "豫园", source="chat", itinerary_id="t1", city="上海", draft_session_id="s1"
+    )
+    service.update(draft["id"], status="scheduled", day=1)
+    with TestClient(app) as client:
+        body = client.get("/api/v1/trip-items").json()
+        assert body["wishlist"] == [] and body["scheduled"] == []
+        assert client.get(f"/api/v1/trip-items/{draft['id']}").status_code == 404
+
+        assert service.commit_drafts("t1", "s1") == 1
+        body = client.get("/api/v1/trip-items").json()
+        assert [i["name"] for i in body["scheduled"]] == ["豫园"]
+        assert body["scheduled"][0]["draft_session_id"] is None
+        assert client.get(f"/api/v1/trip-items/{draft['id']}").status_code == 200
+
+
+def test_commit_drafts_only_touches_session_or_itinerary_rows():
+    svc = TripItemService()
+    mine = svc.create("豫园", source="chat", itinerary_id="t1", draft_session_id="s1")
+    linked = svc.create("外滩", source="chat", itinerary_id="t1", draft_session_id="s9")
+    other = svc.create("西湖", source="chat", draft_session_id="s9")
+
+    assert svc.commit_drafts("t1", "s1") == 2
+    assert svc.get(mine["id"])["draft_session_id"] is None
+    # 已挂本行程的草稿（历史会话/换局遗留）一并转正
+    assert svc.get(linked["id"])["draft_session_id"] is None
+    # 别的会话、又没挂本行程：不动
+    assert svc.get(other["id"])["draft_session_id"] == "s9"
+
+
+def test_delete_itinerary_returns_wishes_to_wishlist_endpoint():
+    """行程页 🗑 删除：行程连同快照删除，名下心愿行退回心愿单栏
+    （TRIP ID 清空）；booked 保留订单；没挂行程的心愿行不受牵连。"""
     app, store = make_app_with_store()
     record = ItineraryService(store).create("dev-1", ["杭州"], days_count=2)
     with TestClient(app) as client:
@@ -618,6 +659,7 @@ def test_delete_itinerary_releases_scheduled_wishes_endpoint():
         booked_item = create_item(client, itinerary_id=record.itinerary_id, name="b")
         schedule(client, booked_item["id"], 2)
         book(client, booked_item["id"])
+        create_item(client, name="loose")  # 不挂行程：自己的心愿
 
         resp = client.delete(
             f"/api/v1/itineraries/{record.itinerary_id}",
@@ -628,12 +670,13 @@ def test_delete_itinerary_releases_scheduled_wishes_endpoint():
         body = client.get("/api/v1/trip-items").json()
         assert body["scheduled"] == []
         released = next(r for r in body["wishlist"] if r["name"] == "s")
-        assert released["day"] is None and released["position"] is None
-        # 2026-11-13：旧行软删留档，排期项重建为无行程心愿行（ARRANGED 取消）
+        # 退回心愿单（不是删掉）：TRIP ID 清空、排期字段清空
         assert released["itinerary_id"] is None
         assert released["arranged"] is False
+        assert released["day"] is None and released["position"] is None
         assert [r["name"] for r in body["bookings"]] == ["b"]
         assert body["bookings"][0]["itinerary_id"] is None
+        assert "loose" in [r["name"] for r in body["wishlist"]]
         # 行程本身确已删除（释放没有挡住删除）
         assert (
             client.get(
@@ -642,37 +685,6 @@ def test_delete_itinerary_releases_scheduled_wishes_endpoint():
             ).status_code
             == 404
         )
-
-
-def test_release_itinerary_strips_scheduled_note_tail():
-    """释放回心愿单时剥「｜已安排：…」尾段——心愿单不再声称已安排
-    （中英分隔符都剥；无尾段 note 原样保留）。"""
-    svc = TripItemService()
-    wish = svc.create(
-        "看熊猫",
-        source="chat",
-        itinerary_id="t1",
-        city="成都",
-        note="来自聊天｜已安排：成都大熊猫繁育研究基地（第4天 11月3日 12:00）",
-    )
-    svc.update(wish["id"], status="scheduled", day=4)
-    released = svc.release_itinerary("t1")
-    row = released[0]
-    assert row["status"] == "wishlist"
-    assert row["note"] == "来自聊天"
-
-    en = svc.create(
-        "Pandas",
-        source="chat",
-        itinerary_id="t2",
-        note="From chat | Scheduled: Panda Base (day 2)",
-    )
-    svc.update(en["id"], status="scheduled", day=2)
-    assert svc.release_itinerary("t2")[0]["note"] == "From chat"
-
-    plain = svc.create("无尾段", source="chat", itinerary_id="t3", note="随手记")
-    svc.update(plain["id"], status="scheduled", day=1)
-    assert svc.release_itinerary("t3")[0]["note"] == "随手记"
 
 
 def test_list_self_heals_scheduled_orphans_on_deleted_itinerary():
@@ -1246,3 +1258,82 @@ def test_list_groups_tolerates_null_position_rows():
         row["position"] = None
     groups = service.list_groups()
     assert {i["name"] for i in groups["scheduled"]} == {"甲景点", "乙景点"}
+
+
+def test_list_scopes_by_device_or_user_account():
+    """2026-11-14 用户拍板「打开行程中心按 USER ID 出内容」：本设备 + 本登录
+    账号的行都算「我的」；换设备登录也看得到；别人的行隐藏；无归属历史行
+    维持原可见口径。"""
+    app = make_app()
+    service = app.dependency_overrides[get_trip_item_service]()
+    service.create("我的设备行", source="manual", owner_device_id="dev-1")
+    service.create(
+        "我的账号行", source="manual", owner_device_id="dev-2", owner_account_id="acc-1"
+    )
+    service.create(
+        "别人的行", source="manual", owner_device_id="dev-3", owner_account_id="acc-2"
+    )
+    service.create("历史无归属行", source="manual")
+
+    with TestClient(
+        app,
+        headers={"X-Device-ID": "dev-1", "Authorization": "Bearer tok-acc1"},
+    ) as client:
+        app.dependency_overrides[_account_from_auth] = lambda: "acc-1"
+        body = client.get("/api/v1/trip-items").json()
+    names = {r["name"] for group in body.values() for r in group}
+    assert names == {"我的设备行", "我的账号行", "历史无归属行"}
+
+
+def test_commit_drafts_stamps_owner_account():
+    svc = TripItemService()
+    row = svc.create("豫园", source="chat", itinerary_id="t1", draft_session_id="s1")
+    assert svc.commit_drafts("t1", "s1", owner_account_id="acc-1") == 1
+    committed = svc.get(row["id"])
+    assert committed["owner_account_id"] == "acc-1"
+    assert committed["draft_session_id"] is None
+
+
+def test_commit_orphan_drafts_adopts_dead_trip_rows_at_save():
+    """保存行程时收编同用户挂在死行程上的孤儿草稿：名字命中→重绑到本行程
+    （对账后进已排期）；没命中→转正为无行程心愿行（TRIP ID 清空）；
+    别人的草稿不动。"""
+    svc = TripItemService()
+    mine_hit = svc.create(
+        "天坛",
+        source="chat",
+        itinerary_id="dead1",
+        owner_device_id="dev-1",
+        draft_session_id="sA",
+    )
+    svc.update(mine_hit["id"], status="scheduled", day=1)
+    mine_miss = svc.create(
+        "豫园",
+        source="chat",
+        itinerary_id="dead1",
+        owner_device_id="dev-1",
+        draft_session_id="sA",
+    )
+    other = svc.create(
+        "故宫",
+        source="chat",
+        itinerary_id="dead2",
+        owner_device_id="dev-2",
+        draft_session_id="sB",
+    )
+
+    committed = svc.commit_orphan_drafts(
+        "t-live",
+        owner_device_id="dev-1",
+        match_names={"天坛", "颐和园"},
+    )
+
+    assert committed == 2
+    hit = svc.get(mine_hit["id"])
+    assert hit["draft_session_id"] is None
+    assert hit["itinerary_id"] == "t-live"
+    miss = svc.get(mine_miss["id"])
+    assert miss["draft_session_id"] is None
+    assert miss["itinerary_id"] is None
+    assert miss["status"] == "wishlist"
+    assert svc.get(other["id"])["draft_session_id"] == "sB"  # 别人的不动

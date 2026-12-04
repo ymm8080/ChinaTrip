@@ -150,16 +150,11 @@ def test_zero_distance_family_reduces_global_weakest_member():
     )
     day_of = {it["name"]: it["day"] for it in items}
     assert {day_of[n] for n in ("远一", "远二", "远三", "远四")} == {1}
-    # 减员选择：零距族（全员同针）无地理端点——减的是全局最弱件（弱件
-    # 180min 无档），不是地理端点上的任一件（留痕点名）。
-    assert any("弱件" in n and "退回零散安排" in n for n in notes), (
-        "零距族减员=全局最弱件"
-    )
-    # 2026-11-13 日间混排闸（6f48bf3）：弱件远郊（>25km）减员回散后，
-    # day2/day3 已有城心件（混排禁）、day1 远郊族满员（4/日帽）——
-    # 无合规日移出留痕（要加回请说），不再落城心日。
-    assert "弱件" not in day_of
-    assert any("弱件" in n and "未排入" in n for n in notes)
+    # 弱件被减出族（全局最弱件）后退回散件池。2026-11-16「>50km 算
+    # 远郊」后 42km 属中性带（50km 内）可与城心件同日 → 落非族日；
+    # 减员披露仍须点名。
+    assert day_of["弱件"] != 1
+    assert any("弱件" in n for n in notes)
 
 
 def test_unmarked_family_softly_prefers_dry_day():
@@ -251,13 +246,19 @@ def test_locked_low_priority_card_cannot_evict_higher_priority_member():
 
 
 def test_full_day_shed_preserves_two_members_in_each_family():
+    # 2026-11-13「日间混排收口」：远郊件不得与城心件同日，用 _B*（42km）
+    # 的乙族会让「减员保族」还没跑到就被混排闸移出——本用例测的是减员，
+    # 两族都放城心圈内（互距 >1km 仍是两族）
     cands = [
         _c("甲族一", _A0, dur=30),
         _c("甲族二", _A1, dur=40),
-        _c("乙族长件", _B0, dur=180),
-        _c("乙族二", _B1, dur=50),
+        _c("乙族长件", (104.110, 30.66), dur=180),
+        _c("乙族二", (104.115, 30.66), dur=50),
     ]
-    incoming = _c("雨锁入件", (104.700, 30.66), tier=2, dur=60)
+    # 入件须自成一家（距乙族 >1km 的族链阈值，距城心 ≤10km 仍在城心圈）；
+    # tier 用 3 不用 2——tier≤2 是 5A 王牌，王牌抢槽是既定优先级
+    # （2026-11-02 梯子铁律），会把「减员保族」测成「王牌顶替」
+    incoming = _c("雨锁入件", (104.150, 30.66), tier=3, dur=60)
     cands.append(incoming)
     for cand in cands:
         cand["rain_ok"] = "no"
@@ -270,15 +271,9 @@ def test_full_day_shed_preserves_two_members_in_each_family():
         notes=notes,
     )
     by_day = _by_day(items)
-    # 2026-11-13 日间混排闸（6f48bf3）：乙族夹具距城心 42km（>25km 混排
-    # 带）不落城心件（甲族 10km）已占的干日 day1；day2/3 雨日全拦——
-    # 乙族长件无合规日出局留痕、乙族二露天交雨闸弃排披露（现行拍板口
-    # 径）；甲族照旧整族同日。
-    assert {"甲族一", "甲族二"} <= by_day[1]
-    assert not any(n in by_day[1] for n in ("乙族长件", "乙族二"))
+    assert {"甲族一", "甲族二", "乙族长件", "乙族二"} <= by_day[1]
     assert "雨锁入件" not in {it["name"] for it in items}
-    assert any("乙族长件" in n and "离城心太远" in n for n in notes)
-    assert any("乙族二" in n and "无干日可排" in n for n in notes)
+    assert any("雨锁入件" in n and "无干日可排" in n for n in notes)
 
 
 def test_tight_cluster_capacity_uses_original_insertion_charge():
@@ -360,11 +355,11 @@ def test_weak_edge_beyond_1km_not_in_atomic_family():
     原子完整落 day1，弱边两件留零散（2km 内仍受 tight_kin 软偏好，
     落哪天不锚）。"""
     cands = [
-        _c("钟楼", (104.0600, 30.66), dur=40, city="西安"),
-        _c("鼓楼", (104.0610, 30.66), dur=40, city="西安"),
-        _c("城墙碑林", (104.0640, 30.66), tier=2, dur=90, city="西安"),
-        _c("小雁塔", (104.0640, 30.6423), dur=60, city="西安"),  # ↔城墙碑林 ~1.96km
-        _c("碑林博物馆", (104.0760, 30.6585), dur=60, city="西安"),  # ↔城墙碑林 ~1.16km
+        _c("钟楼", (104.0600, 30.66), dur=40, city="成都"),
+        _c("鼓楼", (104.0610, 30.66), dur=40, city="成都"),
+        _c("城墙碑林", (104.0640, 30.66), tier=2, dur=90, city="成都"),
+        _c("小雁塔", (104.0640, 30.6423), dur=60, city="成都"),  # ↔城墙碑林 ~1.96km
+        _c("碑林博物馆", (104.0760, 30.6585), dur=60, city="成都"),  # ↔城墙碑林 ~1.16km
     ]
     notes: list[str] = []
     items = PlanningAgent._deterministic_selection(
@@ -387,9 +382,9 @@ def test_all_small_family_claims_arrival_day():
     通道只收端点合法内容（简单街区/茶/演出），夹具改用带街/巷语素的
     轻量三人组，仍验 170≤180 的剔腿判据。"""
     cands = [
-        _c("钟楼街", (104.0600, 30.66), dur=40, city="西安"),
-        _c("鼓楼街", (104.0690, 30.66), dur=40, city="西安"),
-        _c("城墙根巷", (104.0780, 30.66), dur=90, city="西安"),
+        _c("钟楼街", (104.0600, 30.66), dur=40, city="成都"),
+        _c("鼓楼街", (104.0690, 30.66), dur=40, city="成都"),
+        _c("城墙根巷", (104.0780, 30.66), dur=90, city="成都"),
     ]
     items = PlanningAgent._deterministic_selection(
         cands,
@@ -410,8 +405,8 @@ def test_important_family_gets_450_clean_day_waiver():
     loose」散装混日（探针 r2 实录：大雁塔混 30km 异簇 d3）；有豁免
     整族原子落净日 d1。"""
     cands = [
-        _c("大雁塔", (104.0600, 30.66), tier=2, dur=240, city="西安"),
-        _c("十二时辰", (104.0680, 30.66), dur=180, city="西安"),  # ↔大雁塔 ~0.77km
+        _c("大雁塔", (104.0600, 30.66), tier=2, dur=240, city="成都"),
+        _c("十二时辰", (104.0680, 30.66), dur=180, city="成都"),  # ↔大雁塔 ~0.77km
     ]
     items = PlanningAgent._deterministic_selection(cands, 2, {"西安": (1, 2)})
     day_of = {it["name"]: it["day"] for it in items}
@@ -421,8 +416,8 @@ def test_important_family_gets_450_clean_day_waiver():
 def test_entry_cap_feasible_arithmetic():
     """⑨四轮锚（纯算术）：入场闸镜像——09:00(540) 起、已有负载按单块
     前置、相邻 30 分钟隔、降序连排，任一件开场超其入场闸即不可排。
-    大点帽 15:30(930)、普帽 16:00(960)（solver.generic_entry_cap 常量
-    镜像）。"""
+    大点帽 15:30(930)、普帽 16:30(990)（solver.generic_entry_cap 常量
+    镜像，2026-11-17 拍板拨回）。"""
     # 空日 180+120+90：540→750→900，末件 90 开场 15:00 ≤16:00 可排
     assert _entry_cap_feasible(540, 0, 0, [(180, 930), (120, 930), (90, 960)])
     # +60 末件：90 后 t=1020(17:00) > 16:00 —— 钟楼案形，账面 450 预算
@@ -437,7 +432,7 @@ def test_entry_cap_feasible_arithmetic():
     assert _entry_cap_feasible(540, 330, 3, [(60, 960)])
     # 帽口径：>80min 普通景点=大点帽 930，≤80min=普帽 960
     assert _cand_entry_cap(_c("大块景点", _A0, dur=120)) == 15 * 60 + 30
-    assert _cand_entry_cap(_c("小块景点", _A0, dur=60)) == 16 * 60
+    assert _cand_entry_cap(_c("小块景点", _A0, dur=60)) == 16 * 60 + 30
 
 
 def test_umbrella_bundle_respects_entry_cap_on_keeper_day():
@@ -447,7 +442,7 @@ def test_umbrella_bundle_respects_entry_cap_on_keeper_day():
     某件（钟楼案：碑林博物馆 120min 被拉进 330min 族日，末件 17:00
     开场被 16:00 闸吞）。"""
     cands = {
-        "城墙古城景区": _c("城墙古城景区", _A0, tier=2, dur=150),
+        "城墙古城景区": _c("城墙古城景区", _A0, tier=2, dur=180),
         "古城伴一": _c("古城伴一", _A1, dur=90),
         "古城伴二": _c("古城伴二", _A2, dur=90),
         "成都古城博物馆": _c("成都古城博物馆", (104.082, 30.66), cat="museum", dur=120),
@@ -458,7 +453,7 @@ def test_umbrella_bundle_respects_entry_cap_on_keeper_day():
         {
             "name": "城墙古城景区",
             "day": 1,
-            "duration_minutes": 150,
+            "duration_minutes": 180,
             "category": "attraction",
             "city": "成都",
         },
@@ -513,16 +508,16 @@ def test_umbrella_bundle_respects_entry_cap_on_keeper_day():
 
 
 def test_cap_infeasible_family_sheds_endpoint_with_disclosure():
-    """⑪四轮锚（钟楼案选层形）：四员族 180+120+90+60=450min——tier2
-    成员在场净日 450 预算豁免账面可落（三轮①），但降序连排末件 60
-    开场 17:00 > 16:00 帽物理排不下（终排只会无声挤死它）。四轮起认
+    """⑪四轮锚（钟楼案选层形）：四员族 180+120+120+60=480min——tier2
+    成员在场净日预算账面可落（三轮①），但降序连排末件 60 开场越
+    16:30 帽物理排不下（终排只会无声挤死它）。四轮起认
     领时刻即拦：整族不可行→减地理直径端点对中更次要的轻端（tier11
     > 重员一 tier2），余三员原子落 day1，轻端另日安排+披露留痕——
     挤死不可能发生。"""
     cands = [
         _c("重员一", (104.0600, 30.66), tier=2, dur=180),
         _c("重员二", (104.0680, 30.66), dur=120),
-        _c("中员", (104.0750, 30.66), dur=90),
+        _c("中员", (104.0750, 30.66), dur=120),
         _c("轻端", (104.0820, 30.66), dur=60),
     ]
     notes: list[str] = []
@@ -530,7 +525,7 @@ def test_cap_infeasible_family_sheds_endpoint_with_disclosure():
         cands, 2, {"成都": (1, 2)}, notes=notes
     )
     day_of = {it["name"]: it["day"] for it in items}
-    # 余三员原子落 day1（390min，450 豁免账面过+入场闸物理过）
+    # 余三员原子落 day1（420min，预算账面过+入场闸物理过）
     assert day_of["重员一"] == day_of["重员二"] == day_of["中员"] == 1
     # 轻端被减员另日安排，不再占着 day1 席位等终排无声挤死
     assert day_of["轻端"] == 2
@@ -544,9 +539,9 @@ def test_ace_family_displaces_weaker_family_with_disclosure():
     量型（cap4/budget/entry_cap——雨/远/边日闸弹人没用）时，把目标日
     已落地件与入件并一组观察，按「重要度小、重复度高」逐件减员腾位。
 
-    布形：弱族四员 180+120+90+60=450 形（一员 5a 挂联伞名博物馆对），
+    布形：弱族四员 180+120+120+60=480 形（一员 5a 挂联伞名博物馆对），
     入场闸物理不可排→预可行 0 最先处理→减地理端点（60min 弱端）后
-    三员 390 占 day1；王牌族 2 员 240+180=420（一员 unesco 一员 5a、
+    三员 420 占 day1；王牌族 2 员 240+180=420（一员 unesco 一员 5a、
     硬露天 rain_ok=no 锁死雨日 day2）→ day1 cap4 拒、day2 雨拒→
     弹让：最弱散件先弹（族形 2 保持、账面仍不合），伞名对联整组弹出
     （族形清零合法、孤员悬日不许）→420≤450 入账，王牌族原子落 day1，
@@ -554,7 +549,7 @@ def test_ace_family_displaces_weaker_family_with_disclosure():
     cands = [
         _c("城墙古城景区", (104.0500, 30.66), tier=2, dur=180),
         _c("江畔乙", (104.0580, 30.66), dur=120),
-        _c("成都古城博物馆", (104.0660, 30.66), cat="museum", dur=90),
+        _c("成都古城博物馆", (104.0660, 30.66), cat="museum", dur=120),
         _c("汀丁", (104.0740, 30.66), dur=60),
         _c("王牌A", (103.9000, 30.66), tier=1, dur=240),
         _c("副A", (103.9050, 30.66), tier=2, dur=180),

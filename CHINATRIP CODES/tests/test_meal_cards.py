@@ -12,10 +12,12 @@ from app.services.agent.plan import (
     _bind_real_food_to_cards,
     _day_meal_card_taken,
     _drop_surplus_auto_meals,
+    _ensure_meal_cards,
     _meal_card_slot,
     _nested_block_food,
     _retime_meal_placeholders,
     _retime_real_food_cards,
+    is_lunch_placeholder,
 )
 from app.services.itinerary.models import (
     DayPlan,
@@ -24,6 +26,7 @@ from app.services.itinerary.models import (
     TransferItem,
     VisitItem,
 )
+from app.services.itinerary.solver import fusion_food_nested
 
 
 def _food(item_id: str, name: str, start: time | None, dur: int = 60) -> VisitItem:
@@ -273,17 +276,18 @@ def test_untimed_restaurant_lands_on_dinner_card_after_arrival():
     flh = _resto("v170", "福和慧", hours="11:30-14:00,17:30-22:30")
     plan = _plan([_flight(), flh, _hour_card()])
     notes = _retime_real_food_cards(plan)
-    assert flh.start_time == time(17, 30)
-    assert flh.end_time == time(19, 0)
+    # 晚卡默认 19:00 开席（2026-11-14 用户拍板「每天晚饭默认 19:00」）
+    assert flh.start_time == time(19, 0)
+    assert flh.end_time == time(20, 30)
     assert flh.duration_minutes == 90
     night = plan.days[0].items[-1]
     assert night.item_id == "hotel-night-d1"
-    assert night.start_time == time(19, 30)
+    assert night.start_time == time(21, 0)
     assert any("福和慧" in n and "晚餐" in n for n in notes)
 
 
 def test_untimed_restaurant_slides_to_free_card_when_lunch_blocked():
-    """目标日上午被长点占死（11:30-13:00）→ 午餐卡排不进，晚卡 17:00 开席。"""
+    """目标日上午被长点占死（11:30-13:00）→ 午餐卡排不进，晚卡默认 19:00 开席。"""
     lunch_blocker = VisitItem(
         item_id="v1",
         name="豫园",
@@ -303,8 +307,8 @@ def test_untimed_restaurant_slides_to_free_card_when_lunch_blocked():
         days=[DayPlan(day=2, base_city="上海", items=[lunch_blocker, jesse])],
     )
     _retime_real_food_cards(plan)
-    assert jesse.start_time == time(17, 0)
-    assert jesse.end_time == time(18, 30)
+    assert jesse.start_time == time(19, 0)
+    assert jesse.end_time == time(20, 30)
 
 
 def test_untimed_restaurant_uses_free_card_not_taken_one():
@@ -435,8 +439,8 @@ def test_squeezed_lunch_restaurant_moves_to_dinner():
         days=[DayPlan(day=2, base_city="上海", items=[sight1, resto, sight2, sight3])],
     )
     _retime_real_food_cards(plan)
-    assert resto.start_time == time(17, 0)
-    assert resto.end_time == time(18, 0)  # 原本就被压成 60 分钟，不顺带拉长
+    assert resto.start_time == time(19, 0)  # 晚卡默认 19:00 开席
+    assert resto.end_time == time(20, 0)  # 原本就被压成 60 分钟，不顺带拉长
     assert _meal_card_slot(resto) == "dinner"
 
 
@@ -595,7 +599,7 @@ def test_day2_lunch_card_binds_zui_changan_at_1230_and_moves_bell_tower():
     bell = next(i for i in day.items if i.name == "西安钟楼")
     yong = next(i for i in day.items if i.name == "永兴坊")
     assert zui.start_time == time(12, 30)
-    assert zui.end_time == time(14, 0)
+    assert zui.end_time == time(13, 30)  # 2026-11-14 拍板：午餐卡默认 1 小时
     assert _meal_card_slot(zui) == "lunch"
     assert bell.start_time == zui.end_time
     assert yong.start_time >= bell.end_time
@@ -603,7 +607,7 @@ def test_day2_lunch_card_binds_zui_changan_at_1230_and_moves_bell_tower():
     i_zui = names.index("醉长安（钟楼旗舰店）")
     i_bell = names.index("西安钟楼")
     assert i_zui < i_bell < names.index("永兴坊")
-    assert any("午餐卡已由「醉长安（钟楼旗舰店）」填入 12:30-14:00" in n for n in notes)
+    assert any("午餐卡已由「醉长安（钟楼旗舰店）」填入 12:30-13:30" in n for n in notes)
 
 
 def test_lunch_card_start_never_after_1230():
@@ -636,3 +640,57 @@ def test_same_venue_block_restaurant_stays_nested():
     assert _nested_block_food(day, tang) is True
     assert _bind_real_food_to_cards(plan) == []
     assert tang.start_time == time(18, 30)
+
+
+def test_placeholder_lunch_defaults_to_60_minutes():
+    """2026-11-14 拍板「1 HOUR DEFAULT AS LUNCH」：补位午饭卡默认 60 分钟
+    （覆写 2026-11-03 的 90 分钟默认）；晚饭卡默认 90 分钟。"""
+    plan = _plan([_visit("v1", "外滩", "attraction", time(9, 0), 90, day=1)])
+    _ensure_meal_cards(plan)
+    lunch = next(i for i in plan.days[0].items if is_lunch_placeholder(i))
+    assert lunch.start_time == time(12, 0)
+    assert lunch.end_time == time(13, 0)
+    assert lunch.duration_minutes == 60
+    dinner = next(
+        i for i in plan.days[0].items if i.item_id.startswith("food-dinner-ph")
+    )
+    assert dinner.duration_minutes == 90
+
+
+def test_lunch_card_nests_inside_long_site_visit():
+    """2026-11-14 拍板「LUNCH/DINNER CARD IS NOT EXCLUSIVE TO SITES……SAME
+    APPLIED TO other sites」：180 分钟大点跨午餐窗时，午饭卡嵌进游览窗
+    （CityWalk+餐组合口径推广到全部景点），卡锚回填宿主坐标，不另占白天。"""
+    loc = GeoPoint(lon=116.5598, lat=40.4267)
+    sight = _visit("v30", "慕田峪长城", "nature", time(11, 20), 180, day=1, loc=loc)
+    plan = _plan([sight])
+    _ensure_meal_cards(plan)
+    lunch = next(i for i in plan.days[0].items if is_lunch_placeholder(i))
+    assert lunch.start_time == time(12, 0)
+    assert lunch.end_time == time(13, 0)
+    # 宿主锚回填：卡面地址/展示腿跟慕田峪（吃在宿主站）
+    assert lunch.anchor_location == loc
+    # 嵌套判定义：整段被宿主窗包含 + 同址（锚）→ 不判铁律 1 双订
+    assert _nested_block_food(plan.days[0], lunch) is True
+    assert fusion_food_nested(
+        lunch, sight, (12 * 60, 13 * 60), (11 * 60 + 20, 14 * 60 + 20)
+    )
+
+
+def test_tight_day_lunch_drops_with_during_tour_comment():
+    """任何时长都放不进、也无宿手可嵌 → 归零不留卡 + 披露「游览途中就地
+    解决」（2026-11-14 拍板「SHORTEN TO 30 MINUTES OR ZERO IN CASE OF
+    TIGHT SCHEDULE. WE CAN HV COMMENTS SHOWN TO HV LUNCH/DINNER DURING
+    SITE TOURIST」）。"""
+    plan = _plan(
+        [
+            _visit("v1", "小点A", "attraction", time(11, 30), 40, day=1, pinned=True),
+            _visit("v2", "小点B", "attraction", time(12, 10), 30, day=1, pinned=True),
+            _visit("v3", "大点C", "attraction", time(12, 40), 500, day=1, pinned=True),
+        ]
+    )
+    _ensure_meal_cards(plan)
+    assert not any(is_lunch_placeholder(i) for i in plan.days[0].items)
+    assert any(
+        "游览途中就地解决" in str(a) and "午餐" in str(a) for a in plan.assumptions
+    )

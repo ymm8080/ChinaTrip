@@ -6,6 +6,7 @@ from sqlalchemy import (
     ARRAY,
     TIME,
     TIMESTAMP,
+    BigInteger,
     Boolean,
     Date,
     Float,
@@ -114,6 +115,26 @@ class Poi(Base):
     business_area: Mapped[str | None] = mapped_column(String(50))
     indoor: Mapped[str | None] = mapped_column(String(10))  # yes/no/partial
     rain_ok: Mapped[str | None] = mapped_column(String(10))  # yes/no/partial
+    # 到达方式摘要（2026-11-15，w12_0037）：城心 → POI 的公共交通最优方案，
+    # app.jobs.backfill_poi_access 回填（高德/百度 transit 链），站点卡展示
+    # 「怎么去」，引擎据 access_mode 粗判远郊/需班次件；精确接驳腿属二期
+    # poi_access 明细表 + solver。
+    access_mode: Mapped[str | None] = mapped_column(String(16))
+    access_minutes: Mapped[int | None] = mapped_column(Integer)
+    access_gateway: Mapped[str | None] = mapped_column(String(100))
+    access_gateway_minutes: Mapped[int | None] = mapped_column(Integer)
+    access_note: Mapped[str | None] = mapped_column(String(300))
+    access_note_en: Mapped[str | None] = mapped_column(String(300))
+    access_source: Mapped[str | None] = mapped_column(String(20))
+    access_updated_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    # 接驳腿量（2026-11-15 用户口径「一般是 TAXI + 引擎接驳腿」，w12_0038）：
+    # 引擎按「打车到乘车点 → 候车 → 班次 → 落客接驳」算腿时用；打车兜底不看这组。
+    access_boarding: Mapped[str | None] = mapped_column(String(100))
+    access_boarding_lon: Mapped[float | None] = mapped_column(Numeric(9, 6))
+    access_boarding_lat: Mapped[float | None] = mapped_column(Numeric(9, 6))
+    access_service_minutes: Mapped[int | None] = mapped_column(Integer)
+    access_wait_minutes: Mapped[int | None] = mapped_column(Integer)
+    access_last_mile_minutes: Mapped[int | None] = mapped_column(Integer)
     name_aliases: Mapped[list | None] = mapped_column(JSONB(none_as_null=True))
     duration_source: Mapped[str | None] = mapped_column(String(20))
     review_summary: Mapped[str | None] = mapped_column(Text)
@@ -134,6 +155,24 @@ class Poi(Base):
     # 未命中不猜（留空）。
     user_family: Mapped[str | None] = mapped_column(String(50))
     user_groups: Mapped[list | None] = mapped_column(JSONB(none_as_null=True))
+    # v2.6 TripAdvisor (Terra) 富化列（2026-11-14，w12_0032）：1000 次免费
+    # 配额 = 1000 次 GET /locations/{id} 详情调用，一次拿全一个地点的 TA
+    # 反馈。ta_location_id 映射走免费通道（搜索引擎解析公开 URL 的 d(\d+)，
+    # 已用故宫 d319086 验证）。全部只填空；时间敏感字段真相仍归高德/携程
+    # 回源链——ta_opening_hours / ta_suggested_duration_min 只做校验/补空/
+    # 展示参考，绝不回写主列；ta_rating 与主 rating 分列避免互踩。
+    ta_location_id: Mapped[str | None] = mapped_column(String(20))
+    ta_geo_id: Mapped[str | None] = mapped_column(String(20))
+    ta_status: Mapped[str | None] = mapped_column(String(20))  # OPEN / CLOSED
+    ta_url: Mapped[str | None] = mapped_column(String(500))
+    ta_rating: Mapped[float | None] = mapped_column(Numeric(3, 1))
+    ta_opening_hours: Mapped[str | None] = mapped_column(String(500))
+    ta_suggested_duration_min: Mapped[int | None] = mapped_column(Integer)
+    # TA 英文简介（descriptions 默认 locale，TA 数据全取英文）——
+    # intro_en 只填空来源之一
+    ta_intro_en: Mapped[str | None] = mapped_column(Text)
+    # 详情拉取时间——配额记账键（每 POI 一次 /locations/{id}）
+    ta_fetched_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
     updated_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP, server_default=text("NOW()")
     )
@@ -205,6 +244,19 @@ class Restaurant(Base):
     photos_fetched_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
     photos_fetch_fail: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     origin: Mapped[str | None] = mapped_column(String(20))
+    # v2.6 TripAdvisor (Terra) 富化列（2026-11-14，w12_0034）：与 pois.ta_*
+    # 完全同款 9 列（语义见 Poi 侧注释），餐厅独立底库同批走猫途鹰免费
+    # 映射 + 详情拉取。全部只填空；时间敏感真相仍归高德/携程回源链。
+    ta_location_id: Mapped[str | None] = mapped_column(String(20))
+    ta_geo_id: Mapped[str | None] = mapped_column(String(20))
+    ta_status: Mapped[str | None] = mapped_column(String(20))  # OPEN / CLOSED
+    ta_url: Mapped[str | None] = mapped_column(String(500))
+    ta_rating: Mapped[float | None] = mapped_column(Numeric(3, 1))
+    ta_intro_en: Mapped[str | None] = mapped_column(Text)
+    ta_opening_hours: Mapped[str | None] = mapped_column(String(500))
+    ta_suggested_duration_min: Mapped[int | None] = mapped_column(Integer)
+    # 详情拉取时间——配额记账键（每餐厅一次 /locations/{id}）
+    ta_fetched_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
     # 规划引擎升级 0009：restaurants 专属富化列（C 组 + 评论域）。
     rating_count: Mapped[int | None] = mapped_column(Integer)
     review_tags: Mapped[list | None] = mapped_column(JSONB(none_as_null=True))
@@ -278,6 +330,57 @@ class PoiStat(Base):
     dislike_count: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     thumbs_up: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     xhs_mentions: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    updated_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP, server_default=text("NOW()")
+    )
+
+
+class TripadvisorLocation(Base):
+    """TripAdvisor (Terra) 地点详情原始镜像（2026-11-14 定调，w12_0033）。
+
+    1000 次免费配额 = 1000 次 GET /locations/{id}（默认 locale 全英文）。
+    响应整条入 payload（JSONB 留档，与 trip_items.payload 同惯例），常用
+    字段提取成列便于查询。映射关系：pois.ta_location_id 正向引用本表
+    location_id；本表 poi_id 反向引用（补数据/核对用）。纯镜像表——
+    规划侧只读 pois.ta_*，本表不回填任何主列。
+    """
+
+    __tablename__ = "tripadvisor_locations"
+    __table_args__ = (
+        Index("idx_ta_locations_poi", "poi_id"),
+        Index("idx_ta_locations_geo", "geo_id"),
+    )
+
+    # TA 地点 ID（公开 URL d(\d+)，如故宫 319086）——自然主键
+    location_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    # 反向映射：已归属的 POI（未映射为 NULL）
+    poi_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("pois.id")
+    )
+    # 整条 API 响应留档（names/descriptions/addresses/urls/opening_hours/
+    # traveler_ratings 全量，含 breakdowns、language_counts 等未提列字段）
+    payload: Mapped[dict] = mapped_column(JSONB)
+
+    # --- 提取列（payload 的查询友好投影） -------------------------------
+    geo_id: Mapped[int | None] = mapped_column(BigInteger)
+    geo: Mapped[str | None] = mapped_column(String(100))
+    status: Mapped[str | None] = mapped_column(String(20))  # OPEN / CLOSED
+    name_en: Mapped[str | None] = mapped_column(String(200))
+    intro_en: Mapped[str | None] = mapped_column(Text)
+    address_en: Mapped[str | None] = mapped_column(Text)
+    latitude: Mapped[float | None] = mapped_column(Float)
+    longitude: Mapped[float | None] = mapped_column(Float)
+    phone: Mapped[str | None] = mapped_column(String(50))
+    website_official: Mapped[str | None] = mapped_column(String(300))
+    rating: Mapped[float | None] = mapped_column(Numeric(3, 1))
+    rating_count: Mapped[int | None] = mapped_column(Integer)
+    photos_total_count: Mapped[int | None] = mapped_column(Integer)
+    opening_hours_formatted: Mapped[str | None] = mapped_column(String(500))
+    # TA 原始值（单位：小时）；换算分钟在读取侧做
+    recommended_visit_length: Mapped[int | None] = mapped_column(Integer)
+
+    # fetched_at 配额记账（每 POI 一次）；updated_at latest-wins 更新戳
+    fetched_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
     updated_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP, server_default=text("NOW()")
     )
@@ -413,6 +516,10 @@ class ItineraryItem(Base):
     itinerary_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("itineraries.id")
     )
+    # 2026-11-14（用户拍板「TRIP ITEM 也要 USER ID 列，打开页面按 USER ID
+    # 出内容；不需要设备列」）：明细行冗余用户键——不 JOIN 头表也能按用户
+    # 直查；值由保存路径从头表带下来。
+    owner_account_id: Mapped[str | None] = mapped_column(String(100), index=True)
     snapshot_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("itinerary_snapshots.id")
     )
@@ -570,6 +677,10 @@ class ActionHandoff(Base):
     user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id")
     )
+    # 2026-11-14（用户拍板「预订/代订埋点也要 USER ID 列，不需要设备列」）：
+    # 归属键 = 登录账号字符串（owner_account_id=用户名/邮箱，与行程头同源）；
+    # users.id 外键留空（users 表非账号真源）。
+    owner_account_id: Mapped[str | None] = mapped_column(String(100), index=True)
     itinerary_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("itineraries.id")
     )
@@ -616,6 +727,14 @@ class TripItem(Base):
     itinerary_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("itineraries.id")
     )
+    # 2026-11-14（用户拍板「没保存行程，心愿单就不该保存」）：规划会话建行
+    # 时写入会话号——非空 = 草稿，看板/心愿单视图不返回；点「💾 保存行程」
+    # 时清空转正，删行程时按 itinerary_ref 一并软删。
+    draft_session_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    # 2026-11-14（用户拍板「心愿单/已排期也是 USER ID 的数据」）：登录账号
+    # （用户名/邮箱字符串，与行程头 owner_account_id 同源）——打开行程中心
+    # 按设备或账号出本用户的内容，换设备登录也能看到。
+    owner_account_id: Mapped[str | None] = mapped_column(String(100), index=True)
     user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id")
     )

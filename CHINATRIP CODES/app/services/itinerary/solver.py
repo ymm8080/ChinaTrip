@@ -32,6 +32,9 @@ from app.services.itinerary.models import (
     PoiHours,
     TransferItem,
     VisitItem,
+    arrival_buffer_minutes,
+    arrival_floor_minutes,
+    departure_buffer_minutes,
 )
 from app.services.restaurants import (
     LUNCH_DURATION_FLOOR_MINUTES,
@@ -43,11 +46,17 @@ from app.services.restaurants import (
 
 logger = logging.getLogger(__name__)
 
-#: Visits may be placed anywhere in [09:00, 21:00] (minutes since midnight).
-# 2026-10-31 拍板：景点活动一天 9 点开始（8 点太早）；交通除外——
-# 车次/航班时刻是客观固定窗，不受此日始钳制（火车 8 点出发照常）。
-DAY_START_MINUTES = 9 * 60
+#: Visits may be placed anywhere in [08:30, 21:00] (minutes since midnight).
+# 2026-11-14 用户拍板：日始改 08:30（原 09:00——「北京 2 天」文本第一天
+# 天安门+故宫+长城 390 分钟，9 点起根本装不下）；交通除外——车次/航班
+# 时刻是客观固定窗，不受此日始钳制（火车 8 点出发照常）。
+DAY_START_MINUTES = 8 * 60 + 30
 DAY_END_MINUTES = 21 * 60
+#: 酒店卡（回酒店·夜间休息/从酒店出发）不是可排条目（2026-11-14 用户
+#: 拍板「hotel night-rest cards SHOULD eat the 21:00 sightseeing cap」）：
+#: 观光 21:00 日终闸对一切可排条目生效，酒店卡只作**固定占用窗**参与
+#: （CP NoOverlap / 插入 occupied），不进 _visit_spec 可行域——20:30 夜卡
+#: 若按普通条目判域会越出 hi=21:00-dur 把整日判死（故宫灰卡案根因）。
 #: 晚场演出可突破日终（2026-11-11 用户拍板「晚二场信息可以显示出来」）：
 #: 场次点窗起点不受 DAY_END_MINUTES 回减约束——双晚场演出的第二晚场
 #: （常见 21:10/21:35/21:40 量级）此前被场次上界滤掉，只剩首晚场可排。
@@ -77,11 +86,11 @@ DEFAULT_TRAVEL_MINUTES = 30
 # 0009 / 8.2.1：best_visit_time 枚举 → 时段窗（分钟，[起, 止)）。表内不收
 # "any"：字段为 None/"any"/未知脏值时查表落空，按全天窗处理不约束。
 _BEST_VISIT_WINDOWS: dict[str, tuple[int, int]] = {
-    "morning": (9 * 60, 12 * 60),  # 09:00-12:00（随日始 9 点，2026-10-31）
+    "morning": (8 * 60 + 30, 12 * 60),  # 08:30-12:00（随日始，2026-11-14）
     "afternoon": (12 * 60, 17 * 60),  # 12:00-17:00
     "evening": (17 * 60, 21 * 60),  # 17:00-21:00（夜景自动排晚上）
     "sunset": (16 * 60, 19 * 60),  # 16:00-19:00 近似窗
-    "sunrise": (9 * 60, 10 * 60 + 30),  # 09:00-10:30 近似窗（随日始）
+    "sunrise": (8 * 60 + 30, 10 * 60),  # 08:30-10:00 近似窗（随日始）
 }
 
 #: 演出三档分流（2026-11-11 拍板，取代 2026-11-06「无场次演出按正常景点
@@ -144,12 +153,16 @@ def is_same_venue_food_pair(a: VisitItem, b: VisitItem) -> bool:
     b_food = (b.category or "") == "food"
     if a_food == b_food:
         return False
+    food = a if a_food else b
     host = b if a_food else a
     if (host.category or "") == "hotel":
         return False
-    if a.location is None or b.location is None:
+    # 2026-11-14 拍板：占位餐卡无坐标，同址判回退 anchor_location（上一站/
+    # 宿主锚）——空白餐卡可嵌进同址观光宿主窗（餐卡不独占景点外时间）。
+    food_loc = food.location or food.anchor_location
+    if food_loc is None or host.location is None:
         return False
-    return _haversine_km(a.location, b.location) <= SAME_VENUE_KM
+    return _haversine_km(food_loc, host.location) <= SAME_VENUE_KM
 
 
 def fusion_food_nested(
@@ -162,19 +175,17 @@ def fusion_food_nested(
     时间）。部分重叠（餐溢出宿主窗尾）不豁免——人已出门在路上，按双订
     判。时段元组=分钟-of-day，a/b 任意顺序。
 
-    豁免只认「声明场次餐」（2026-11-12 拍板口径）：馆方公布固定入席时刻
-    （午宴/晚宴场）的餐卡才可嵌进同址宿主窗；无声明场次的普通餐卡不占
-    宿主窗内位——冲突仍由贴邻/并块尾机制（2026-11-10 拍板）收口，避免
-    普通晚餐被抢进体验块窗头。
+    2026-11-14 拍板（覆写 2026-11-12「只认声明场次餐」口径）：餐卡不独占
+    景点时间——同址且整段被宿主观光窗包含即嵌套（用户在游览途中用餐是
+    常态，CityWalk+餐组合口径推广到全部景点）；部分溢出宿主窗尾仍按双订
+    判（人已出门在路上）。
     """
     if not is_same_venue_food_pair(a, b):
         return False
     if (a.category or "") == "food":
-        food, food_span, host_span = a, a_span, b_span
+        food_span, host_span = a_span, b_span
     else:
-        food, food_span, host_span = b, b_span, a_span
-    if not show_session_starts(food.opening_hours):
-        return False
+        food_span, host_span = b_span, a_span
     fs, fe = food_span
     hs, he = host_span
     return hs <= fs and fe <= he
@@ -281,7 +292,8 @@ def effective_show_sessions(
 #: 钉且有时刻（铁律 19）、夜间属性点（best_visit_time=evening/
 #: sunset/show）、仅晚间开放的场馆（全窗开 ≥17:00=夜游类）、餐饮/
 #: 酒店/交通/演出类条目。大点另有 15:30 开场带（并列上限）。
-_GENERIC_ENTRY_CAP_MINUTES = 16 * 60
+#: 2026-11-17 用户三述「晚闸是 16:30」：16:00→16:30，拨回 2026-11-01 原拍板值。
+_GENERIC_ENTRY_CAP_MINUTES = 16 * 60 + 30
 
 # 大点三口径（2026-11-04 用户拍板「大型的旅游景区不适合放下午16:00。
 # 超过80分钟的一般下午就放一个。然后搭配一个近距离的CITYWALK。当天
@@ -321,6 +333,14 @@ BIG_FIRST_PENALTY = 10_000
 # 兜底层另有同口径的上午头档置换与排序镜像
 # （plan._morning_head_displacement / 兜底排序键）。
 HEAD_FIRST_PENALTY = 10_000
+# 远郊件上午开场（2026-11-15 用户拍板「远郊景点 BEST VISIT TIME MORNING」）：
+# 远郊景点（装配期 item.remote，距城心 >_DAY_MIX_KM）是「当天唯一的一趟
+# 远门」——最佳游览时段=上午：早出发、把整个白天交给它，回程不摸黑。三条
+# 落地：①远郊件恒为头档候选（_is_head_candidate，先抢上午头档）；②12:00
+# 后开场计软罚（与其它时段偏好同量纲 ×100）；③上午被钉住件/到达地板占死
+# 时照付罚放行——软偏好绝不把远郊件判成排不下（与「上午一个点」同哲学）。
+REMOTE_AFTERNOON_MINUTES = 12 * 60
+REMOTE_AFTERNOON_PENALTY = 10_000
 # 午餐软钉（2026-11-01 用户拍板修正：时刻最多提前或延后半小时、用餐
 # 时长可缩短半小时）：初始排程的 12 点午餐锚是排程默认而非用户约束
 # ——meal_flex=True（仅初次排程）时对 soft_pin 餐点开滑窗+时长区间
@@ -391,6 +411,11 @@ def _is_morning_site(item: VisitItem) -> bool:
     自由点（2026-11-03 拍板组合：钉后大点仍进上午而非被罚到 16:30 后）。"""
     if item.pinned and item.start_time is not None:
         return False
+    if item.fixed_sessions:
+        # 升旗锚（flag_schedule 2026-11-14）：升旗是当日客观时刻不是引擎
+        # 节奏选择，与用户钉同一豁免面——旗仪式后的晨点（如故宫）不再被
+        # 「上午一个点」罚到午后，同钉后大点仍进上午的拍板组合。
+        return False
     return (item.category or "") not in ("food", "hotel")
 
 
@@ -446,6 +471,20 @@ def _is_citywalk(item: VisitItem) -> bool:
     return not _is_theme_block(item)
 
 
+def _is_remote_visit(item: VisitItem) -> bool:
+    """远郊件（2026-11-15 拍板「远郊景点 BEST VISIT TIME MORNING」）。
+
+    判定只看装配期打标 ``item.remote``（``plan._mark_remote_visits`` 按距
+    城心 >_DAY_MIX_KM 落标，与日间混排闸同口径）——solver 不查城心锚表、
+    不重复算距离；用户自钉有时刻是用户的安排（铁律 19），不吃时段偏好。
+    """
+    # 铁律 19 只豁免用户手钉；引擎钉住的必去（pinned+must）照常算远郊，
+    # 否则远郊必去永远拿不到上午头档（2026-11-15 二拍）。
+    if item.pinned and not item.must and item.start_time is not None:
+        return False
+    return bool(item.remote)
+
+
 def _is_head_candidate(item: VisitItem) -> bool:
     """头档候选判定（2026-11-05 拍板，见 HEAD_FIRST_PENALTY 注块）：钉住
     或 tier≤3 高排序、非餐/酒店/演出/夜属性。用户自钉有时刻（铁律 19）
@@ -457,6 +496,10 @@ def _is_head_candidate(item: VisitItem) -> bool:
         return False
     if (item.best_visit_time or "") in _EVENING_OK_BEST:
         return False
+    # 远郊件恒为头档候选（2026-11-15）：一天只跑那一趟远门，早出发——tier
+    # 高低不改变「远者先走」。
+    if item.remote:
+        return True
     return bool(item.pinned) or (item.tier is not None and item.tier <= 3)
 
 
@@ -585,6 +628,33 @@ def _night_combo_pairs(specs: list["_VisitSpec"]) -> list[tuple[int, int]]:
     return pairs
 
 
+_OPEN_FORM_ALLDAY_OPEN_MAX = 6 * 60
+_OPEN_FORM_ALLDAY_CLOSE_MIN = 22 * 60
+
+
+def _hours_open_form(window: PoiHours | None) -> bool:
+    """开放形态判定（2026-11-17 拍板「晚闸只管有明确开放时间的封闭
+    景点」）：无营业窗（M50创意园/武康路类商业街、citywalk）或窗
+    全天不设限（00:00-24:00/全天开放，新天地/田子坊类）→ True。
+    库实测：开放街区行要么 hours 为空、要么 00:00-24:00；封闭景点
+    （静安寺 07:30-18:00/豫园 09:00-16:30/观光塔 08:30-22:00）都是
+    受限窗，不命中。"""
+    if window is None:
+        return True
+    if window.windows:
+        return all(
+            _to_minutes(o) <= _OPEN_FORM_ALLDAY_OPEN_MAX
+            and _to_minutes(c) >= _OPEN_FORM_ALLDAY_CLOSE_MIN
+            for o, c in window.windows
+        )
+    if window.opens is None or window.closes is None:
+        return True
+    return (
+        _to_minutes(window.opens) <= _OPEN_FORM_ALLDAY_OPEN_MAX
+        and _to_minutes(window.closes) >= _OPEN_FORM_ALLDAY_CLOSE_MIN
+    )
+
+
 def _hours_evening_only(window: PoiHours | None) -> bool:
     """夜游类场馆：所有开放段都从 17:00 后才开始（白天无档，不豁免则
     永远排不进）。白天开到晚间的场馆（如 07:30-18:00）不再豁免——
@@ -609,7 +679,14 @@ def generic_entry_cap(item: VisitItem, window: PoiHours | None) -> int | None:
     须 16:00 前安排（开场），时长可以自然跨过 16:00，营业窗 + 日终
     21:30 照卡（2026-11-05 的「结束闸=开场+时长≤16:30」口径作废——
     它把 240min 级大块头压成「必须上午整块开场」，大型综合体类下午档
-    结构性无解）。大点 15:30 开场带（2026-11-04）保留为并列上限。"""
+    结构性无解）。大点 15:30 开场带（2026-11-04）保留为并列上限。
+
+    2026-11-17（用户拍板「晚闸是 16:30，适用于有明确开放时间的封闭
+    景点；M50/武康路类商业街 citywalk 不是封闭景区没有开放时间，
+    晚闸豁免」）：普通带 16:00→16:30。开放形态豁免只在删除层执行
+    （plan._evict_evening_gate_breachers 本地 _hours_open_form 判定）
+    ——排程内部带照旧，避免插入/头档排序面被重塑。
+    """
     if item.pinned and item.start_time is not None:
         # 铁律 19：用户确认过的时刻优先于默认排程规则。系统必去钉可能
         # 落在排不上时间的条目上（降级日）——无时刻即无「用户确认时刻」
@@ -642,8 +719,9 @@ def _after_transfer_buffer(transfer: TransferItem, visit: VisitItem) -> int:
     if transfer.mode not in ("train", "flight"):
         return INTERCITY_BUFFER_MINUTES
     if (visit.category or "") in ("hotel", "food"):
-        return INTERCITY_BUFFER_MINUTES
-    return ARRIVAL_STOP_FLOOR_MINUTES
+        # 酒店入住卡按落地缓冲落（飞机 3h/火车 2h，2026-11-14）
+        return arrival_buffer_minutes(transfer.mode)
+    return arrival_floor_minutes(transfer.mode)
 
 
 def _norm_city_name(text: str | None) -> str:
@@ -697,7 +775,8 @@ def _leaving_morning_cap(mode: str | None, dep_min: int) -> int | None:
         return None
     if dep_min < LEAVING_MORNING_END_MINUTES:
         return DAY_START_MINUTES
-    return min(LEAVING_MORNING_END_MINUTES, dep_min - INTERCITY_BUFFER_MINUTES)
+    # 离城侧按交通方式留缓冲（飞机 3h / 火车 2h，2026-11-14）
+    return min(LEAVING_MORNING_END_MINUTES, dep_min - departure_buffer_minutes(mode))
 
 
 _MINUTES_PER_DAY = 24 * 60
@@ -739,6 +818,8 @@ def _visit_spec(
     if dur <= 0:
         return None
 
+    # 观光日终 21:00 闸对所有可排条目生效（酒店卡不进本函数——它们由
+    # 调用方按固定占用窗处理，2026-11-14 用户拍板）。
     lo, hi = DAY_START_MINUTES, DAY_END_MINUTES - dur
     dur_lo = 0  # 0=固定时长；软钉午餐在 pinned 分支激活区间下界
     # 8.2.1：时段属性先收窄开窗（lo=max(窗起, 08:00)、hi=min(窗止, 21:00)-
@@ -832,9 +913,15 @@ def _visit_spec(
         and (item.category or "") == "hotel"
         and item.start_time is not None
     )
-    if item.pinned or soft_meal or soft_hotel:  # 铁律 19 / 系统软锚
-        if item.start_time is None:
-            return None
+    # 铁律 19 / 系统软锚。2026-11-17 修：pinned 是「必在」标记而非时刻
+    # 契约——绑定层先钉名、_pin_musts_by_importance 后钉时，中间态会短暂
+    # 出现 pinned+无时刻；旧契约在此整日判死，是「求解器未收敛」兜底披露
+    # 全勤的根因（live 2/2 + 离线 replay 4/4：D2 三必去 pinned 无时刻 →
+    # insertion/CP 双 None → 整体降级）。无时刻的钉没有可固定的锚——按
+    # 普通可排条目走（仍必出现在输出、不吃钉豁免）；铁律 19 保护的是
+    # 有时刻的钉（用户手钉），语义不变。soft_meal/soft_hotel 按定义
+    # 必带时刻，不受影响。
+    if (item.pinned and item.start_time is not None) or soft_meal or soft_hotel:
         pin = _to_minutes(item.start_time)
         # 声明场次优先于系统餐窗（2026-11-12 用户拍板「一族里有一项
         # 有了制约，移动是整个组合邻排一起移动的，不是中间随便插入
@@ -875,6 +962,22 @@ def _visit_spec(
                 lo = hi = pin
             multi = None
 
+    # 升旗时刻锚（flag_schedule 设计 2026-11-14）：装配期按官方升降旗表
+    # 打标的 fixed_sessions（仅天安门广场）——start 恰落升旗仪式时刻的
+    # 完全钉死项，早于 DAY_START 日始（4:45-7:36 vs 8:30）也合法：镜像
+    # 「晚二场可破日终」（上方 show_sessions 只抬上界）的口径，这里收紧
+    # 成点域 [s, s]，CP/最廉插入两路都按完全钉死处理（插入路 spec.lo==
+    # spec.hi 直进 occupied 锚块）。优先级（2026-11-14 用户拍板「数据库
+    # 旗时最高优先级」）：旗时压过附加信息窗的默认起止时间输入（该输入
+    # 以 pinned+start_time 落卡）——本块放在钉点分支之后，直接覆盖
+    # lo/hi；钉位本身保留（卡不挪日不换序）。
+    if item.fixed_sessions:
+        flag_min = min(_to_minutes(t) for t in item.fixed_sessions)
+        if flag_min > DAY_END_MINUTES - dur:
+            return None  # 防御：坏数据不至于反过来拖垮整日排程
+        lo = hi = flag_min
+        multi = None
+
     if lo > hi:
         return None
     return _VisitSpec(item, lo, hi, dur, multi, dur_lo)
@@ -896,10 +999,21 @@ def _fixed_transfer_window(item: TransferItem) -> tuple[int, int] | None:
     return ts, dur
 
 
-def _travel_cost(a: VisitItem, b: VisitItem, matrix: dict[tuple[str, str], int]) -> int:
-    """Matrix lookup by poi_id pair, then item_id pair, else default."""
-    if a.poi_id is not None and b.poi_id is not None:
-        cost = matrix.get((a.poi_id, b.poi_id))
+def _travel_cost(
+    a: VisitItem | TransferItem,
+    b: VisitItem | TransferItem,
+    matrix: dict[tuple[str, str], int],
+) -> int:
+    """Matrix lookup by poi_id pair, then item_id pair, else default.
+
+    2026-11-17：段卡（TransferItem）没有 poi_id——getattr 防御，别让跨城日
+    的交通卡把插入式排程整个崩掉（历史「solver raised」7 次的元凶：
+    AttributeError: 'TransferItem' object has no attribute 'poi_id'）。
+    """
+    a_poi = getattr(a, "poi_id", None)
+    b_poi = getattr(b, "poi_id", None)
+    if a_poi is not None and b_poi is not None:
+        cost = matrix.get((a_poi, b_poi))
         if cost is not None:
             return cost
     cost = matrix.get((a.item_id, b.item_id))
@@ -937,6 +1051,8 @@ def _head_pick(
         cands,
         key=lambda v: (
             0 if v.pinned else 1,
+            # 远郊件优先（2026-11-15）：同时候选里先给远门那趟排上午头档。
+            0 if v.remote else 1,
             v.tier if v.tier is not None else 11,
             -_dist(v),
             -(v.duration_minutes or DEFAULT_VISIT_MINUTES),
@@ -959,6 +1075,7 @@ def _add_travel_objective(
     inversion_penalty: object = 0,
     head_penalty: object = 0,
     cw_penalty: object = 0,
+    remote_late_penalty: object = 0,
     combo_penalty: object = 0,
 ) -> None:
     """Minimise total travel between chronologically adjacent visits.
@@ -1011,6 +1128,7 @@ def _add_travel_objective(
         + inversion_penalty
         + head_penalty
         + cw_penalty
+        + remote_late_penalty
         + combo_penalty
     )
 
@@ -1029,6 +1147,7 @@ def _add_makespan_objective(
     inversion_penalty: object = 0,
     head_penalty: object = 0,
     cw_penalty: object = 0,
+    remote_late_penalty: object = 0,
     combo_penalty: object = 0,
 ) -> None:
     """Minimise the end of the last item of the day (earliest finish)."""
@@ -1063,6 +1182,7 @@ def _add_makespan_objective(
         + inversion_penalty
         + head_penalty
         + cw_penalty
+        + remote_late_penalty
         + combo_penalty
     )
 
@@ -1080,8 +1200,15 @@ def solve_day(
     Every input item must appear in the output (no drops); if the full
     set cannot be scheduled the day fails atomically and None is
     returned so the caller can enter the §6.9 degradation chain.
+
+    酒店卡（回酒店·夜间休息/从酒店出发）不是可排条目（2026-11-14 用户
+    拍板「hotel night-rest cards SHOULD eat the 21:00 sightseeing cap」）：
+    它们按固定占用窗进 NoOverlap（观光仍受 21:00 闸），不进 _visit_spec
+    可行域——否则 20:30 夜卡越出 hi=21:00-dur 会把整日判死。
     """
-    visits = [i for i in day.items if isinstance(i, VisitItem)]
+    visits_all = [i for i in day.items if isinstance(i, VisitItem)]
+    hotels = [(v) for v in visits_all if (v.category or "") == "hotel"]
+    visits = [v for v in visits_all if (v.category or "") != "hotel"]
     transfers = [i for i in day.items if isinstance(i, TransferItem)]
     if not visits and not transfers:
         return day.model_copy(deep=True)
@@ -1158,6 +1285,21 @@ def solve_day(
         for item, ts, tdur in transfer_windows:
             intervals.append(
                 model.NewIntervalVar(ts, tdur, ts + tdur, f"transfer_{item.item_id}")
+            )
+        # 酒店卡固定占用窗（2026-11-14：夜卡吃 21:00 闸但不判死整日）
+        for h in hotels:
+            if h.start_time is None:
+                continue
+            hs = _to_minutes(h.start_time)
+            he = (
+                _to_minutes(h.end_time)
+                if h.end_time is not None
+                else hs + int(h.duration_minutes or 60)
+            )
+            if he <= hs:
+                continue
+            intervals.append(
+                model.NewIntervalVar(hs, he - hs, he, f"hotel_{h.item_id}")
             )
         model.AddNoOverlap(intervals)
 
@@ -1322,6 +1464,22 @@ def solve_day(
             if cw_lits or blk_lits
             else 0
         )
+        # 远郊件上午开场（2026-11-15 拍板，见 REMOTE_AFTERNOON_MINUTES 注块）：
+        # 远郊件 12:00 后开场计软罚（×100 与走行同量纲）。上午被钉住件/到达
+        # 地板占死时 lit 恒 1、罚为常数不改择优——软偏好不拦可行性。
+        remote_late_lits: list[cp_model.IntVar] = []
+        for spec, start in zip(specs, starts):
+            if not _is_remote_visit(spec.item):
+                continue
+            lit = model.NewBoolVar(f"rlate_{spec.item.item_id}")
+            model.Add(start >= REMOTE_AFTERNOON_MINUTES).OnlyEnforceIf(lit)
+            model.Add(start < REMOTE_AFTERNOON_MINUTES).OnlyEnforceIf(lit.Not())
+            remote_late_lits.append(lit)
+        remote_late_penalty: object = (
+            sum(remote_late_lits) * (REMOTE_AFTERNOON_PENALTY * 100)
+            if remote_late_lits
+            else 0
+        )
         # 夜档贴排组合（2026-11-07 拍板「两卡贴排，作为一个 SITE 排列组
         # 合」）：普通点须贴排在夜档点开场前收尾——顺序颠倒平罚 + 组合内
         # 间隙分钟罚 + 夜档点早于 16:00 开场平罚；物理不可行时照付罚放行
@@ -1371,6 +1529,7 @@ def solve_day(
                 inversion_penalty=inversion_penalty,
                 head_penalty=head_penalty,
                 cw_penalty=cw_penalty,
+                remote_late_penalty=remote_late_penalty,
                 combo_penalty=combo_penalty,
             )
         else:
@@ -1387,6 +1546,7 @@ def solve_day(
                 inversion_penalty=inversion_penalty,
                 head_penalty=head_penalty,
                 cw_penalty=cw_penalty,
+                remote_late_penalty=remote_late_penalty,
                 combo_penalty=combo_penalty,
             )
 
@@ -1420,6 +1580,11 @@ def solve_day(
         if item.end_time is None:
             updates["end_time"] = _to_time(ts + tdur)
         placed.append((ts, item.model_copy(update=updates)))
+    # 酒店卡原样回归输出（不参与排程，只作固定窗；2026-11-14 用户拍板）
+    for h in hotels:
+        placed.append(
+            (24 * 60 + 1 if h.start_time is None else _to_minutes(h.start_time), h)
+        )
     placed.sort(key=lambda pair: (pair[0], pair[1].item_id))
     return DayPlan(day=day.day, base_city=day.base_city, items=[i for _, i in placed])
 
@@ -1447,7 +1612,12 @@ def insertion_schedule_day(
     按走行分钟隔开（与 CP separate 模式同语义）；无 matrix 背靠背合法
     （NoOverlap 同语义）。None=当天有排不下的条目→调用方回落 CP。
     """
-    visits = [i for i in day.items if isinstance(i, VisitItem)]
+    visits_all = [i for i in day.items if isinstance(i, VisitItem)]
+    # 酒店卡不是可排条目（2026-11-14 用户拍板）：只作固定占用窗，不进
+    # _visit_spec 可行域（夜卡 20:30 若按普通条目判域会越出 21:00 闸把
+    # 整日判不可行）。
+    hotels = [v for v in visits_all if (v.category or "") == "hotel"]
+    visits = [v for v in visits_all if (v.category or "") != "hotel"]
     transfers = [i for i in day.items if isinstance(i, TransferItem)]
     if not visits and not transfers:
         return day.model_copy(deep=True)
@@ -1477,9 +1647,7 @@ def insertion_schedule_day(
     # 排在最前插入，远的先吃上午头档。pinned 未排在 _visit_spec 已不可
     # 行（整日交兜底层置换），本组实际只有非钉 tier≤3 候选。
     _head_p = _head_pick(specs, travel_minutes)
-    _head_anchor = next(
-        (sp.item for sp in specs if (sp.item.category or "") == "hotel"), None
-    )
+    _head_anchor = next((h for h in hotels if h.start_time is not None), None)
 
     def _head_dist(s: _VisitSpec) -> int:
         if (
@@ -1556,6 +1724,18 @@ def insertion_schedule_day(
                         pitem.name,
                         _travel_cost(pitem, oitem, travel_minutes),
                     )
+    # 酒店卡固定占用窗（2026-11-14：夜卡吃 21:00 闸但不判死整日）
+    for h in hotels:
+        if h.start_time is None:
+            continue
+        hs = _to_minutes(h.start_time)
+        he = (
+            _to_minutes(h.end_time)
+            if h.end_time is not None
+            else hs + int(h.duration_minutes or 60)
+        )
+        if he > hs:
+            occupied.append((hs, he, h))
     occupied.sort(key=lambda o: o[0])
 
     def _travel(a, b) -> int:
@@ -1603,6 +1783,13 @@ def insertion_schedule_day(
         if _is_citywalk(item):
             return CITYWALK_AFTERNOON_PENALTY if t < CITYWALK_AFTERNOON_MINUTES else 0
         return 0
+
+    def _remote_late_cost(t: int, item: VisitItem) -> int:
+        # 远郊件上午开场（2026-11-15 拍板）：12:00 后开场计罚——量纲同其它
+        # 时段偏好，压过单次插入走行差；pinned 有时刻走锚点通道（铁律 19）。
+        if t < REMOTE_AFTERNOON_MINUTES or not _is_remote_visit(item):
+            return 0
+        return REMOTE_AFTERNOON_PENALTY
 
     def _afternoon_big_cost(t: int, item: VisitItem) -> int:
         # 下午单大点（2026-11-04 拍板）：候选会是当日第二个 ≥13:00 开场
@@ -1794,6 +1981,7 @@ def insertion_schedule_day(
                         + _big_first_cost(t, spec.item)
                         + _head_first_cost(t, spec.item)
                         + _cw_afternoon_cost(t, spec.item)
+                        + _remote_late_cost(t, spec.item)
                         + (
                             -FUSION_NEST_BONUS
                             if _fusion_host_span(t, dur, spec.item)
@@ -1878,10 +2066,15 @@ def insertion_schedule_day(
             not s.item.pinned and s.item.soft_pin and (s.item.category or "") == "food"
         )
         soft_food_yieldable = flex_day and soft_food
+        # 约束紧者先钉（2026-11-14 用户拍板「按重要度和约束强者钉住时间
+        # ——show time / best visit time / open hours etc.，然后排相邻
+        # 景点」）：最晚可行起点 s.hi 越早=窗口越紧，越先占位——否则
+        # 3h 的慕田峪先插把 2h 的故宫（最晚入场 15:30）挤出可行域。
         return (
             0
             if s.item.pinned
             else (3 if soft_food_yieldable else (1 if soft_food else 2)),
+            s.hi,
             0 if (_head_p is not None and _is_head_candidate(s.item)) else 1,
             -_head_dist(s),
             -s.dur,
@@ -2060,9 +2253,17 @@ def insertion_schedule_day(
                             b is _head_p and a is not _head_p and _is_head_candidate(a)
                         ):
                             head_viol += 1
+            remote_late = sum(
+                1
+                for o in occupied
+                if isinstance(o[2], VisitItem)
+                and o[0] >= REMOTE_AFTERNOON_MINUTES
+                and _is_remote_visit(o[2])
+            )
             return (
                 travel
                 + max(0, mornings - 1) * MORNING_ONE_SITE_PENALTY
+                + remote_late * REMOTE_AFTERNOON_PENALTY
                 + max(0, aft_bigs - 1) * AFTERNOON_ONE_BIG_PENALTY
                 + inversions * BIG_FIRST_PENALTY
                 + head_viol * HEAD_FIRST_PENALTY
@@ -2106,6 +2307,8 @@ def insertion_schedule_day(
     placed: list[tuple[int, object]] = []
     seen_transfers: set[str] = set()
     for os_, oe_, oitem in occupied:
+        if isinstance(oitem, VisitItem) and (oitem.category or "") == "hotel":
+            continue  # 酒店卡在下方一次性回归（防重复卡）
         if isinstance(oitem, TransferItem):
             ts = os_ + INTERCITY_BUFFER_MINUTES
             placed.append((ts, oitem))
@@ -2122,6 +2325,14 @@ def insertion_schedule_day(
     for item in transfers:
         if item.item_id not in seen_transfers:
             placed.append((_to_minutes(item.start_time), item))
+    # 酒店卡原样回归输出（不参与排程，只作固定窗）
+    for h in hotels:
+        placed.append(
+            (
+                _to_minutes(h.start_time) if h.start_time is not None else 24 * 60 + 1,
+                h,
+            )
+        )
     placed.sort(key=lambda pair: (pair[0], getattr(pair[1], "item_id", "")))
     for m in unsched_meals:
         if is_lunch_placeholder(m) or is_dinner_placeholder(m):

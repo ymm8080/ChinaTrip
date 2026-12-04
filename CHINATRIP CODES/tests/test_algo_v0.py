@@ -34,8 +34,11 @@ def _cand(
     suggested=None,
     tags=None,
     loc=None,
+    hours: str | None = None,
 ):
     c: dict = {"name": name, "city": city, "category": cat}
+    if hours is not None:
+        c["opening_hours"] = hours
     if show:
         c["best_visit_time"] = "show"
     if suggested is not None:
@@ -186,8 +189,14 @@ def test_algo_show_closes_city_last_day_extra_show_takes_no_show_day():
     有演出；旧「落选即弃」语义由 b0a55e7 撤下，此锚改锁新拍板）。"""
     cands = [
         _cand("宽窄巷子", "成都"),
-        _cand("变脸表演", "成都", cat="entertainment", suggested=105),
-        _cand("蜀风雅韵", "成都", show=True),
+        _cand(
+            "变脸表演",
+            "成都",
+            cat="entertainment",
+            suggested=105,
+            hours="仅夜场（约19:30一场）",
+        ),
+        _cand("蜀风雅韵", "成都", show=True, hours="仅夜场（约20:10一场）"),
         _cand("人民公园", "成都"),
     ]
     items = PlanningAgent._deterministic_selection(cands, 3, {"成都": (1, 3)})
@@ -205,7 +214,9 @@ def test_algo_show_closes_city_last_day_extra_show_takes_no_show_day():
 
 
 def test_algo_show_without_suggested_defaults_90():
-    cands = [_cand("川剧秀", "成都", cat="entertainment")]
+    cands = [
+        _cand("川剧秀", "成都", cat="entertainment", hours="仅夜场（约19:30一场）")
+    ]
     items = PlanningAgent._deterministic_selection(cands, 2, {"成都": (1, 2)})
     assert items[0]["duration_minutes"] == 90
 
@@ -226,12 +237,14 @@ def test_algo_needs_no_rating_fields_and_is_deterministic():
     a = PlanningAgent._deterministic_selection(cands, 2, {"上海": (1, 2)})
     b = PlanningAgent._deterministic_selection(list(cands), 2, {"上海": (1, 2)})
     assert a == b
-    assert len(a) == 9  # 8 游览点（每日闸 4×2 天全放下）+ 1 场演出
+    # 2026-11-14 拍板：无真场次的演出不进自动通道（「HAS NO SHOW TIME
+    # INFORMATION, WHY WE PICK IT UP?」）——剩 8 个游览点（每日闸 4×2）
+    assert len(a) == 8
 
 
 def test_algo_clamps_day_into_total_days():
     cands = [
-        _cand("演出", "成都", cat="entertainment"),
+        _cand("演出", "成都", cat="entertainment", hours="仅夜场（约19:30一场）"),
         _cand("景点", "成都"),
     ]
     items = PlanningAgent._deterministic_selection(cands, 3, {"成都": (1, 4)})
@@ -245,7 +258,7 @@ def test_algo_show_avoids_return_day_when_evening_blocked():
     # 钉 day5 撞 17:00 航班 → day5 两卡 None 时间 + 全计划顺序兜底降级）
     cands = [
         _cand("景点A", "西安"),
-        _cand("夜场秀", "西安", cat="entertainment"),
+        _cand("夜场秀", "西安", cat="entertainment", hours="仅夜场（约19:30一场）"),
     ]
     items = PlanningAgent._deterministic_selection(
         cands, 5, {"西安": (1, 5), "上海": (5, 5)}, transfer_days={1, 5}
@@ -258,7 +271,7 @@ def test_algo_show_stays_on_last_day_without_return_leg():
     # 末日无返程腿（transfer_days 不含总天数）：夜场照旧钉城市末日
     cands = [
         _cand("景点A", "成都"),
-        _cand("变脸表演", "成都", cat="entertainment"),
+        _cand("变脸表演", "成都", cat="entertainment", hours="仅夜场（约19:30一场）"),
     ]
     items = PlanningAgent._deterministic_selection(
         cands, 3, {"成都": (1, 3)}, transfer_days={1}
@@ -276,7 +289,9 @@ def test_show_day_budget_reserves_show_minutes():
         _cand(f"点{i:02d}", "成都", suggested=90, loc=(104.06, 30.66))
         for i in range(14)
     ]
-    cands.append(_cand("夜场秀", "成都", cat="entertainment"))
+    cands.append(
+        _cand("夜场秀", "成都", cat="entertainment", hours="仅夜场（约19:30一场）")
+    )
     items = PlanningAgent._deterministic_selection(
         cands, 5, {"成都": (1, 5)}, transfer_days={1, 5}
     )
@@ -297,7 +312,13 @@ def test_algo_show_adjacent_sight_co_schedules_with_pinned_show():
     cands = [
         near,
         far,
-        _cand("锦里古戏台", "成都", cat="entertainment", loc=(104.0588, 30.6502)),
+        _cand(
+            "锦里古戏台",
+            "成都",
+            cat="entertainment",
+            loc=(104.0588, 30.6502),
+            hours="仅夜场（约19:30一场）",
+        ),
     ]
     items = PlanningAgent._deterministic_selection(cands, 3, {"成都": (1, 3)})
     day = {it["name"]: it["day"] for it in items}
@@ -932,8 +953,11 @@ def test_must_prefers_geo_near_day_over_earlier_far_day():
         "location": {"lon": 104.15, "lat": 30.74},  # 北郊：市中心 ~10km、都江堰 ~50km
         "suggested_duration_min": 60,
     }
+    # 端点日（末日=离城日）不吃 >8km 非轻必去（2026-11-13「出发日和到达日
+    # 一样：不能去远郊」）——熊猫基地距城心 ~18km，故把窗口放到 4 天，
+    # 末日 day4 作离城日，day3 才是可落的地理近距天。
     out = PlanningAgent._merge_must_visits(
-        picked, ["看熊猫"], ["成都"], 3, {"成都": (2, 3)}, bindings={"看熊猫": panda}
+        picked, ["看熊猫"], ["成都"], 4, {"成都": (2, 4)}, bindings={"看熊猫": panda}
     )
     placed = next(s for s in out if s.get("must"))
     assert placed["day"] == 3  # 地理近距天，不是更早的都江堰天
@@ -982,7 +1006,9 @@ def test_soft_gate_shape_and_beyond_pool_tail_stays_hard():
         _cand(f"远填{i}", "成都", suggested=180, loc=(104.06 + (i + 1) * 0.02, 30.66))
         for i in range(5)
     ]
-    cands += [_cand(f"补{i}", "成都", suggested=60, loc=g2) for i in range(4)]
+    # 补 组用城心坐标：都江堰坐标 56km 在 2026-11-16「>50km 算远郊」
+    # 口径下是远郊件（独占一天），会与软闸语义混在一起。
+    cands += [_cand(f"补{i}", "成都", suggested=60, loc=g1) for i in range(4)]
     notes: list[str] = []
     items = PlanningAgent._deterministic_selection(
         cands, 2, {"成都": (1, 2)}, notes=notes
@@ -1021,8 +1047,13 @@ def test_taxi_leg_model_drive_plus_hail():
     # 远距：车程（km×绕行/车速）+ 半小时叫车
     assert _taxi_leg_min(5.0) == round(5.0 * _TAXI_MIN_PER_KM) + _TAXI_HAIL_MINUTES
     assert _taxi_leg_min(50.0) == round(50.0 * _TAXI_MIN_PER_KM) + _TAXI_HAIL_MINUTES
-    # 跨区一日游量级封顶
-    assert _taxi_leg_min(300.0) == _TRAVEL_LEG_CAP_MIN
+    # 城际段（100-400km）按真实车程不封顶（2026-11-16 拍板「远点
+    # 必须算得出来」：300km 压成 180 分钟会让千岛湖/武隆排进半天）
+    assert _taxi_leg_min(300.0) == round(300.0 * _TAXI_MIN_PER_KM) + (
+        _TAXI_HAIL_MINUTES
+    )
+    # >400km 视为毒坐标（跨城串号），仍按市内封顶兜底
+    assert _taxi_leg_min(900.0) == _TRAVEL_LEG_CAP_MIN
 
 
 def test_taxi_model_allows_midrange_same_day():
@@ -1071,10 +1102,14 @@ def test_fallback_shifts_lunch_for_oversize_morning_visit():
         assumptions=[],
     )
     _fallback_sequence_times(plan)
-    assert big.start_time is not None and big.start_time.hour == 9
-    assert big.end_time is not None and big.end_time.hour == 13
-    # 午餐硬窗 [11:30, 12:30] 被大点整段压满：移除（不插 8pm 午餐）
-    assert lunch not in plan.days[0].items
+    assert big.start_time is not None and big.start_time.hour == 8
+    assert big.end_time is not None and big.end_time.hour == 12
+    assert big.end_time.minute == 30
+    # 日始 08:30 后 240 分钟大点收在 12:30=硬窗末：午餐保住、贴后满时长
+    # （旧口径「整段压满 → 移除」的前提已不成立）
+    assert lunch in plan.days[0].items
+    assert lunch.start_time is not None and lunch.start_time.hour == 12
+    assert lunch.start_time.minute == 30
 
 
 def _mini_plan_with_lunch(lunch_start, show=None, visit_dur=120):
@@ -1136,7 +1171,7 @@ def test_fallback_lunch_moves_earlier_within_30min():
     _fallback_sequence_times(plan)
     lunch = next(v for v in plan.days[0].items if v.item_id == "l1")
     visit = next(v for v in plan.days[0].items if v.item_id == "v1")
-    assert visit.start_time == _t(9, 0)
+    assert visit.start_time == _t(8, 30)
     assert lunch.start_time == _t(11, 30)  # 提前 30 分钟
     assert lunch.end_time == _t(12, 30)  # 全时长 60 分钟
 
@@ -1152,7 +1187,7 @@ def test_fallback_lunch_earlier_and_shortened_30min():
     _fallback_sequence_times(plan)
     lunch = next(v for v in plan.days[0].items if v.item_id == "l1")
     visit = next(v for v in plan.days[0].items if v.item_id == "v1")
-    assert visit.start_time == _t(9, 0)
+    assert visit.start_time == _t(8, 30)
     assert lunch.start_time == _t(11, 30)  # 提前 30 分钟
     assert lunch.end_time == _t(12, 0)  # 缩短为 30 分钟
     assert lunch.duration_minutes == 30
@@ -1194,29 +1229,32 @@ def test_fallback_evening_item_not_in_daytime():
     assert deck.start_time is not None and deck.start_time >= _t(16, 0)
 
 
-def test_sched_best_visit_fills_missing_signal_by_name():
-    # 2026-11-01 事故根因：intl 骨架行 best_visit_time 停在列默认 any。
-    # 规整层只在缺信号时按名称规则兜底（与回填作业同源）；已有非 any 值
-    # 原样透传（只升不降），住宿类不参访排程。
+def test_sched_best_visit_is_library_passthrough_only():
+    # 2026-11-17 用户拍板「best visit time 不能走 HEURISTIC」（上海中心
+    # 大厦 16:47 晚闸穿透案）：排程时段信号=库值直传——缺信号（None/any）
+    # 绝不按名称/类别现场脑补；真夜档由 llm/ctrip 回填层落库。
     from app.services.agent.plan import _sched_best_visit
 
-    # 缺信号 + 夜游名 → evening
+    # 缺信号一律原样透传（哪怕名字带夜游/观景台——推断层已退役）
+    assert _sched_best_visit({"name": "两江夜游", "best_visit_time": "any"}) == "any"
+    assert _sched_best_visit({"name": "两江夜游", "best_visit_time": None}) is None
+    assert _sched_best_visit({"name": "较场口夜市"}) is None
+    assert _sched_best_visit({"name": "南山一棵树观景台"}) is None
     assert (
-        _sched_best_visit({"name": "两江夜游", "best_visit_time": "any"}) == "evening"
+        _sched_best_visit({"name": "上海中心大厦", "best_visit_time": "any"}) == "any"
     )
-    assert _sched_best_visit({"name": "两江夜游", "best_visit_time": None}) == "evening"
-    assert _sched_best_visit({"name": "较场口夜市"}) == "evening"
-    assert _sched_best_visit({"name": "南山一棵树观景台"}) == "sunset"
-    # 已有非 any 值原样透传，绝不被名称规则覆盖
+    # 已有非 any 值原样透传（只升不降口径不变）
     assert _sched_best_visit({"name": "两江夜游", "best_visit_time": "show"}) == "show"
     assert (
         _sched_best_visit({"name": "磁器口古镇", "best_visit_time": "morning"})
         == "morning"
     )
-    # 住宿类（名称/类别任一命中）直接透传原值
-    assert (
-        _sched_best_visit({"name": "雅致酒店(珠江夜游店)", "category": "hotel"}) is None
-    )
-    # 无信号无夜名 → 原样 any
-    assert _sched_best_visit({"name": "磁器口古镇", "best_visit_time": "any"}) == "any"
+    # 住宿类直接透传原值
+    hotel_cand = {
+        "name": "雅致酒店(珠江夜游店)",
+        "category": "hotel",
+        "best_visit_time": "any",
+    }
+    assert _sched_best_visit(hotel_cand) == "any"
+    # 空候选 → None
     assert _sched_best_visit(None) is None

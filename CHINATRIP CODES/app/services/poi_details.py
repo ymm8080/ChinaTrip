@@ -10,6 +10,7 @@ planning keeps working; the next job run against the DB repopulates it.
 
 from __future__ import annotations
 
+import bisect
 import logging
 import re
 import time
@@ -21,6 +22,12 @@ from sqlalchemy import String, and_, cast, func, or_
 from app.models import Poi
 from app.services.coords import gcj02_to_wgs84, make_point
 from app.services.poi_classify import duration_upgradable
+from app.services.poi_names import (
+    latin_typo_near,
+    latin_typo_prefix,
+    place_core,
+    place_core_en,
+)
 
 # 层级档位共享模块（2026-11-03 名录序全站唯一定义点）：catalog_rank 判档；
 # order_source_tags 在下方薄委托 source_tag_key（app/jobs 从本模块
@@ -34,6 +41,30 @@ from app.services.source_tier import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _token_span(positions: dict[str, list[int]], tokens: list[str]) -> int | None:
+    """同时含全部 tokens 的最短连续词窗（词序无关，用于「Great Wall of
+    China at Mutianyu」↔「Mutianyu Great Wall」这类词序不同的名字）。"""
+    anchor = min(tokens, key=lambda t: len(positions[t]))
+    best: int | None = None
+    for start in positions[anchor]:
+        endpoints = [start]
+        for token in tokens:
+            if token == anchor:
+                continue
+            idxs = positions[token]
+            j = bisect.bisect_left(idxs, start)
+            cands = []
+            if j < len(idxs):
+                cands.append(idxs[j])
+            if j:
+                cands.append(idxs[j - 1])
+            endpoints.append(min(cands, key=lambda p: abs(p - start)))
+        span = max(endpoints) - min(endpoints) + 1
+        best = span if best is None else min(best, span)
+    return best
+
 
 # ST_AsText(点几何) → "POINT(lon lat)"（geography 同样 lon 在前）
 _POINT_WKT_RE = re.compile(r"POINT\((\S+) (\S+)\)")
@@ -163,13 +194,12 @@ def apply_tier_tag(h: dict, heritage: list[tuple[str, int]]) -> int:
         prov = "unesco"
     elif src == "5a" or "5a" in tags:
         prov = "5a"
-    # 档牌与 provenance 牌去重（2026-11-14 修复 ['5a','5a'] 双牌）：
-    # 骨架 5a 行 tier=2 档牌与来源 provenance 同为 '5a'——两处独立
-    # 判 `not in tags` 会各加一张，先并集去重再追加。
+    # 同名去重：5A 行的层级牌与来源牌都叫 5a，逐项判 `t not in tags` 会让
+    # 同一枚徽标挂两次（['5a', '5a']，站点卡渲染两遍）。
     to_add: list[str] = []
-    for t in (_TIER_TAG.get(tier), prov):
-        if t and t not in tags and t not in to_add:
-            to_add.append(t)
+    for cand in (_TIER_TAG.get(tier), prov):
+        if cand and cand not in tags and cand not in to_add:
+            to_add.append(cand)
     if to_add:
         h["tags"] = order_source_tags([*(h.get("tags") or []), *to_add])
     return tier
@@ -360,6 +390,59 @@ class PoiDetailStore:
         """
         return self._factory is not None and (time.monotonic() < self._db_down_until)
 
+    def access_profiles(
+        self, cities: list[str] | None = None
+    ) -> dict[tuple[str, str], dict]:
+        """库内到达方式档案（只取有班次接驳的行），键 (city, name)。
+
+        规划装配用：``poi_access.attach_access`` 据此把接驳量挂到卡上。一次
+        查询、进程内按城市集缓存（调用方缓存），失败静默空表（打车兜底）。
+        """
+        out: dict[tuple[str, str], dict] = {}
+        if not self._db_available():
+            return out
+        try:
+            with self._factory() as session:
+                q = session.query(
+                    Poi.city,
+                    Poi.name_zh,
+                    Poi.access_mode,
+                    Poi.access_boarding,
+                    Poi.access_boarding_lon,
+                    Poi.access_boarding_lat,
+                    Poi.access_service_minutes,
+                    Poi.access_wait_minutes,
+                    Poi.access_last_mile_minutes,
+                ).filter(Poi.access_mode.isnot(None))
+                if cities:
+                    variants: list[str] = []
+                    for city in cities:
+                        bare = city[:-1] if city.endswith("市") else city
+                        variants.extend([bare, bare + "市"])
+                    if variants:
+                        q = q.filter(Poi.city.in_(sorted(set(variants))))
+                rows = q.all()
+        except Exception:
+            self._note_db_failure()
+            logger.warning("poi_details: access profile read failed", exc_info=True)
+            return out
+        for row in rows:
+            prof = {
+                "access_mode": row[2],
+                "access_boarding": row[3],
+                "access_boarding_lon": float(row[4]) if row[4] is not None else None,
+                "access_boarding_lat": float(row[5]) if row[5] is not None else None,
+                "access_service_minutes": row[6],
+                "access_wait_minutes": row[7],
+                "access_last_mile_minutes": row[8],
+            }
+            name = (row[1] or "").strip()
+            if not name:
+                continue
+            out[(str(row[0] or ""), name)] = prof
+            out.setdefault(("", name), prof)
+        return out
+
     # --- read ---------------------------------------------------------------
 
     def get(self, source_poi_id: str) -> dict | None:
@@ -383,6 +466,15 @@ class PoiDetailStore:
                         "address_en": row.address_en,
                         "intro_en": row.intro_en,
                         "opening_hours_en": row.opening_hours_en,
+                        # 到达方式（2026-11-15，w12_0037）：城心口径摘要，
+                        # 卡片「怎么去」与引擎粗判共用同一组列。
+                        "access_mode": row.access_mode,
+                        "access_minutes": row.access_minutes,
+                        "access_gateway": row.access_gateway,
+                        "access_gateway_minutes": row.access_gateway_minutes,
+                        "access_note": row.access_note,
+                        "access_note_en": row.access_note_en,
+                        "access_source": row.access_source,
                         "hours_updated_at": (
                             row.hours_updated_at.isoformat()
                             if row.hours_updated_at
@@ -763,6 +855,322 @@ class PoiDetailStore:
         best = max(rows_out, key=pick)
         return best
 
+    # 自由输入点名（2026-11-14「规划引擎根本不读输入」）：英文名/别名按词
+    # 边界整段短语匹配，单词型名字只认长度 ≥6 的专名（Mutianyu），防
+    # beijing/hutong 这类通用词把整城点成必去；住宿行剔除——长段描述里
+    # 「北京天坛东门亚朵酒店」这类行比景点名字更早命中。
+    _TEXT_NAME_MIN_LATIN_TOKEN = 6
+    _TEXT_STAY_MARKS = (
+        "酒店",
+        "宾馆",
+        "民宿",
+        "客栈",
+        "公寓",
+        "青旅",
+        "hotel",
+        "hostel",
+        "guesthouse",
+        "resort",
+        "apartment",
+    )
+    _TEXT_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+    # 词窗上限（2026-11-14）：「Great Wall of China at Mutianyu」这类英文
+    # 语序与库名（Mutianyu Great Wall）不同，按「同样的词在几词之内都出现」
+    # 判命中，7 词够容一个介词短语，又不至于把段首段尾的词拼成假命中。
+    _TEXT_MAX_SPAN = 7
+    _TEXT_STOPWORDS = frozenset(
+        ("the", "of", "and", "at", "in", "on", "a", "an", "de", "la", "le", "du")
+    )
+
+    @classmethod
+    def _text_row_is_stay(cls, name_zh, name_en, category) -> bool:
+        cat = (category or "").strip().lower()
+        if any(mark in cat for mark in ("hotel", "lodging", "stay", "住宿")):
+            return True
+        hay = f"{name_zh or ''} {name_en or ''}".lower()
+        return any(mark in hay for mark in cls._TEXT_STAY_MARKS)
+
+    def match_text_names(
+        self, city: str | None, text: str, *, limit: int = 8
+    ) -> list[dict]:
+        """自由输入里点名的真实地点（2026-11-14 起步页长描述案）。
+
+        用户把一趟行程写成一段话（“… starting with Tiananmen Square and the
+        Forbidden City … Temple of Heaven … Summer Palace”），此前整段只当
+        偏好串，品类 token 一个不中，等于引擎没读。这里按 name_zh /
+        name_en / 别名在文中取名：中文名/别名按整串出现；英文名/别名按词
+        边界短语匹配（「Temple of Heaven」「Forbidden City」），单词型名字
+        只认长度 ≥6 的专名（「Mutianyu」）。住宿行剔除。
+        返回轻量行 [{name, city, category}]，按命中短语长度降序。
+        """
+        probe = (text or "").strip()
+        if not probe:
+            return []
+        city_names = None
+        if city:
+            c = city.strip()
+            city_names = {c, f"{c}市", c.removesuffix("市")} - {""}
+        spaced = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", " ", probe.lower())
+        words = spaced.split()
+        positions: dict[str, list[int]] = {}
+        for idx, word in enumerate(words):
+            positions.setdefault(word, []).append(idx)
+
+        def latin_score(v: str) -> int | None:
+            vtoks = re.sub(r"[^0-9a-z]+", " ", v.lower()).split()
+            if not vtoks:
+                return None
+            content = [
+                t for t in vtoks if t not in self._TEXT_STOPWORDS and len(t) >= 3
+            ]
+            if not content:
+                return None
+            if len(vtoks) == 1:
+                token = vtoks[0]
+                if len(token) < self._TEXT_NAME_MIN_LATIN_TOKEN:
+                    return None
+                return len(token) if token in positions else None
+            if not all(t in positions for t in vtoks):
+                return None
+            span = _token_span(positions, vtoks)
+            if span is None or span > self._TEXT_MAX_SPAN:
+                return None
+            # 命中字符数：更具体的名字（慕田峪长城 > 长城）得分更高
+            return sum(len(t) for t in content)
+
+        def latin_core_score(v: str) -> int | None:
+            """英文专名内核命中（2026-11-16 用户「WHY ZHUJIAJIAO IS NOT
+            RECOGNIZED」案）：底库英文名是全称（Zhujiajiao Ancient Town），
+            用户只写专名（Zhujiajiao / ZHUJIAJIAO）——整名匹配要求所有词都
+            在文里，永远不中。削掉聚落/景区类通用尾缀后只剩一个 ≥6 字符的
+            专名，且该词整词出现在文里才算命中（不做子串，也不认城市词：
+            「Shanghai Botanical Garden」内核仍是两词，不会因写了 Shanghai
+            就把植物园拉进来）。"""
+            core = place_core_en(v)
+            if core == v:
+                return None
+            toks = core.split()
+            if len(toks) != 1:
+                return None
+            token = toks[0].lower()
+            if len(token) < self._TEXT_NAME_MIN_LATIN_TOKEN:
+                return None
+            if token in self._TEXT_STOPWORDS:
+                return None
+            return len(token) if token in positions else None
+
+        def best_score(
+            name_zh: str, name_en: str, aliases
+        ) -> tuple[int, str | None] | None:
+            variants = [name_zh, name_en]
+            variants.extend(a for a in (aliases or []) if isinstance(a, str))
+            best: int | None = None
+            fuzzy_word: str | None = None
+            for variant in variants:
+                v = (variant or "").strip()
+                if len(v) < 2:
+                    continue
+                if self._TEXT_CJK_RE.search(v):
+                    if v in probe:
+                        best = max(best or 0, len(v))
+                    continue
+                score = latin_score(v)
+                if score is None:
+                    score = latin_core_score(v)
+                if score is not None:
+                    best = max(best or 0, score)
+            if best is None:
+                # 2026-11-16（用户「insert zhujiajiao」案）：用户口头只写地名
+                # 内核（「朱家角」），底库行是全称（「朱家角古镇」）——整串
+                # 匹配永远不中，只有 LLM 通道能救，LLM 一挂这句话就被丢掉。
+                # 内核命中给低分（内核长度），同场有全称命中时全称仍排前。
+                # 收紧：内核 ≥3 字（「上海老街」的内核是「上海」，2 字会把全城
+                # 都吸进来）、名字带括号分店标记不走（上海博物馆(东馆)）。
+                raw = (name_zh or "").strip()
+                core = place_core(raw)
+                if (
+                    core
+                    and core != raw
+                    and len(core) >= 3
+                    and "(" not in raw
+                    and "（" not in raw
+                    and core in probe
+                ):
+                    best = len(core)
+            if best is None:
+                # 拉丁专名容错（2026-11-17 ZHUJIAZUI 案）：文本里 ≥6 字母的
+                # 词与英文名内核（单 token，聚落尾缀已削）共享前缀 ≥6、整体
+                # 距离 ≤4 → 低分命中（zhujiazui→Zhujiajiao）。完整匹配恒优
+                # 先；前缀锚定保证 lujiazui（共享前缀 0）不会被吸进来。
+                en = (name_en or "").strip()
+                if en and not self._TEXT_CJK_RE.search(en):
+                    core_toks = place_core_en(en).split()
+                    if len(core_toks) == 1:
+                        fuzzy_core = core_toks[0].lower()
+                        if (
+                            len(fuzzy_core) >= self._TEXT_NAME_MIN_LATIN_TOKEN
+                            and fuzzy_core not in self._TEXT_STOPWORDS
+                        ):
+                            for t in positions:
+                                shared = latin_typo_prefix(t, fuzzy_core)
+                                if shared is not None:
+                                    best = max(best or 0, shared)
+                                    fuzzy_word = t
+            if best is None:
+                return None
+            return best, fuzzy_word
+
+        hits: dict[
+            str, tuple[int, str, str | None, str | None, str | None, str | None]
+        ] = {}
+        # 前缀容错认过的词 →（词 → 前缀命中行所在城市集）；近距档
+        # 只对这些词、且只在这些城市里找「另一个映射」（2026-11-17
+        # 用户拍板「GIVE 模糊匹配结果 … PROPOSE FOR CONFIRMATION」）。
+        prefix_ctx: dict[str, set[str]] = {}
+        core_rows: list[tuple[str, str, str, str | None, str | None]] = []
+
+        def _latin_core_of(name_en: str | None) -> str | None:
+            en = (name_en or "").strip()
+            if not en or self._TEXT_CJK_RE.search(en):
+                return None
+            toks = place_core_en(en).split()
+            if len(toks) != 1:
+                return None
+            core = toks[0].lower()
+            if (
+                len(core) < self._TEXT_NAME_MIN_LATIN_TOKEN
+                or core in self._TEXT_STOPWORDS
+            ):
+                return None
+            return core
+
+        def consider(name_zh, name_en, aliases, category, row_city) -> None:
+            name = (name_zh or "").strip()
+            if not name or self._text_row_is_stay(name_zh, name_en, category):
+                return
+            core = _latin_core_of(name_en)
+            if core:
+                core_rows.append(
+                    (name, core, (row_city or "").strip(), category, name_en)
+                )
+            scored = best_score(name_zh, name_en, aliases)
+            if scored is None:
+                return
+            score, fuzzy_word = scored
+            if fuzzy_word:
+                prefix_ctx.setdefault(fuzzy_word, set()).add(
+                    (row_city or "").strip().removesuffix("市")
+                )
+            prev = hits.get(name)
+            if prev is None or score > prev[0]:
+                hits[name] = (score, name, name_en, row_city, category, fuzzy_word)
+
+        if self._db_available():
+            try:
+                with self._factory() as session:
+                    q = session.query(
+                        Poi.name_zh,
+                        Poi.name_en,
+                        Poi.name_aliases,
+                        Poi.category,
+                        Poi.city,
+                    ).filter((Poi.status.is_(None)) | (Poi.status == "active"))
+                    if city_names:
+                        q = q.filter(Poi.city.in_(city_names))
+                    for row in q.all():
+                        consider(*row)
+            except Exception:
+                self._note_db_failure()
+                logger.warning(
+                    "poi_details: text name match failed, memory fallback",
+                    exc_info=True,
+                )
+        nonactive = self._nonactive_pids()
+        for pid, value in self._memory.items():
+            if pid in nonactive:
+                continue
+            if city_names and (value.get("city") or "") not in city_names:
+                continue
+            consider(
+                value.get("name"),
+                value.get("name_en"),
+                value.get("name_aliases") or value.get("aliases"),
+                value.get("category"),
+                value.get("city"),
+            )
+        # 近距档（2026-11-17 ZHUJIAZUI 案用户拍板「GIVE 模糊匹配结果 …
+        # PROPOSE FOR CONFIRMATION」）：前缀容错认过的词，其另一个近距映射
+        # （zhujiazui → 陆家嘴，距离 2）不再静默选边或静默丢弃——低分一并
+        # 列出，交给确认卡点选。只在前缀命中的同城里找：跨城近名（朱家峪村）
+        # 是撞名不是用户所指。
+        for word, cities_hit in prefix_ctx.items():
+            for name, core, row_city, category, name_en in core_rows:
+                if name in hits:
+                    continue
+                if (row_city or "").strip().removesuffix("市") not in cities_hit:
+                    continue
+                if latin_typo_near(word, core) is None:
+                    continue
+                hits[name] = (1, name, name_en, row_city, category, word)
+        ranked = sorted(hits.values(), key=lambda h: (-h[0], h[1]))
+        # 泛名让位（2026-11-14）：文里写了「at Mutianyu」时，慕田峪长城 与
+        # 泛卡「长城」会同时命中——名字被另一个命中名包含的行丢掉，留下
+        # 更具体的那个（用户点名的是那一段长城）。
+        names = [h[1] for h in ranked]
+        kept = [
+            h
+            for h in ranked
+            if not any(h[1] != other and h[1] in other for other in names)
+        ]
+        return [
+            {
+                "name": name,
+                "name_en": name_en,
+                "city": row_city,
+                "category": category,
+                "fuzzy_word": fuzzy_word,
+            }
+            for _score, name, name_en, row_city, category, fuzzy_word in kept[:limit]
+        ]
+
+    def name_city_spread(self, name: str) -> list[str]:
+        """同名行分布在哪些城市（active）——城市推断的歧义闸（2026-11-17
+        用户拍板「城市按点名景点反推，除非同名分布在多城」）：同名出现在
+        多个城市时不拿它猜目的地。返回去「市」尾的城市名列表。"""
+        n = (name or "").strip()
+        if not n:
+            return []
+        cities: set[str] = set()
+
+        def _norm(c: object) -> str:
+            return str(c or "").strip().removesuffix("市")
+
+        if self._db_available():
+            try:
+                with self._factory() as session:
+                    q = (
+                        session.query(Poi.city)
+                        .filter(Poi.name_zh == n)
+                        .filter((Poi.status.is_(None)) | (Poi.status == "active"))
+                        .distinct()
+                    )
+                    for (c,) in q.all():
+                        cities.add(_norm(c))
+            except Exception:
+                self._note_db_failure()
+                logger.warning(
+                    "poi_details: name city spread db failed, memory fallback",
+                    exc_info=True,
+                )
+        if not cities:
+            nonactive = self._nonactive_pids()
+            for pid, v in self._memory.items():
+                if pid in nonactive:
+                    continue
+                if (v.get("name") or "").strip() == n:
+                    cities.add(_norm(v.get("city")))
+        return sorted(c for c in cities if c)
+
     _FOOD_CATEGORY_MARKS = ("food", "餐饮", "美食", "餐厅")
     # 主池住宿出池（2026-11-07 实测：成都 top-30 窗口混入 2 家 intl/layla
     # 标签酒店——易宁阁/西金中心，top_pois_in_city 只排 food 不排 hotel）
@@ -1011,8 +1419,10 @@ class PoiDetailStore:
         # 再按 score 稳定排序，并列组内永远同名序。
         rows_out.sort(key=lambda h: str(h.get("name") or ""))
         rows_out.sort(key=score, reverse=True)
-        for h in rows_out:  # 私有排序键，出库前剥掉
-            h.pop("_tier", None)
+        for h in rows_out:  # 私有排序键剥掉，档号正名保留（2026-11-17 补点
+            # 「priority + rating」口径）：此前 bench 候选全拿 tier=None，
+            # 补点排序的档位键失效，只剩标签桶在说话（沙滩嘉年华案）。
+            h["tier"] = h.pop("_tier", None)
         return rows_out[:limit]
 
     def recommendation_food_in_city(self, city: str, limit: int = 10) -> list[dict]:

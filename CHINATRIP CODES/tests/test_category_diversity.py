@@ -329,21 +329,25 @@ def _bucket_cand(name, city, cat, *, rating=4.5, source=None, loc=(108.94, 34.26
 def test_itinerary_cap_museum_one_per_itinerary():
     """博物馆类（museum/gallery/memorial/art）每行程 1 个、跨城共享：
     成渝线成都先占，重庆的博物馆不再入池（2026-11-07 拍板）。"""
+    # 坐标必须与 city 匹配：默认西安坐标离成渝 465km，2026-11-16
+    # 「>50km 算远郊」后全成远郊件（不占行程配额），桶上限无从验证。
     cands = [
-        _bucket_cand("博物馆A", "成都", "museum", rating=4.5),
-        _bucket_cand("博物馆B", "成都", "museum", rating=4.4),
-        _bucket_cand("市点1", "成都", "attraction", rating=4.6),
-        _bucket_cand("市点2", "成都", "attraction", rating=4.6),
-        _bucket_cand("博物馆C", "重庆", "museum", rating=4.5),
-        _bucket_cand("渝点1", "重庆", "attraction", rating=4.6),
+        _bucket_cand("博物馆A", "成都", "museum", rating=4.5, loc=(104.06, 30.66)),
+        _bucket_cand("博物馆B", "成都", "museum", rating=4.4, loc=(104.08, 30.66)),
+        _bucket_cand("市点1", "成都", "attraction", rating=4.6, loc=(104.10, 30.66)),
+        _bucket_cand("市点2", "成都", "attraction", rating=4.6, loc=(104.12, 30.66)),
+        _bucket_cand("博物馆C", "重庆", "museum", rating=4.5, loc=(106.55, 29.56)),
+        _bucket_cand("渝点1", "重庆", "attraction", rating=4.6, loc=(106.57, 29.56)),
     ]
     notes: list[str] = []
     items = PlanningAgent._deterministic_selection(
         cands, 4, {"成都": (1, 2), "重庆": (3, 4)}, notes=notes
     )
     names = {it["name"] for it in items}
-    assert "博物馆A" in names
-    assert "博物馆B" not in names  # 成都池内第 2 家被行程桶裁
+    # 成都两家只留一家（池序/就近预占决定谁先占桶位），另一家让位
+    kept = {"博物馆A", "博物馆B"} & names
+    assert len(kept) == 1
+    assert ("博物馆A" if kept == {"博物馆B"} else "博物馆B") not in names
     assert "博物馆C" not in names  # 重庆再进博物馆：行程账本已满
     assert {"市点1", "市点2", "渝点1"} <= names
     assert any("行程内博物馆" in n for n in notes)
@@ -406,8 +410,12 @@ def test_overload_rebalance_keeps_kin_pair_on_day():
 
 
 def test_experience_types_rank_right_after_premium():
-    """体验型中国特色活动（tea_experience 等）梯子紧跟王牌：1 天 4 席
-    满池时 4.0 分茶馆压过 4.6 分图商点入选（2026-11-07 拍板「多放」）。"""
+    """体验型中国特色活动（tea_experience 等）：1 天 4 席满池时两只茶馆
+    都能入选（2026-11-07 拍板「每个行程最少两个」）。
+
+    2026-11-12 追加拍板「8km 内选评分高的（差 ≥0.3 取高分）」在同档内
+    压过 11-07 的体验型优先——4.0 茶馆贴邻 4.6 图商点会被评分键顶后。
+    本用例因此给茶馆高分（4.7），测的是「体验型 ≥2 保底」本身。"""
     # 坐标错开 >1.5km（同点互认会被伞名孪生吸收并卡——4 席会变 5 件，
     # 验席位须独立点；族卡已废，贴邻同日圈 5km 软偏好不破断言）。
     cands = [
@@ -422,10 +430,10 @@ def test_experience_types_rank_right_after_premium():
     ]
     cands += [
         _bucket_cand(
-            "茶馆甲", "成都", "tea_experience", rating=4.0, loc=(104.12, 30.66)
+            "茶馆甲", "成都", "tea_experience", rating=4.7, loc=(104.12, 30.66)
         ),
         _bucket_cand(
-            "茶馆乙", "成都", "tea_experience", rating=4.0, loc=(104.14, 30.66)
+            "茶馆乙", "成都", "tea_experience", rating=4.7, loc=(104.14, 30.66)
         ),
     ]
     items = PlanningAgent._deterministic_selection(cands, 1, {"成都": (1, 1)})

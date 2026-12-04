@@ -6,7 +6,7 @@ PlanSessionStore per app, dependency overrides only.
 
 import json
 import os
-from datetime import datetime
+from datetime import datetime, time, timedelta
 
 import pytest
 from fastapi import FastAPI
@@ -38,10 +38,17 @@ from app.services.agent.plan import (
 )
 from app.services.entitlement import EntitlementService, InMemoryQuotaStore
 from app.services.gate import RequestGate
-from app.services.itinerary import DayPlan, GeoPoint, ItineraryPlan, VisitItem
+from app.services.itinerary import (
+    DayPlan,
+    GeoPoint,
+    ItineraryPlan,
+    TransferItem,
+    VisitItem,
+)
 from app.services.itinerary_store import InMemoryItineraryStore
 from app.services.llm.base import ChatResult
 from app.services.llm.zhipu import LLMError
+from app.services.poi_details import PoiDetailStore
 
 DEVICE_HEADERS = {"X-Device-ID": "device-1"}
 
@@ -156,6 +163,12 @@ def start(client: TestClient, body: dict, headers=None):
     return client.post(
         "/api/v1/plan/start", json=body, headers=headers or DEVICE_HEADERS
     )
+
+
+def _session(client: TestClient, agent: PlanningAgent, sid: str):
+    """取会话本体（看规划期只写会话态、没写库）。"""
+    store = client.app.dependency_overrides[get_plan_sessions]()
+    return store.get(sid, device_id=DEVICE_HEADERS["X-Device-ID"])
 
 
 def message(client: TestClient, session_id: str, text: str, headers=None):
@@ -325,7 +338,8 @@ def test_normalize_city_maps_alias_and_keeps_chinese():
 def test_start_parses_english_cities_from_preferences():
     # H5 no-session composer sends free text as preferences with no cities;
     # the English names must still start the plan instead of clarify→default.
-    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    # 2026-11-17 LLM-first：24 字起自由输入先烧读点 LLM（2 次重试）再生成。
+    agent = PlanningAgent(StubAdapter([V0_JSON, V0_JSON, V0_JSON]))
     resp = start(
         client_for(agent), {"days": 2, "preferences": "Shanghai then Hangzhou, museums"}
     )
@@ -336,7 +350,8 @@ def test_start_parses_english_cities_from_preferences():
 
 
 def test_message_clarify_answer_with_english_city_generates_plan():
-    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    # 2026-11-17 LLM-first：补答原句 >=24 字先烧读点 LLM（2 次重试）再生成。
+    agent = PlanningAgent(StubAdapter([V0_JSON, V0_JSON, V0_JSON]))
     client = client_for(agent)
     session_id = start(client, {}).json()["session_id"]  # clarify: info missing
     resp = message(client, session_id, "Shanghai and Hangzhou, 2 days, museums")
@@ -492,8 +507,21 @@ def test_sites_confirm_endpoint_writes_only_picked():
     data = r.json()
     assert data["state"] == "ready"
     assert data["plan"] is not None
-    assert [i["name"] for i in svc.list_groups()["wishlist"]] == ["西湖"]
+    # 2026-11-15 用户拍板：规划期不写心愿行（不复制/不缓存），点选结果记会话
+    assert svc.list_groups()["wishlist"] == []
+    session = _session(client, agent, sid)
+    assert "西湖" in session.wish_sources
+    assert "灵隐寺" not in session.wish_sources
+    assert "西溪湿地" not in session.wish_sources
     assert "未点选的 2 个地点没有写入心愿单" in data["reply"]
+    # 保存行程 = 心愿单落库的唯一写时刻
+    r = client.post(
+        f"/api/v1/plan/{sid}/save", json={"name": "杭州两日"}, headers=DEVICE_HEADERS
+    )
+    assert r.status_code == 201
+    names = [i["name"] for zone in svc.list_groups().values() for i in zone]
+    assert "西湖" in names
+    assert "灵隐寺" not in names and "西溪湿地" not in names
 
     # the round is closed: a second confirm is a 409
     r = client.post(
@@ -502,6 +530,150 @@ def test_sites_confirm_endpoint_writes_only_picked():
         headers=DEVICE_HEADERS,
     )
     assert r.status_code == 409
+
+
+class BriefPoiStore(PoiDetailStore):
+    """底库桩：名字匹配不命中，candidate_by_name 直接落地（简报/图片读点用）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+    def match_text_names(self, city, text, *, limit=8):
+        return []
+
+    def candidate_by_name(self, city, name):
+        return {"name": name, "city": city, "category": "sight"}
+
+
+def test_start_brief_opens_sites_confirm_round():
+    from app.services.trip_items import TripItemService
+
+    svc = TripItemService()
+    brief = (
+        "北京两日慢慢逛：第一天想去天坛和颐和园，第二天逛逛胡同和博物馆，"
+        "喜欢历史建筑和本地小吃，节奏不要太赶，晚上想看夜景，"
+        "住宿想住在二环里，交通尽量坐地铁，最后一天想买点伴手礼带回家。"
+    )
+    assert len(brief) >= 80  # 短句不读（_MIN_BRIEF_LLM_TEXT）
+    sites = json.dumps(
+        {
+            "sites": [
+                {"name": "天坛", "kind": "sight", "city": "北京", "day": 1},
+                {"name": "颐和园", "kind": "sight", "city": "北京", "day": 2},
+            ]
+        },
+        ensure_ascii=False,
+    )
+    agent = PlanningAgent(
+        StubAdapter([sites, V0_JSON]),
+        amap_client=NoPoiAmap(),
+        poi_details=BriefPoiStore(),
+        trip_items=svc,
+    )
+    client = client_for(agent)
+    body = start(
+        client,
+        {
+            "cities": ["北京"],
+            "days": 2,
+            "preferences": "历史建筑",
+            "brief": brief,
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-21",
+        },
+    ).json()
+
+    # 先问确认，不出行程、不入库
+    assert body["state"] == "site_confirm"
+    assert body["sites"] == ["天坛", "颐和园"]
+    assert body["sites_source"] == "brief"
+    assert "plan" not in body
+    assert svc.list_groups()["wishlist"] == []
+
+    sid = body["session_id"]
+    r = client.post(
+        f"/api/v1/plan/{sid}/sites/confirm",
+        json={"mandatory": ["天坛"]},
+        headers=DEVICE_HEADERS,
+    )
+    assert r.status_code == 200
+    data = r.json()
+    assert data["state"] == "ready"
+    assert data["plan"] is not None
+    # 2026-11-15 拍板：规划期不写行，点选的必去记在会话
+    assert svc.list_groups()["wishlist"] == []
+    assert "天坛" in _session(client, agent, sid).wish_sources
+    assert "你确认的" in data["reply"]
+    r = client.post(
+        f"/api/v1/plan/{sid}/save", json={"name": "北京两日"}, headers=DEVICE_HEADERS
+    )
+    assert r.status_code == 201
+    names = [i["name"] for zone in svc.list_groups().values() for i in zone]
+    assert "天坛" in names
+
+
+class VisionStubAdapter(StubAdapter):
+    """文字回复照旧，多一个 chat_vision 供图片读点。"""
+
+    def __init__(self, replies: list[str], vision_reply: str) -> None:
+        super().__init__(replies)
+        self.vision_reply = vision_reply
+
+    async def chat_vision(self, images, prompt: str) -> str:
+        return self.vision_reply
+
+
+def test_images_endpoint_opens_site_round():
+    from app.services.trip_items import TripItemService
+
+    svc = TripItemService()
+    agent = PlanningAgent(
+        VisionStubAdapter(
+            [V0_JSON],
+            json.dumps(
+                {"sites": [{"name": "天坛", "kind": "sight", "city": "北京"}]},
+                ensure_ascii=False,
+            ),
+        ),
+        amap_client=NoPoiAmap(),
+        poi_details=BriefPoiStore(),
+        trip_items=svc,
+    )
+    client = client_for(agent)
+    started = start(
+        client, {"cities": ["北京"], "days": 2, "preferences": "博物馆"}
+    ).json()
+    sid = started["session_id"]
+
+    r = client.post(
+        f"/api/v1/plan/{sid}/images",
+        files={"files": ("note.png", b"\x89PNG\r\n", "image/png")},
+        headers=DEVICE_HEADERS,
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["state"] == "site_confirm"
+    assert body["sites"] == ["天坛"]
+    assert body["sites_source"] == "image"
+    assert svc.list_groups()["wishlist"] == []  # 确认前不入库
+
+    r = client.post(
+        f"/api/v1/plan/{sid}/sites/confirm",
+        json={"mandatory": ["天坛"]},
+        headers=DEVICE_HEADERS,
+    )
+    assert r.status_code == 200
+    data = r.json()
+    assert data["state"] == "ready"
+    # 2026-11-15 拍板：规划期不写行；保存才物化
+    assert svc.list_groups()["wishlist"] == []
+    assert "天坛" in _session(client, agent, sid).wish_sources
+    r = client.post(
+        f"/api/v1/plan/{sid}/save", json={"name": "北京两日"}, headers=DEVICE_HEADERS
+    )
+    assert r.status_code == 201
+    names = [i["name"] for zone in svc.list_groups().values() for i in zone]
+    assert "天坛" in names
 
 
 # --- POST /plan/{id}/save：显式落库（2026-10-20 产品规则） -------------------
@@ -746,36 +918,71 @@ def test_message_edit_wording_does_not_restart_session():
 
 
 def test_start_brief_overrides_prefilled_form_route():
-    """「重新规划」把上次参数回填进表单后，自由输入那句才是新设置。"""
+    """「重新规划」把上次参数回填进表单后，自由输入那句才是新设置：
+    文字与表单不一致先出 confirm_route，用户选文字（route_source=brief）
+    后按简报路线生成（2026-11-14 用户拍板「冲突必须确认」）。"""
     agent = PlanningAgent(StubAdapter([V0_JSON]))
-    resp = start(
-        client_for(agent),
+    client = client_for(agent)
+    body = start(
+        client,
         {
             "cities": ["上海", "杭州"],
             "days": 3,
             "preferences": "博物馆",
             "brief": "从北京出发，去成都玩2天",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-21",
         },
-    )
-    assert resp.status_code == 200
-    body = resp.json()
+    ).json()
+    assert body["state"] == "confirm_route"
+    assert body["text_route"]["cities"] == ["北京", "成都"]
+    assert body["text_route"]["days"] == 2
+    body = start(
+        client,
+        {
+            "cities": ["上海", "杭州"],
+            "days": 3,
+            "preferences": "博物馆",
+            "brief": "从北京出发，去成都玩2天",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-21",
+            "route_source": "brief",
+        },
+    ).json()
     assert body["plan"]["cities"] == ["北京", "成都"]
     assert len(body["plan"]["days"]) == 2
 
 
 def test_start_brief_single_city_keeps_form_origin():
+    """简报只报目的地：confirm 后选文字，出发城沿用表单（北京→成都）。"""
     agent = PlanningAgent(StubAdapter([V0_JSON]))
-    resp = start(
-        client_for(agent),
+    client = client_for(agent)
+    body = start(
+        client,
         {
             "cities": ["北京", "上海"],
             "days": 2,
             "preferences": "博物馆",
             "brief": "成都2天",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-21",
         },
-    )
-    assert resp.status_code == 200
-    assert resp.json()["plan"]["cities"] == ["北京", "成都"]
+    ).json()
+    assert body["state"] == "confirm_route"
+    assert body["text_route"]["cities"] == ["北京", "成都"]
+    body = start(
+        client,
+        {
+            "cities": ["北京", "上海"],
+            "days": 2,
+            "preferences": "博物馆",
+            "brief": "成都2天",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-21",
+            "route_source": "brief",
+        },
+    ).json()
+    assert body["plan"]["cities"] == ["北京", "成都"]
 
 
 def test_from_itinerary_session_lang_follows_x_lang_header():
@@ -883,7 +1090,15 @@ class UnwantRecorder:
         self.calls.append((name, itinerary_id, city))
         return {"name": name, "status": "unwanted"}
 
-    def mark_excluded(self, name, *, itinerary_id=None, city=None):
+    def mark_excluded(
+        self,
+        name,
+        *,
+        itinerary_id=None,
+        city=None,
+        draft_session_id=None,
+        owner_account_id=None,
+    ):
         # 2026-11-13 拍板：删站点 = 回心愿单 + EXCLUSION（同一处记账）
         self.calls.append((name, itinerary_id, city))
         return {"name": name, "status": "wishlist", "exclusion_flag": True}
@@ -998,7 +1213,16 @@ def test_delete_removes_pinned_item_and_marks_unwanted():
     names = [i.get("name") for d in data["plan"]["days"] for i in d["items"]]
     assert "雷峰塔" not in names  # pinned item is NOT blocked by rule 19
     assert data["reply"] == "已删除 雷峰塔，已记入不想去"
-    assert svc.calls == [("雷峰塔", iid, "杭州")]
+    # 2026-11-15 拍板：规划期不写库——排除项先记会话，保存时打 EXCLUSION
+    assert svc.calls == []
+    assert "雷峰塔" in _session(client, agent, sid).avoid_sites
+    r = client.post(
+        f"/api/v1/plan/{sid}/save", json={"name": "沪杭两日"}, headers=DEVICE_HEADERS
+    )
+    assert r.status_code == 201
+    # 城市留档来自会话 site_cities（删卡时该点已不在行程，按会话城市兜底）
+    assert [c[0] for c in svc.calls] == ["雷峰塔"]
+    assert svc.calls[0][1] == iid
 
 
 def test_delete_guard_chain_400_404():
@@ -1019,6 +1243,128 @@ def test_delete_guard_chain_400_404():
     )
     assert resp.status_code == 404
     assert resp.json() == {"detail": "item_not_found"}
+
+
+def _delete_reflow_visit(iid, name, start, end, dur, **kw):
+    from datetime import time as dtime
+
+    return VisitItem(
+        item_id=iid,
+        name=name,
+        category=kw.pop("category", "sight"),
+        city="北京",
+        day=1,
+        start_time=dtime(*start),
+        end_time=dtime(*end),
+        duration_minutes=dur,
+        **kw,
+    )
+
+
+def _delete_reflow_app(items):
+    agent = PlanningAgent(StubAdapter([]))
+    app = make_app(agent)
+    store = app.dependency_overrides[get_plan_sessions]()
+    store.save(
+        PlanSession(
+            session_id="s-del",
+            device_id="device-1",
+            state="ready",
+            plan=ItineraryPlan(
+                itinerary_id="it-del",
+                cities=["北京"],
+                days=[DayPlan(day=1, base_city="北京", items=items)],
+            ),
+        )
+    )
+    return app
+
+
+def test_delete_reflows_following_cards_up_same_day():
+    """删卡后当天后面的卡上移补位（2026-11-15 用户：删天安门后故宫没调整）。"""
+    tian = _delete_reflow_visit("v1", "天安门广场", (8, 30), (10, 0), 90)
+    gugong = _delete_reflow_visit("v2", "故宫博物院", (10, 30), (12, 30), 120)
+    lunch = _delete_reflow_visit(
+        "food-lunch-ph-d1",
+        "午饭（自由安排）",
+        (12, 30),
+        (13, 0),
+        30,
+        category="food",
+        soft_pin=True,
+    )
+    tiantan = _delete_reflow_visit("v3", "天坛", (13, 0), (14, 0), 60)
+    app = _delete_reflow_app([tian, gugong, lunch, tiantan])
+    with TestClient(app) as client:
+        resp = client.post("/api/v1/plan/s-del/items/v1/delete", headers=DEVICE_HEADERS)
+    assert resp.status_code == 200
+    got = {i["name"]: i for d in resp.json()["plan"]["days"] for i in d["items"]}
+    assert got["故宫博物院"]["start_time"] == "08:30:00"
+    assert got["故宫博物院"]["end_time"] == "10:30:00"
+    assert got["天坛"]["start_time"] >= got["故宫博物院"]["end_time"]
+    assert got["午饭（自由安排）"]["start_time"] >= got["故宫博物院"]["end_time"]
+
+
+def test_delete_reflow_lunch_placeholder_does_not_block_morning():
+    """12:00 午饭软占位不挡游标（2026-11-15 实测复现：删 08:30 天安门后
+    后面的恭王府仍卡在 13:00，因为游标被 12:00 的午饭占位顶到 13:00）。"""
+    tian = _delete_reflow_visit("v1", "天安门广场", (8, 30), (10, 0), 90)
+    lunch = _delete_reflow_visit(
+        "food-lunch-ph-d1",
+        "午饭（自由安排）",
+        (12, 0),
+        (13, 0),
+        60,
+        category="food",
+        soft_pin=True,
+    )
+    gongwang = _delete_reflow_visit("v2", "恭王府", (13, 0), (15, 0), 120)
+    zhonggu = _delete_reflow_visit("v3", "钟鼓楼", (15, 30), (17, 0), 90)
+    app = _delete_reflow_app([tian, lunch, gongwang, zhonggu])
+    with TestClient(app) as client:
+        resp = client.post("/api/v1/plan/s-del/items/v1/delete", headers=DEVICE_HEADERS)
+    assert resp.status_code == 200
+    got = {i["name"]: i for d in resp.json()["plan"]["days"] for i in d["items"]}
+    assert got["恭王府"]["start_time"] == "08:30:00"
+    assert got["钟鼓楼"]["start_time"] >= got["恭王府"]["end_time"]
+    assert got["午饭（自由安排）"]["start_time"] >= got["钟鼓楼"]["end_time"]
+
+
+def test_delete_reflows_engine_pinned_must_visit():
+    """引擎锁定的必去（must+pinned）也随删除上移：钉的是「别挪天/别丢」，
+    前一张没了最佳档位就变，必须重排（否则 08:30-10:30 空着）。"""
+    tian = _delete_reflow_visit(
+        "v1", "天安门广场", (8, 30), (10, 0), 90, pinned=True, must=True
+    )
+    gugong = _delete_reflow_visit(
+        "v2", "故宫博物院", (10, 30), (12, 30), 120, pinned=True, must=True
+    )
+    tiantan = _delete_reflow_visit("v3", "天坛", (13, 0), (14, 0), 60)
+    app = _delete_reflow_app([tian, gugong, tiantan])
+    with TestClient(app) as client:
+        resp = client.post("/api/v1/plan/s-del/items/v1/delete", headers=DEVICE_HEADERS)
+    assert resp.status_code == 200
+    got = {i["name"]: i for d in resp.json()["plan"]["days"] for i in d["items"]}
+    assert got["故宫博物院"]["start_time"] == "08:30:00"
+    assert got["故宫博物院"]["pinned"] is True
+
+
+def test_delete_keeps_user_pinned_card_and_says_so():
+    """用户手钉卡（pinned 非 must）不随删除移动（铁律 19），回复点名说明。"""
+    tian = _delete_reflow_visit("v1", "天安门广场", (8, 30), (10, 0), 90)
+    gugong = _delete_reflow_visit(
+        "v2", "故宫博物院", (10, 30), (12, 30), 120, pinned=True
+    )
+    tiantan = _delete_reflow_visit("v3", "天坛", (13, 0), (14, 0), 60)
+    app = _delete_reflow_app([tian, gugong, tiantan])
+    with TestClient(app) as client:
+        resp = client.post("/api/v1/plan/s-del/items/v1/delete", headers=DEVICE_HEADERS)
+    assert resp.status_code == 200
+    data = resp.json()
+    got = {i["name"]: i for d in data["plan"]["days"] for i in d["items"]}
+    assert got["故宫博物院"]["start_time"] == "10:30:00"
+    assert got["天坛"]["start_time"] >= "10:30:00"
+    assert "钉住" in data["reply"]
 
 
 # --- POST /plan/{id}/items/{item_id}/move（2026-10-24 规划页拖拽）-----------
@@ -1043,14 +1389,15 @@ def _append_visit(session, day: int, item_id: str, name: str, h: int, m: int, du
 
 def _day_visits(body: dict, day_no: int) -> list[dict]:
     day = next(d for d in body["plan"]["days"] if d["day"] == day_no)
-    # 餐卡=槽位（2026-11-13）：午/晚饭占位件是餐窗不是景点——行程形状
-    # 断言排除（2026-10-31 午餐保底口径扩全餐卡）
+    # 午饭占位件是餐窗不是景点（2026-10-31 午餐保底）：行程形状断言排除
     return [
         i
         for i in day["items"]
         if (
             "mode" not in i
-            and not i.get("item_id", "").startswith("food-")
+            and not i.get("item_id", "").startswith("food-lunch-ph")
+            # 晚饭占位件同理（2026-11-07 起每晚都有餐窗占位）
+            and not i.get("item_id", "").startswith("food-dinner-ph")
             # 酒店入住卡/每晚酒店卡/次日晨卡无坐标/不回填（2026-11-01/11-07/11-13）
             and not i.get("item_id", "").startswith("hotel-checkin")
             and not i.get("item_id", "").startswith("hotel-night")
@@ -1069,11 +1416,25 @@ def test_move_same_day_reorder_resequences_times():
     sid = body["session_id"]
     store = app.dependency_overrides[get_plan_sessions]()
     session = store.get(sid, device_id="device-1")
-    # 2026-11-13 拍板「末日=返程日只在闭合行程成立」：非闭合行程（V0 无
-    # 离城腿）day2 不再是返程日——无正午闸/离城上午闸，同日重排机制改挂
-    # 无转场的 day2 全天验证。
+    # 08:00 火车闸（2026-11-03）：day1 火车改 12:10-13:14 抵，落地后仅容
+    # 一个白天点——同日重排机制改挂无转场的 day2 全天验证。
     _append_visit(session, 2, "v4", "灵隐寺", 13, 0, 90)
     _append_visit(session, 2, "v5", "河坊街", 16, 0, 60)
+    # 夹具口径（2026-11-16）：城市表末尾不再自动合成回程腿——本用例要验
+    # 的「离城日上午闸」得自己把 17:00 返程腿放回 day2。
+    session.plan.days[1].items.append(
+        TransferItem(
+            item_id="t-return",
+            day=2,
+            seq=9,
+            mode="flight",
+            from_city="杭州",
+            to_city="上海",
+            start_time=time(17, 0),
+            end_time=time(20, 0),
+            duration_minutes=180,
+        )
+    )
     resp = client.post(
         f"/api/v1/plan/{sid}/items/v5/move",
         json={"day": 2, "after_item_id": "v2"},
@@ -1082,14 +1443,25 @@ def test_move_same_day_reorder_resequences_times():
     assert resp.status_code == 200
     data = resp.json()
     visits = _day_visits(data, 2)
-    # 用户顺序权威（2026-10-24 拖拽拍板）：v5 挪到 v2 之后——时链=列表序
-    # 雷峰塔→河坊街→灵隐寺；全部有时刻（无时刻非钉卡在响应剔除，
-    # 2026-11-13「未安排不显示」）。
-    assert [v["item_id"] for v in visits] == ["v2", "v5", "v4"]
+    # 2026-11-13 拍板「未安排（无时刻灰卡）不显示」：灵隐寺过正午闸留空
+    # 披露后是无时刻非钉卡——下发响应剔除（内部工作副本原样保留，见下）。
+    assert [v["item_id"] for v in visits] == ["v2", "v5"]
     slots = [(v["start_time"], v["end_time"]) for v in visits]
-    assert all(s and e for s, e in slots), f"重排后须全带时刻：{slots}"
+    # 离城日上午闸（2026-11-03 拍板）：days=2 时 day2 是 17:00 返程日——
+    # 挪头重排后晨窗装 v2+v5（10:30 起是腿垫非游标跳，闸天不跳 12 点），
+    # 灵隐寺 90 分钟 11:30 起 13:00 收尾过正午闸→留空披露，不塞午后。
+    assert slots[0][0] and slots[0][1] <= "12:00:00"
+    assert slots[1][0] and slots[1][1] <= "12:00:00"
     assert slots[1][0] >= slots[0][1]  # 时链单调不重叠
-    assert slots[2][0] >= slots[1][1]
+    # 出口过滤只动下发层：会话工作副本里 v4 仍是无时刻卡，重排/清算照管
+    saved = store.get(sid, device_id="device-1")
+    v4 = next(
+        i
+        for d in saved.plan.days
+        for i in d.items
+        if getattr(i, "item_id", None) == "v4"
+    )
+    assert v4.start_time is None and v4.end_time is None
 
 
 def test_move_cross_day_to_head():
@@ -1100,7 +1472,23 @@ def test_move_cross_day_to_head():
     ).json()
     sid = body["session_id"]
     # 08:00 火车闸（2026-11-03）：day1 落地后仅容一个点，跨天挪头改挂
-    # day1→day2 方向（西湖挪去 day2 头部）。
+    # day1→day2 方向（西湖挪去 day2 头部）。回程腿自己补（夹具不再自动合成）。
+    _app = client.app
+    store = _app.dependency_overrides[get_plan_sessions]()
+    _sess = store.get(sid, device_id="device-1")
+    _sess.plan.days[1].items.append(
+        TransferItem(
+            item_id="t-return",
+            day=2,
+            seq=9,
+            mode="flight",
+            from_city="杭州",
+            to_city="上海",
+            start_time=time(17, 0),
+            end_time=time(20, 0),
+            duration_minutes=180,
+        )
+    )
     resp = client.post(
         f"/api/v1/plan/{sid}/items/v1/move",
         json={"day": 2, "after_item_id": None},
@@ -1109,17 +1497,18 @@ def test_move_cross_day_to_head():
     assert resp.status_code == 200
     data = resp.json()
     assert _visit(data, "西湖")["day"] == 2
-    # 西湖挪走后 day1 只剩卡/餐/酒店（2026-11-14 空到达日就近补点：
-    # 补进来的端点日卡片不算 LLM 选点残留——断言只锁原选点不回流）。
-    assert all(v["item_id"] != "v1" for v in _day_visits(data, 1))
+    assert not _day_visits(data, 1)  # 原天不再有景点
     names2 = [v["item_id"] for v in _day_visits(data, 2)]
     assert names2 == ["v1", "v2"]  # after=None → 插到当天第一个景点前
     slots = {
         v["item_id"]: (v["start_time"], v["end_time"]) for v in _day_visits(data, 2)
     }
-    # 2026-11-13 非闭合行程末日无离城腿——day2 非返程日，无正午闸；
-    # 西湖缩 75'（2026-11-04 大点闸 fixture 适配）后晨窗两点成时链。
-    assert slots["v1"][0] and slots["v2"][0] >= slots["v1"][1]  # 时链单调不重叠
+    # 离城日上午闸（2026-11-03 拍板）：days=2 时 day2 是 17:00 返程日，
+    # 景点都须正午闸前收尾；西湖缩 75'（2026-11-04 大点闸 fixture 适配）
+    # 后 9:00-10:15+腿垫，雷峰塔 60' 也排进晨窗成时链。
+    assert slots["v1"][0] and slots["v1"][1] <= "12:00:00"
+    assert slots["v2"][0] and slots["v2"][1] <= "12:00:00"
+    assert slots["v2"][0] >= slots["v1"][1]  # 时链单调不重叠
 
 
 def test_move_pinned_item_returns_422():
@@ -1251,15 +1640,15 @@ def test_fallback_sequence_keeps_list_order_then_sorts_by_time():
     seq = [(v.name, v.start_time) for v in visits if v.start_time is not None]
     starts = [t for _, t in seq]
     assert starts == sorted(starts)  # 展示顺序=时间顺序
-    # 2026-11-01 落地首停：高铁到达侧首个观光 ≥ 落地+150（原 +90）
-    assert seq[0] == ("甲", dtime(13, 47))  # 首个空档（高铁 11:17+150min 地板）
-    assert seq[1] == ("丙", dtime(15, 17))  # 甲+30 腿游标
+    # 2026-11-14 拍板：火车落地缓冲 2 小时（飞机 3 小时）——首个观光
+    # ≥ 落地 11:17+120 = 13:17（旧 150 分钟口径的 13:47 作废）
+    assert seq[0] == ("甲", dtime(13, 17))  # 首个空档（高铁 11:17+120min 地板）
+    assert seq[1] == ("乙", dtime(14, 47))  # 甲+30 腿游标
     assert seq[2] == ("夜游", dtime(17, 17))  # pinned 锚点
-    # 2026-11-07 开场闸 16:00（大点 15:30 带）：乙 120min 甲+30 腿
-    # 15:17 起 ≤ 15:30 但 17:17 收尾撞夜游钉（±30 腿垫）→ 顺延越带留空；
-    # 丙 90min 15:17-16:47 恰贴夜游腿垫前 → 合法。夜游（pinned）不受闸。
+    # 2026-11-07 开场闸 16:00（大点 15:30 带）：乙 120min 14:47 起 ≤15:30 合法，
+    # 17:17 收尾贴夜游腿垫；丙 90min 只能接 17:17 之后 → 越日终留空。
     untimed = [v.name for v in visits if v.start_time is None]
-    assert untimed == ["乙"]
+    assert untimed == ["丙"]
 
 
 # --- POST /plan/{id}/items/{item_id}/retime（2026-10-24 点时间戳改时间）-----
@@ -1344,6 +1733,266 @@ def test_retime_guard_chain_400_404():
     )
     assert resp.status_code == 404
     assert resp.json() == {"detail": "item_not_found"}
+
+
+# --- POST /plan/{id}/items/{item_id}/duration（2026-11-16 编辑面板改时长）---
+
+
+def _hm(ts: str) -> datetime:
+    return datetime.strptime(ts, "%H:%M:%S")
+
+
+def test_duration_sets_length_and_resequences_day():
+    """2026-11-16 用户拍板「site edit button should able to change duration
+    in addition to site name」：改时长保留开始时刻、结束=开始+新时长，当天
+    其余景点按序游标重排且全部有时间。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    body = start(
+        client, {"cities": ["上海", "杭州"], "days": 2, "preferences": "博物馆"}
+    ).json()
+    sid = body["session_id"]
+    v = _visit(body, "雷峰塔")
+    vid, start0 = v["item_id"], v["start_time"]
+    assert start0  # 兜底排时给过时刻
+    resp = client.post(
+        f"/api/v1/plan/{sid}/items/{vid}/duration",
+        json={"minutes": 150},
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    got = _visit(data, "雷峰塔")
+    assert got["duration_minutes"] == 150
+    assert got["start_time"] == start0  # 改时长不动起点
+    assert _hm(got["end_time"]) == _hm(start0) + timedelta(minutes=150)
+    day2 = _day_visits(data, 2)
+    starts = [x["start_time"] for x in day2 if x["start_time"]]
+    assert starts == sorted(starts)  # 展示顺序=时间顺序
+    assert all(x["start_time"] for x in day2)  # 其余景点重排出时间
+    # 回复里带人话摘要（用户改完知道改成了多少）
+    assert "150" in data["reply"]
+
+
+def test_duration_guard_chain_and_locked_slots():
+    """改时长端点护栏：设备/会话/条目 400-404 链、越界 422、系统骨架 422。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    body = start(
+        client, {"cities": ["上海", "杭州"], "days": 2, "preferences": "博物馆"}
+    ).json()
+    sid = body["session_id"]
+    vid = _visit(body, "西湖")["item_id"]
+    resp = client.post(f"/api/v1/plan/{sid}/items/{vid}/duration", json={"minutes": 90})
+    assert resp.status_code == 400
+    assert resp.json() == {"detail": "missing_device_id"}
+    resp = client.post(
+        "/api/v1/plan/no-such/items/v1/duration",
+        json={"minutes": 90},
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 404
+    assert resp.json() == {"detail": "session_not_found"}
+    resp = client.post(
+        f"/api/v1/plan/{sid}/items/v_none/duration",
+        json={"minutes": 90},
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 404
+    assert resp.json() == {"detail": "item_not_found"}
+    resp = client.post(
+        f"/api/v1/plan/{sid}/items/{vid}/duration",
+        json={"minutes": 5},
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 422  # 15–720 闸
+    # 系统餐位是骨架（时长由规则算）：不允许手改
+    meal = next(
+        i
+        for d in body["plan"]["days"]
+        for i in d["items"]
+        if i.get("item_id", "").startswith("food-lunch-ph")
+    )
+    resp = client.post(
+        f"/api/v1/plan/{sid}/items/{meal['item_id']}/duration",
+        json={"minutes": 60},
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": "duration_locked"}
+
+
+def test_duration_refreshes_legs_and_persists():
+    """改时长后实测腿必须刷新（与 pin/retime 同款），且新时长落会话。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    calls: list[str] = []
+
+    async def _spy(session) -> None:
+        calls.append("refresh")
+
+    agent.refresh_legs = _spy  # type: ignore[method-assign]
+    client = client_for(agent)
+    body = start(
+        client, {"cities": ["上海", "杭州"], "days": 2, "preferences": "博物馆"}
+    ).json()
+    sid = body["session_id"]
+    vid = _visit(body, "西湖")["item_id"]
+    resp = client.post(
+        f"/api/v1/plan/{sid}/items/{vid}/duration",
+        json={"minutes": 120},
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 200
+    assert calls == ["refresh"]
+    session = _session(client, agent, sid)
+    card = next(
+        i
+        for d in session.plan.days
+        for i in d.items
+        if getattr(i, "item_id", None) == vid
+    )
+    assert card.duration_minutes == 120
+
+
+def test_duration_pushes_pinned_follower_instead_of_overlapping():
+    """2026-11-16 用户「WHEN DURATION IS UPDATED, FOLLOWING SITES DOES NOT
+    HAVE CARD TIME AUTO ADJUSTED」：必去心愿卡都带 pin，旧实现清空重排时
+    跳过钉住件 → 延长后的卡直接压住下一站。现在按时间链把被压住的钉住件
+    顺延（钉住标记保留），并在假设标注里写清顺延到几点。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    body = start(
+        client, {"cities": ["上海", "杭州"], "days": 2, "preferences": "博物馆"}
+    ).json()
+    sid = body["session_id"]
+    session = _session(client, agent, sid)
+    day2 = next(d for d in session.plan.days if d.day == 2)
+    day2.items = [i for i in day2.items if not isinstance(i, VisitItem)] + [
+        VisitItem(
+            item_id="a1",
+            name="甲",
+            city="杭州",
+            day=2,
+            start_time=time(9, 0),
+            end_time=time(11, 0),
+            duration_minutes=120,
+        ),
+        VisitItem(
+            item_id="a2",
+            name="乙",
+            city="杭州",
+            day=2,
+            pinned=True,
+            start_time=time(11, 30),
+            end_time=time(13, 0),
+            duration_minutes=90,
+        ),
+    ]
+    resp = client.post(
+        f"/api/v1/plan/{sid}/items/a1/duration",
+        json={"minutes": 180},
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    jia = _visit(data, "甲")
+    assert jia["end_time"] == "12:00:00"
+    yi = _visit(data, "乙")
+    assert _hm(yi["start_time"]) >= _hm(jia["end_time"])  # 不再重叠
+    assert _hm(yi["start_time"]) > _hm("11:30:00")  # 真的顺延了
+    assert _hm(yi["end_time"]) - _hm(yi["start_time"]) == timedelta(minutes=90)
+    assert yi["pinned"] is True
+    assert any("顺延" in a for a in data["plan"]["assumptions"])
+
+
+def test_duration_leaves_non_conflicting_followers_alone():
+    """不冲突的后续卡保持原时刻：旧实现清空后整体紧排，会把 15:00 的下一站
+    拉回到前一站后面（实测 15:36 → 14:36）。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    body = start(
+        client, {"cities": ["上海", "杭州"], "days": 2, "preferences": "博物馆"}
+    ).json()
+    sid = body["session_id"]
+    session = _session(client, agent, sid)
+    day2 = next(d for d in session.plan.days if d.day == 2)
+    day2.items = [i for i in day2.items if not isinstance(i, VisitItem)] + [
+        VisitItem(
+            item_id="a1",
+            name="甲",
+            city="杭州",
+            day=2,
+            start_time=time(9, 0),
+            end_time=time(10, 0),
+            duration_minutes=60,
+        ),
+        VisitItem(
+            item_id="a2",
+            name="乙",
+            city="杭州",
+            day=2,
+            start_time=time(15, 0),
+            end_time=time(16, 0),
+            duration_minutes=60,
+        ),
+    ]
+    resp = client.post(
+        f"/api/v1/plan/{sid}/items/a1/duration",
+        json={"minutes": 90},
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert _visit(data, "甲")["end_time"] == "10:30:00"
+    yi = _visit(data, "乙")
+    assert yi["start_time"] == "15:00:00"  # 有空隙就不动
+    assert yi["end_time"] == "16:00:00"
+
+
+def test_duration_overflow_discloses_dropped_card():
+    """加长把当天后段挤出去：卡不许悄悄消失——回复与假设标注写「已转为想去」
+    （出站层把无时刻参访卡撤成 chip），被撤的卡进 plan.unplaced。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    body = start(
+        client, {"cities": ["上海", "杭州"], "days": 2, "preferences": "博物馆"}
+    ).json()
+    sid = body["session_id"]
+    session = _session(client, agent, sid)
+    day2 = next(d for d in session.plan.days if d.day == 2)
+    # 固定形状：甲 09:00-10:00（60），乙 11:00-16:00（300）；餐/酒店骨架保留
+    day2.items = [i for i in day2.items if not isinstance(i, VisitItem)] + [
+        VisitItem(
+            item_id="a1",
+            name="甲",
+            city="杭州",
+            day=2,
+            start_time=time(9, 0),
+            end_time=time(10, 0),
+            duration_minutes=60,
+        ),
+        VisitItem(
+            item_id="a2",
+            name="乙",
+            city="杭州",
+            day=2,
+            start_time=time(11, 0),
+            end_time=time(16, 0),
+            duration_minutes=300,
+        ),
+    ]
+    resp = client.post(
+        f"/api/v1/plan/{sid}/items/a1/duration",
+        json={"minutes": 540},  # 甲 09:00-18:00，乙 300' 当天再排不下
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "乙" in data["reply"] and "排不下" in data["reply"]
+    assert any("排不下" in a for a in data["plan"]["assumptions"])
+    unplaced = [u.get("name") for u in data["plan"].get("unplaced") or []]
+    assert "乙" in unplaced
+    assert _visit(data, "甲")["duration_minutes"] == 540
 
 
 # --- 条目变更触发实测腿刷新（用户拍板 2026-10-28）--------------------------
@@ -1509,10 +2158,10 @@ def test_refresh_legs_backfills_missing_locations():
         for d in resp.json()["plan"]["days"]
         for i in d["items"]
         if "mode" not in i
-        # 餐卡=槽位（2026-11-13）：午/晚饭占位件无 POI 可回填（设计上不
-        # 烧配额，2026-10-31）；酒店入住卡/每晚酒店卡/次日晨卡同理
-        # （2026-11-01/11-07/11-13）
-        and not str(i.get("item_id", "")).startswith("food-")
+        # 午饭占位件无 POI 可回填（设计上不烧配额，2026-10-31）；酒店
+        # 入住卡/每晚酒店卡/次日晨卡同理（2026-11-01/11-07/11-13）
+        and not str(i.get("item_id", "")).startswith("food-lunch-ph")
+        and not str(i.get("item_id", "")).startswith("food-dinner-ph")
         and not str(i.get("item_id", "")).startswith("hotel-checkin")
         and not str(i.get("item_id", "")).startswith("hotel-night")
         and not str(i.get("item_id", "")).startswith("hotel-morning")
@@ -1554,10 +2203,10 @@ def test_get_plan_session_returns_refreshed_plan():
         for d in data["plan"]["days"]
         for i in d["items"]
         if "mode" not in i
-        # 餐卡=槽位（2026-11-13）：午/晚饭占位件无 POI 可回填（设计上不
-        # 烧配额，2026-10-31）；酒店入住卡/每晚酒店卡/次日晨卡同理
-        # （2026-11-01/11-07/11-13）
-        and not str(i.get("item_id", "")).startswith("food-")
+        # 午饭占位件无 POI 可回填（设计上不烧配额，2026-10-31）；酒店
+        # 入住卡/每晚酒店卡/次日晨卡同理（2026-11-01/11-07/11-13）
+        and not str(i.get("item_id", "")).startswith("food-lunch-ph")
+        and not str(i.get("item_id", "")).startswith("food-dinner-ph")
         and not str(i.get("item_id", "")).startswith("hotel-checkin")
         and not str(i.get("item_id", "")).startswith("hotel-night")
         and not str(i.get("item_id", "")).startswith("hotel-morning")
@@ -2390,3 +3039,624 @@ def test_delete_night_card_removes_next_morning_card():
     assert "hotel-morning-d2" not in ids
     assert "hotel-morning-d3" in ids
     assert "晨卡" in data["reply"]
+
+
+def test_start_applies_intake_arrival_departure_times():
+    """行前信息（2026-11-14 用户拍板）：/plan/start 带去程当地到达时刻与返程
+    当地离开时刻 → v0 生成后按时刻落位对应城际腿（落地定去程腿 end，起飞/
+    发车定返程腿 start），并在 assumptions 披露；会话字段落档供重建。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    store = None
+    app = make_app(agent)
+    store = app.dependency_overrides[get_plan_sessions]()
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/plan/start",
+        json={
+            "cities": ["上海", "杭州"],
+            "days": 3,
+            "preferences": "喜欢走路",
+            "arrival_time": "15:30",
+            "departure_time": "16:00",
+        },
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "ready"
+    plan = body["plan"]
+    transfers = [
+        it
+        for d in plan["days"]
+        for it in d["items"]
+        if it.get("from_city") and it.get("to_city")
+    ]
+    assert transfers, "intercity legs expected in v0"
+    outbound = min(transfers, key=lambda it: it["day"])
+    inbound = max(transfers, key=lambda it: it["day"])
+    assert outbound["end_time"].startswith("15:30")  # 当地落地
+    assert inbound["start_time"].startswith("16:00")  # 无返程腿时补合成腿
+    assert any("15:30" in a for a in body["assumptions"])
+    sid = body["session_id"]
+    session = store.get(sid, device_id="device-1")
+    assert session.arrival_time == "15:30"
+    assert session.departure_time == "16:00"
+
+
+def test_route_conflict_between_text_and_form_asks_user():
+    """文字说 2 天、表单 3 天：不静默裁决，返回 confirm_route 两边差异
+    （2026-11-14 用户拍板「figure out diff for user confirmation」）。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    resp = start(
+        client,
+        {
+            "cities": ["上海", "西安"],
+            "days": 3,
+            "preferences": "",
+            "brief": "西安 2 天",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-22",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "confirm_route"
+    assert body["text_route"]["cities"] == ["上海", "西安"]
+    assert body["text_route"]["days"] == 2
+    assert body["form_route"]["cities"] == ["上海", "西安"]
+    assert body["form_route"]["days"] == 3
+
+
+def test_route_conflict_user_picks_form():
+    """确认卡选「按表单」：文字不再当简报改写路线，按表单参数生成。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    resp = start(
+        client,
+        {
+            "cities": ["上海", "西安"],
+            "days": 3,
+            "preferences": "喜欢走路",
+            "brief": "西安 2 天",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-22",
+            "route_source": "form",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "ready"
+    assert body["plan"]["cities"] == ["上海", "西安"]
+    assert len(body["plan"]["days"]) == 3
+
+
+def test_route_conflict_user_picks_text():
+    """确认卡选「按文字」：表单参数作废，路线全从文字解析。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    resp = start(
+        client,
+        {
+            "cities": ["上海", "西安"],
+            "days": 3,
+            "preferences": "西安 2 天",
+            "brief": "西安 2 天",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-21",
+            "route_source": "brief",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "ready"
+    assert body["plan"]["cities"] == ["上海", "西安"]
+    assert len(body["plan"]["days"]) == 2
+
+
+def test_no_route_conflict_when_text_matches_form():
+    """文字与表单一致（城市同、天数同）：不进确认，直接生成。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    resp = start(
+        client,
+        {
+            "cities": ["上海", "杭州"],
+            "days": 3,
+            "preferences": "喜欢走路",
+            "brief": "上海到杭州玩3天",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-22",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "ready"
+
+
+def test_route_days_diff_between_text_and_card_dates():
+    """文字 2 天、行前卡日期跨度 4 天（表单天数与文字一致）：
+    不静默裁决，confirm_route 摆出 days 差异（用户拍板③）。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    resp = start(
+        client,
+        {
+            "cities": ["上海", "西安"],
+            "days": 2,
+            "preferences": "喜欢历史",
+            "brief": "西安 2 天",
+            "start_date": "2026-11-16",
+            "arrival_date": "2026-11-16",
+            "departure_date": "2026-11-19",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "confirm_route"
+    whats = [d["what"] for d in body["diffs"]]
+    assert "days" in whats
+    days_diff = next(d for d in body["diffs"] if d["what"] == "days")
+    assert days_diff["text"] == 2
+    assert days_diff["intake"] == 4
+
+
+def test_numbers_diff_between_text_and_card():
+    """文字里有航班号、行前卡班次为空：confirm_route 摆出 numbers 差异。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    resp = start(
+        client,
+        {
+            "cities": ["上海", "杭州"],
+            "days": 3,
+            "preferences": "喜欢走路",
+            "brief": "乘CA1234去杭州玩3天",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-22",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "confirm_route"
+    numbers = next(d for d in body["diffs"] if d["what"] == "numbers")
+    assert numbers["text"] == ["CA1234"]
+    assert numbers["intake"] == []
+
+
+def test_days_override_applies_after_route_choice():
+    """确认卡选边覆写：按表单路线但天数用文字的 2 天（days_override）。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    resp = start(
+        client,
+        {
+            "cities": ["上海", "西安"],
+            "days": 3,
+            "preferences": "喜欢历史",
+            "brief": "西安 2 天",
+            "route_source": "form",
+            "days_override": 2,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "ready"
+    assert len(body["plan"]["days"]) == 2
+
+
+def test_number_override_lands_on_session():
+    """班次覆写落到会话（行前落位用它查班次/钉时刻）。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    app = make_app(agent)
+    store = app.dependency_overrides[get_plan_sessions]()
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/plan/start",
+        json={
+            "cities": ["上海", "杭州"],
+            "days": 3,
+            "preferences": "喜欢走路",
+            "arrival_no_override": "G1234",
+            "departure_no_override": "CA888",
+        },
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 200
+    sid = resp.json()["session_id"]
+    session = store.get(sid, device_id="device-1")
+    assert session.arrival_no == "G1234"
+    assert session.departure_no == "CA888"
+
+
+def test_text_with_date_skips_intake_card():
+    """文字里读得出出发日期=信息足够：不弹行前卡，直接按文字日期生成
+    （2026-11-15 用户拍板「行前卡只在文字输入且信息不足时弹出」）。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    resp = start(
+        client,
+        {
+            "cities": [],
+            "days": 0,
+            "preferences": "11月20日去北京 2 天",
+            "brief": "11月20日去北京 2 天",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "ready"
+    plan = body["plan"]
+    assert plan["cities"] == ["北京"]
+    assert len(plan["days"]) == 2
+    assert plan["start_date"] == "2026-11-20"
+
+
+def test_text_without_date_asks_intake_card():
+    """文字读不出出发日期：返回 state=intake（行前卡收集），不开会话。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    resp = start(
+        client,
+        {
+            "cities": [],
+            "days": 0,
+            "preferences": "北京 2 天",
+            "brief": "北京 2 天",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["state"] == "intake"
+
+
+def test_text_without_date_but_card_info_provided_proceeds():
+    """行前卡提交后重发（带到达/离开日期）：不再要求弹卡，直接生成。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    resp = start(
+        client,
+        {
+            "cities": [],
+            "days": 0,
+            "preferences": "北京 2 天",
+            "brief": "北京 2 天",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-21",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "ready"
+    assert len(body["plan"]["days"]) == 2
+
+
+def test_intake_resubmit_text_vs_one_day_card_asks_confirm():
+    """行前卡重发带简报（2026-11-17 用户实报「文字 2 天、弹窗 1 天、没让
+    确认」案）：文字说 2 天、卡跨度 1 天 → confirm_route 摆出 days 差异，
+    不静默按卡生成。两步形态=真实 H5 流（先 intake 弹卡、卡值重发）。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    first = start(
+        client,
+        {
+            "cities": [],
+            "days": 0,
+            "preferences": "重庆 2 天",
+            "brief": "重庆 2 天",
+            "start_date": "2026-11-20",
+        },
+    )
+    assert first.status_code == 200
+    assert first.json()["state"] == "intake"
+    second = start(
+        client,
+        {
+            "cities": [],
+            "days": 0,
+            "preferences": "重庆 2 天",
+            "brief": "重庆 2 天",
+            "start_date": "2026-11-20",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-20",
+        },
+    )
+    assert second.status_code == 200
+    body = second.json()
+    assert body["state"] == "confirm_route"
+    days = next(d for d in body["diffs"] if d["what"] == "days")
+    assert days["text"] == 2
+    assert days["intake"] == 1
+    assert body["text_route"]["days"] == 2
+
+
+def test_intake_resubmit_days_diff_survives_lost_brief():
+    """行前卡重发丢简报的客户端（H5 修复前形态）：文字折进 preferences、
+    days 差异照样摆（拍板③兜底），不静默按卡生成。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    resp = start(
+        client,
+        {
+            "cities": [],
+            "days": 0,
+            "preferences": "重庆 2 天",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-20",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "confirm_route"
+    days = next(d for d in body["diffs"] if d["what"] == "days")
+    assert days["text"] == 2
+    assert days["intake"] == 1
+
+
+def test_days_pick_override_suppresses_resubmit_reask():
+    """确认卡 days 选边重发（route_source 空 + days_override）：选过边不再
+    二次弹卡（H5 重发带简报后必须防回环，2026-11-17）。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    resp = start(
+        client,
+        {
+            "cities": [],
+            "days": 0,
+            "preferences": "重庆 2 天",
+            "brief": "重庆 2 天",
+            "start_date": "2026-11-20",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-20",
+            "days_override": 2,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "ready"
+    assert len(body["plan"]["days"]) == 2
+
+
+def test_numbers_pick_override_suppresses_resubmit_reask():
+    """确认卡班次选边重发（班次覆写）：选过边不再二次弹卡。"""
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    resp = start(
+        client,
+        {
+            "cities": ["杭州"],
+            "days": 3,
+            "preferences": "喜欢走路",
+            "brief": "乘CA1234去杭州玩3天",
+            "arrival_date": "2026-11-20",
+            "departure_date": "2026-11-22",
+            "arrival_no_override": "CA1234",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "ready"
+
+
+def _departure_session_app():
+    """造一个带「晨卡→慕田峪班次点」的 ready 会话 + 假班次库（点选班次端点用）。"""
+    from datetime import time as dtime
+
+    from app.services import access_services
+
+    agent = PlanningAgent(StubAdapter([]))
+    app = make_app(agent)
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        llm_backend="mock", amap_api_key="k", map_provider="amap"
+    )
+    store = app.dependency_overrides[get_plan_sessions]()
+    morning = VisitItem(
+        item_id="hotel-morning-d1",
+        name="🏨 从酒店出发",
+        category="hotel",
+        city="北京",
+        day=1,
+        start_time=dtime(8, 30),
+        end_time=dtime(9, 0),
+        duration_minutes=30,
+        soft_pin=True,
+        anchor_location=GeoPoint(lon=116.4074, lat=39.9042),
+    )
+    mt = VisitItem(
+        item_id="mt",
+        name="慕田峪长城",
+        category="sight",
+        city="北京",
+        day=1,
+        start_time=dtime(11, 8),
+        end_time=dtime(14, 8),
+        duration_minutes=180,
+        location=GeoPoint(lon=116.5598, lat=40.4267),
+        access_mode="shuttle",
+        access_boarding=GeoPoint(lon=116.3982, lat=39.8988),
+        access_service_minutes=90,
+        access_last_mile_minutes=8,
+        access_depart_times=["07:30", "08:30", "09:30", "10:30"],
+        access_return_times=["14:30", "15:30", "16:30"],
+    )
+    lunch = VisitItem(
+        item_id="food-lunch-ph-d1",
+        name="午饭（自由安排）",
+        category="food",
+        city="北京",
+        day=1,
+        start_time=dtime(14, 8),
+        end_time=dtime(15, 8),
+        duration_minutes=60,
+        soft_pin=True,
+        anchor_location=GeoPoint(lon=116.42, lat=39.92),
+    )
+    night = VisitItem(
+        item_id="hotel-night-d1",
+        name="🏨 回酒店·夜间休息",
+        category="hotel",
+        city="北京",
+        day=1,
+        start_time=dtime(21, 0),
+        end_time=dtime(22, 0),
+        duration_minutes=60,
+        soft_pin=True,
+    )
+    store.save(
+        PlanSession(
+            session_id="s-dep",
+            device_id="device-1",
+            state="ready",
+            plan=ItineraryPlan(
+                itinerary_id="it-dep",
+                cities=["北京"],
+                days=[
+                    DayPlan(
+                        day=1,
+                        base_city="北京",
+                        items=[morning, mt, lunch, night],
+                    )
+                ],
+            ),
+        )
+    )
+    return app, access_services
+
+
+def test_departure_endpoint_out_reanchors_card_and_reflows():
+    """点去程班次 09:30：晨卡 = 09:30 − 打车 31 = 08:59；首站 = 09:30+90+8 = 11:08。"""
+    from app.services import access_services
+
+    app, _ = _departure_session_app()
+    fake = access_services.configure_store
+
+    class _Store:
+        def access_services(self, cities):
+            return [
+                dict(
+                    city="北京",
+                    poi_name="慕田峪长城",
+                    mode="shuttle",
+                    service_name="前门旅游专线",
+                    operator="北京旅游集散中心",
+                    boarding_stop="前门大街北口",
+                    boarding_lon=116.3982,
+                    boarding_lat=39.8988,
+                    alight_stop="慕田峪长城 P1/P4 停车场",
+                    outbound_first="07:30",
+                    outbound_last="10:30",
+                    outbound_times=["07:30", "08:30", "09:30", "10:30"],
+                    ride_minutes=90,
+                    last_mile_minutes=8,
+                    return_first="14:30",
+                    return_last="16:30",
+                    return_times=["14:30", "15:30", "16:30"],
+                    official_status="verified",
+                    window_source="official",
+                )
+            ]
+
+    fake(_Store())
+    try:
+        with TestClient(app, headers={"X-Device-ID": "device-1"}) as client:
+            r = client.post(
+                "/api/v1/plan/s-dep/departure",
+                json={
+                    "item_id": "hotel-morning-d1",
+                    "direction": "out",
+                    "depart": "09:30",
+                },
+            )
+            assert r.status_code == 200, r.text
+            data = r.json()
+            items = {i["item_id"]: i for i in data["plan"]["days"][0]["items"]}
+            card = items["hotel-morning-d1"]
+            assert card["start_time"].startswith("08:59")
+            # 晨卡=出发时刻点（无 DURATION 出站）
+            assert card["end_time"].startswith("08:59")
+            assert card["duration_minutes"] == 0
+            # 2026-11-17 用户拍板「到景区先吃午饭（约 12:00）再游玩」：
+            # 09:30 班 11:08 到慕田峪 → 午饭 11:08-12:08 同址先吃，
+            # 游览顺延 12:08-15:08（晨卡 08:59 出发不变）。
+            assert items["mt"]["start_time"].startswith("12:08"), items["mt"][
+                "start_time"
+            ]
+            assert items["mt"]["end_time"].startswith("15:08")
+            lunch_card = items["food-lunch-ph-d1"]
+            assert lunch_card["start_time"].startswith("11:08")
+    finally:
+        access_services.configure_store(None)
+
+
+def test_departure_endpoint_return_shifts_visit_and_leg_departs_on_time():
+    """点返程班次 15:30：离场 = 15:30 − 走回乘车点 8 = 15:22 结束。"""
+    from app.services import access_services
+
+    app, _ = _departure_session_app()
+
+    class _Store:
+        def access_services(self, cities):
+            return [
+                dict(
+                    city="北京",
+                    poi_name="慕田峪长城",
+                    mode="shuttle",
+                    service_name="前门旅游专线",
+                    operator="北京旅游集散中心",
+                    boarding_stop="前门大街北口",
+                    boarding_lon=116.3982,
+                    boarding_lat=39.8988,
+                    alight_stop="慕田峪长城 P1/P4 停车场",
+                    outbound_first="07:30",
+                    outbound_last="10:30",
+                    outbound_times=["07:30", "08:30", "09:30", "10:30"],
+                    ride_minutes=90,
+                    last_mile_minutes=8,
+                    return_first="14:30",
+                    return_last="16:30",
+                    return_times=["14:30", "15:30", "16:30"],
+                    official_status="verified",
+                    window_source="official",
+                )
+            ]
+
+    access_services.configure_store(_Store())
+    try:
+        with TestClient(app, headers={"X-Device-ID": "device-1"}) as client:
+            r = client.post(
+                "/api/v1/plan/s-dep/departure",
+                json={"item_id": "mt", "direction": "return", "depart": "15:30"},
+            )
+            assert r.status_code == 200, r.text
+            items = {i["item_id"]: i for i in r.json()["plan"]["days"][0]["items"]}
+            mt = items["mt"]
+            assert mt["end_time"].startswith("15:22")
+            assert mt["access_chosen_return"] == "15:30"
+    finally:
+        access_services.configure_store(None)
+
+
+def test_replace_hotel_candidate_type_mismatch_422():
+    """备选基本类型一致（2026-11-17 拍板「HOTEL 不能成为景点的
+    ALTERNATIVE」）：住宿候选不作景点原位替换，422 type_mismatch。"""
+    cand = dict(
+        REPLACE_CAND,
+        name="杭州湖畔酒店",
+        category="hotel",
+        source_poi_id="ct_杭州_hotel",
+    )
+    agent = PlanningAgent(
+        StubAdapter([V0_JSON]), poi_details=StubReplaceStore({"杭州湖畔酒店": cand})
+    )
+    client = client_for(agent)
+    body = start(
+        client, {"cities": ["上海", "杭州"], "days": 2, "preferences": "博物馆"}
+    ).json()
+    sid = body["session_id"]
+    vid = _visit(body, "西湖")["item_id"]
+    resp = client.post(
+        f"/api/v1/plan/{sid}/items/{vid}/replace",
+        json={"name": "杭州湖畔酒店"},
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": "type_mismatch"}

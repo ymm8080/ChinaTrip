@@ -733,3 +733,96 @@ def test_name_overlap_rejects_midfix_subfacilities():
     assert not _name_overlap("颐和园文创商店", "颐和园")
     assert not _name_overlap("圆明园", "颐和园")
     assert not _name_overlap("秦始皇帝陵", "秦始皇兵马俑博物馆")
+
+
+def test_match_text_names_core_matches_short_wish_but_not_city_prefix():
+    """用户只写地名内核（朱家角），底库行是全称（朱家角古镇）也要认；
+    但内核只有城市名（上海老街 → 上海）或带括号分店标记的行不许泛化命中。"""
+    store = PoiDetailStore()
+    store.upsert(
+        "p1", city="上海", name="朱家角古镇", source="4a", category="attraction"
+    )
+    store.upsert(
+        "p2", city="上海", name="上海老街(人民路)", source="x", category="nature"
+    )
+    store.upsert("p3", city="上海", name="上海博物馆", source="m1", category="museum")
+
+    hits = store.match_text_names("上海", "上海 2 天，想去朱家角、外滩、上海博物馆")
+    names = [h["name"] for h in hits]
+
+    assert "朱家角古镇" in names
+    assert "上海博物馆" in names
+    assert "上海老街(人民路)" not in names
+    # 全称写法（既有的整串匹配通道）不受影响
+    assert [h["name"] for h in store.match_text_names("上海", "想去朱家角古镇")] == [
+        "朱家角古镇"
+    ]
+
+
+class _TextMatchQuery:
+    """match_text_names 的 DB 桩：过滤条件不参与，回全量给定行。"""
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def filter(self, *args, **kwargs):
+        return self
+
+    def all(self):
+        return self._rows
+
+
+class _TextMatchSession:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def query(self, *cols):
+        return _TextMatchQuery(self._rows)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _store_with_rows(rows) -> PoiDetailStore:
+    return PoiDetailStore(session_factory=lambda: _TextMatchSession(rows))
+
+
+def test_match_text_names_english_core_matches_proper_noun():
+    """英文专名也要认（2026-11-16 用户「WHY ZHUJIAJIAO IS NOT RECOGNIZED」）：
+    底库英文名是全称 Zhujiajiao Ancient Town，用户在文字里只写 ZHUJIAJIAO
+    ——整名匹配要求 Ancient/Town 也在文里，永远不中。削尾缀取内核后按整词
+    命中；园林类名字（Shanghai Botanical Garden）不受影响，不会因为文里写了
+    Shanghai 就把植物园拉进必去。"""
+    rows = [
+        (
+            "朱家角古镇",
+            "Zhujiajiao Ancient Town",
+            ["朱家角古镇景区"],
+            "attraction",
+            "上海",
+        ),
+        ("外滩", "The Bund", None, "nature", "上海"),
+        ("上海博物馆", "Shanghai Museum", None, "museum", "上海"),
+        ("上海植物园", "Shanghai Botanical Garden", None, "nature", "上海"),
+        ("上海老街(人民路)", "Shanghai Old Street", None, "nature", "上海"),
+    ]
+    store = _store_with_rows(rows)
+
+    names = [
+        h["name"]
+        for h in store.match_text_names(
+            "上海",
+            "2DAYS' SHANGHAI TRIP INCLDING ZHUJIAJIAO , SHANGHAI MUSEUM, "
+            "THE BUND AND OTHERS",
+        )
+    ]
+
+    assert "朱家角古镇" in names
+    assert "上海博物馆" in names
+    assert "外滩" in names
+    assert "上海植物园" not in names
+    # 老街类名字不削（削完只剩城市词 Shanghai → 任何句子都会命中）
+    assert "上海老街(人民路)" not in names

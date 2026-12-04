@@ -37,7 +37,10 @@
   时（band=None）不过滤。
 - 落地细则：同城可选（换点必须当天可行）；排除行程内已有站点与全计划
   已亮过的备选（避免两张卡亮同一个备选）；餐位/酒店卡不挂备选；演出
-  主点（梯档 6）只亮演出备选；距离近者优先（直线距离小 = 换点动线稳）。
+  主点（梯档 6）只亮演出备选；距离近者优先（直线距离小 = 换点动线稳；
+  2026-11-17 二改：带内排序「类别精确 > 距离近 > 时长近 > 评分」——
+  用户拍板「同一个性质」+「alternative prefers closer site」，环球金融
+  中心亮上上海中心大厦卡实录）。
 
 装配入口 attach_plan_alternatives：api/plan._plan_turn_body 在**深拷贝**
 上挂备选（session.plan 本体与持久化会话永不携带展示数据），每城只查
@@ -57,6 +60,7 @@ from app.services.itinerary.models import (
     VisitItem,
 )
 from app.services.itinerary.rules import haversine_km
+from app.services.poi_classify import is_accommodation
 from app.services.poi_details import _TIER_TAG
 from app.services.poi_seed import CATEGORY_MAP, normalize_category
 
@@ -65,6 +69,13 @@ logger = logging.getLogger(__name__)
 # 备选默认上限：右侧 chip 区放 3 个以内不挤爆站点行（用户拍板「一个
 # 备选」为底线，多给 2 个供挑剔场景）
 ALT_LIMIT = 3
+
+# 同建筑隔离（2026-11-17 拍板「环球金融中心应是上海中心大厦的备选，
+# 不是豫园的」数据清洗配套）：同一建筑内的体验行（上海中心大厦↔上海
+# 之巅观光厅、东方明珠↔259 米悬空观光廊）不作主点备选——换到自己楼
+# 里的厅等于没换。≤150m 同址即出局，与名称同体闸（_overlap_any）互
+# 补；主点无坐标（near=None）时闸不开。
+SAME_VENUE_KM = 0.15
 
 
 def _dur_capped(h: dict) -> int | None:
@@ -187,6 +198,22 @@ def _band_of(cls: int) -> int:
 def _is_food_row(category: str | None) -> bool:
     c = (category or "").strip()
     return any(m in c for m in _FOOD_MARKS)
+
+
+def _is_hotel_row(h: dict) -> bool:
+    # 住宿行判定（2026-11-17 拍板「沙美大楼 HOTEL 不能成为景点的
+    # ALTERNATIVE，成为 ALTERNATIVE 基本类型应该一致」）：类别受控
+    # hotel / raw 拼写之外再兜名称口径（is_accommodation 与 import
+    # 强制归口/分类守卫同源词表）——「上海外滩沙美大楼ZHotel」类别
+    # 误标 nature 的实录行靠英文名 ZHotel 拦住；词表一处改三处同步。
+    raw = str(h.get("category") or "").strip()
+    if raw:
+        if _norm_cat(raw) == "hotel":
+            return True
+        low = raw.lower()
+        if "hotel" in low or "hostel" in low or "住宿" in raw:
+            return True
+    return is_accommodation(str(h.get("name") or ""))
 
 
 def is_citywalk(
@@ -314,10 +341,13 @@ def _overlap_any(name: str, exclude_names: set[str]) -> bool:
         if _name_overlap(n, ex_s):
             return True
         core_ex = _name_core(ex_s)
-        # ≥2 字核互含即同体（短核 ⊂ 长核带前缀名）；过短单字不认
+        # ≥3 字核互含即同体（短核 ⊂ 长核带前缀名；2026-11-17 由 ≥2 收紧
+        # ——「上海博物馆」核「上海」曾把全库「上海*」行当同体整批排除
+        # （活库实测 exclude 550 行），上海中心大厦卡永远亮不出环球金融
+        # 中心实录；2 字核同体交给 _name_overlap 头/尾互含与子序列闸）
         if (
-            len(core_n) >= 2
-            and len(core_ex) >= 2
+            len(core_n) >= 3
+            and len(core_ex) >= 3
             and (core_n in core_ex or core_ex in core_n)
         ):
             return True
@@ -366,8 +396,10 @@ def pick_alternatives(
     CITYWALK 类标志（None=按主点名/梯档自判，attach 已回库解析时显式传）；
     exclude_same_class = 行程内已有的泛化替代组同档成员名（同城已滤，
     2026-11-07 泛化拍板：已有街区时其它街区不作 chip，点了必撞 duplicate）。
-    返回 PlanAlternative：跨档带出局（同级硬闸），带内同档排前、近档按
-    |Δ档| 补位（chip 亮备选自身档牌）；带内不足 limit 就少给。
+        返回 PlanAlternative：跨档带出局（同级硬闸），带内同档排前、近档按
+        |Δ档| 补位（chip 亮牌披露）；带内排序（2026-11-17 拍板「同一个性
+        质」+「alternative prefers closer site」）：类别精确 > 距离近 >
+        时长近 > 评分。带内不足 limit 就少给。
     """
     exclude_names = set(exclude_names or set())
     exclude_pids = exclude_pids or set()
@@ -430,6 +462,11 @@ def pick_alternatives(
             return "junk_name"  # 描述性短语行（看成都附近的水利工程实录）不是点位
         if _is_food_row(h.get("category")):
             return "food"
+        # 住宿行硬闸（2026-11-17 拍板「备选基本类型应该一致」）：
+        # 酒店/民宿行永不作景点备选——酒店卡本就不挂备选（attach 层），
+        # 加上本闸双向闭合；主点类别缺失（类别闸不开）时也在拦。
+        if _is_hotel_row(h):
+            return "hotel"
         pid = h.get("source_poi_id")
         if pid and pid in exclude_pids:
             return "poi_id"
@@ -441,6 +478,18 @@ def pick_alternatives(
         # （陕西自然博物馆实录）；带内不足就少给，宁缺不滥
         if _band_of(level_class(h.get("_tier"))) != want_band:
             return "band"
+        # 同建筑隔离（模块头 SAME_VENUE_KM 注）：主点楼里的体验行不作备选
+        if near is not None:
+            loc = h.get("location")
+            if isinstance(loc, (tuple, list)) and len(loc) == 2:
+                try:
+                    d = haversine_km(
+                        near, GeoPoint(lon=float(loc[0]), lat=float(loc[1]))
+                    )
+                    if d <= SAME_VENUE_KM:
+                        return "same_venue"
+                except (TypeError, ValueError):
+                    pass
         # 遗址类隔离（双向硬闸）：遗址主点只换遗址，非遗址主点不换遗址
         if row_is_ruins(h) != main_is_ruins:
             return "ruins"
@@ -543,6 +592,8 @@ def pick_alternatives(
         # 餐行/无坐标行）只计数不刷屏。
         structural = gate in (
             "band",
+            "same_venue",
+            "hotel",
             "ruins",
             "citywalk",
             "substitute",
@@ -590,14 +641,19 @@ def pick_alternatives(
         in_band, unknown = cands, []
 
     def rank(h: dict) -> tuple:
+        # 排序口径（2026-11-17 拍板「同一个性质」+「alternative prefers
+        # closer site」）：带内同档 > 同带近档（亮牌披露）> 类别精确
+        # （同性质）> 距离近 > 时长近 > 评分/点评数。实录：环球金融
+        # 中心（viewpoint 272m）此前被同带跨类远线景点压住，亮不上
+        # 上海中心大厦卡。
         return (
             level_key(h),  # 同档 > 同带近档 > 跨带（亮牌披露）
+            cat_key(h),  # 同性质（类别精确）优先于跨类同组
+            dist_km(h) if dist_km(h) is not None else 9999.0,  # 更近优先
             dur_key(h),
-            cat_key(h),
             round(-_quality(h), 3),
             # 点评数退为同分 tie-break（2026-11-13 纯评分优先）
             -_rating_count(h),
-            dist_km(h) if dist_km(h) is not None else 9999.0,
         )
 
     ordered = sorted(in_band, key=rank) + sorted(unknown, key=rank)
@@ -675,6 +731,108 @@ def _heal_tier(v: VisitItem, row: dict | None) -> None:
             v.tier,
             exc_info=True,
         )
+
+
+# 用户点名的固定替代项（2026-11-14 拍板「故宫在行程单上时，右边是景山公园
+# 作为替代项」）：同级备选池按档带/类别/时长硬筛，景山（公园）与故宫
+# （5A/世界遗产）不同档，池子排序永远挑不到它——这一条不走池子，直接在
+# 故宫卡右侧补一枚指定 chip，点击同样走 /items/{id}/replace 原位换点。
+_STANDIN_CHIPS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("故宫博物院", "故宫", "紫禁城"), "景山公园"),
+)
+
+
+def _standin_row(store: object, city: str, name: str, pool: list[dict]) -> dict | None:
+    """替代点在候选池里的库行；池里没有就回库取一次（失败静默）。"""
+    want = _norm_name(name)
+    for row in pool:
+        if _norm_name(str(row.get("name") or "")) == want:
+            return row
+    try:
+        return store.candidate_by_name(city or None, name)  # type: ignore[attr-defined]
+    except Exception:
+        logger.warning(
+            "alternatives: standin lookup failed for %s", name, exc_info=True
+        )
+        return None
+
+
+def _standin_chip(v: VisitItem, row: dict | None) -> PlanAlternative | None:
+    """替代点 → 右侧 chip 载荷（档号/游时/距离/评分口径与同级备选一致）。"""
+    if not row:
+        return None
+    tier_n = row.get("_tier")
+    if not isinstance(tier_n, int):
+        try:
+            from app.services.agent.plan import _source_tier
+
+            tier_n = PLAN_TIER_TO_POOL.get(_source_tier(row))
+        except Exception:
+            tier_n = None
+    dist = None
+    loc = row.get("location")
+    try:
+        if v.location is not None and isinstance(loc, (tuple, list)) and len(loc) == 2:
+            dist = haversine_km(
+                v.location, GeoPoint(lon=float(loc[0]), lat=float(loc[1]))
+            )
+    except (TypeError, ValueError):
+        dist = None
+    try:
+        rating = float(row["rating"]) if row.get("rating") else None
+    except (TypeError, ValueError, KeyError):
+        rating = None
+    return PlanAlternative(
+        name=str(row.get("name") or ""),
+        name_en=row.get("name_en"),
+        category=_norm_cat(row.get("category")) or row.get("category"),
+        tier=tier_n if isinstance(tier_n, int) else None,
+        level_tag=_TIER_TAG.get(tier_n) if isinstance(tier_n, int) else None,
+        duration_minutes=_dur_capped(row),
+        distance_km=dist,
+        rating=rating,
+    )
+
+
+def _attach_standin_chips(
+    store: object,
+    visits: list[VisitItem],
+    pools: dict[str, list[dict]],
+    exclude_names: set[str],
+    used_names: set[str],
+) -> None:
+    """主点在行程里时，卡右侧首位固定亮替代点（当前只有 故宫→景山公园）。
+
+    替代点已在行程/已亮过就别重亮；chip 总量仍受 ALT_LIMIT 约束。
+    """
+    for v in visits:
+        main = _norm_name(v.name)
+        if not main:
+            continue
+        city = (v.city or "").strip().removesuffix("市")
+        for keys, standin in _STANDIN_CHIPS:
+            if not any(k in main or main in k for k in keys):
+                continue
+            want = _norm_name(standin)
+            if not want or want in used_names or _overlap_any(want, exclude_names):
+                continue
+            row = _standin_row(store, city, standin, pools.get(city) or [])
+            chip = _standin_chip(v, row)
+            if chip is None:
+                continue
+            alts = [
+                a
+                for a in (v.alternatives or ())
+                if _norm_name(a.name) != _norm_name(chip.name)
+            ]
+            v.alternatives = ([chip] + alts)[:ALT_LIMIT]
+            used_names.add(want)
+            logger.info(
+                "alternatives: standin chip %s -> host %s (day %s)",
+                chip.name,
+                v.name,
+                getattr(v, "day", None),
+            )
 
 
 def attach_plan_alternatives(plan: ItineraryPlan, store: object) -> ItineraryPlan:
@@ -786,6 +944,7 @@ def attach_plan_alternatives(plan: ItineraryPlan, store: object) -> ItineraryPla
             used_names.add(_norm_name(a.name))
             used_names.add(_norm_name(a.name_en))
     _attach_unplaced_chips(copy, visits, exclude_names, used_names)
+    _attach_standin_chips(store, visits, pools, exclude_names, used_names)
     return copy
 
 
@@ -832,7 +991,13 @@ def _attach_unplaced_chips(
     for cand in getattr(plan, "unplaced", None) or ():
         name = str(getattr(cand, "name", "") or "")
         nm = _norm_name(name)
-        if not nm or _is_food_row(getattr(cand, "category", None)):
+        if (
+            not nm
+            or _is_food_row(getattr(cand, "category", None))
+            or _is_hotel_row(
+                {"category": getattr(cand, "category", None), "name": name}
+            )
+        ):
             continue
         if _overlap_any(nm, exclude_names) or nm in used_names:
             continue

@@ -25,6 +25,37 @@ INTERCITY_BUFFER_MINUTES = 90  # iron rule 4: cross-city connection buffer
 # 无酒店卡（用户删除/深夜放不下）时首个观光同样 ≥ 落地 +150（2.5h）。
 # solver CP/插入两条主路与 plan 兜底三处同口径。
 ARRIVAL_STOP_FLOOR_MINUTES = 150  # landing -> first attraction floor
+# 落地/离城缓冲（2026-11-14 用户拍板）：飞机 3 小时、火车 2 小时。
+# 落地侧＝到达时刻 + 缓冲才算「人已在城里」；离城侧＝最后一件必须在
+# 出发时刻 − 缓冲之前收尾（值机安检/进站排队都算在里面）。
+ARRIVAL_BUFFER_FLIGHT_MINUTES = 180
+ARRIVAL_BUFFER_TRAIN_MINUTES = 120
+
+
+def arrival_buffer_minutes(mode: str | None) -> int:
+    """落地侧缓冲：飞机 180 / 火车 120 / 其它沿用铁律 4 的 90。"""
+    mode = (mode or "").strip().lower()
+    if mode == "flight":
+        return ARRIVAL_BUFFER_FLIGHT_MINUTES
+    if mode == "train":
+        return ARRIVAL_BUFFER_TRAIN_MINUTES
+    return INTERCITY_BUFFER_MINUTES
+
+
+def arrival_floor_minutes(mode: str | None) -> int:
+    """落地 → 当天首个景点地板：飞机 3 小时 / 火车 2 小时。
+
+    3 小时/2 小时已经把「入境/取行李 + 进城 + 到店放包」算在里面，不再
+    额外加 60 分钟休整（用户 2026-11-14 口径）。
+    """
+    return arrival_buffer_minutes(mode)
+
+
+def departure_buffer_minutes(mode: str | None) -> int:
+    """离城侧缓冲：飞机 3 小时（值机+安检）、火车 2 小时（进站）。"""
+    return arrival_buffer_minutes(mode)
+
+
 HOTEL_SETTLE_MINUTES = 60  # hotel arrival -> depart to next attraction
 
 
@@ -69,6 +100,50 @@ class VisitItem(BaseModel):
     distance_to_next_km: float | None = None
     next_walk_minutes: int | None = None
     leg_source: Literal["estimate", "amap", "baidu"] | None = None
+    # 2026-11-16 用户拍板「网页正确显示时间和成本预估」：腿的展示口径由后端
+    # 统一算（含景区专线接驳链），前端不再用直线公式自算；成本按城市出租车
+    # 价目表估，接驳段另加默认票价。
+    next_leg_minutes: int | None = None
+    next_leg_mode: Literal["taxi", "walk", "access"] | None = None
+    next_leg_cost_cny: int | None = None
+    next_leg_cost_note: str | None = None
+    # 独立回城卡（2026-11-16 用户拍板「回程卡应该是独立卡」）：合成卡只在
+    # 响应副本上生成，前端据 synthetic 隐藏改点/钉住/删除等编辑入口。
+    synthetic: bool = False
+    # 景区卡上的回城提示（回城段已独立成卡时留一行，不再重复整段明细）。
+    return_hint: str | None = None
+    # 到达方式 / 接驳腿（2026-11-15 用户口径「一般是 TAXI + 引擎接驳腿」）：
+    # 默认市内腿按打车模型；命中 train/shuttle/ferry（有班次的景区专线、市郊
+    # 铁路、轮渡）时改走接驳链 = 打车到乘车点 → 候车 → 班次 → 落客接驳。
+    # 数据来自 pois.access_*（w12_0037/0038），装配期由 poi_access.attach_access
+    # 从库内档案挂到卡上；缺字段一律回退打车口径。
+    access_mode: str | None = None
+    access_boarding: GeoPoint | None = None
+    access_service_minutes: int | None = None
+    access_wait_minutes: int | None = None
+    access_last_mile_minutes: int | None = None
+    # 远郊专线时刻表（2026-11-16 用户拍板「班次服务窗建硬约束」）：数据来自
+    # poi_access_services（w12_0039），装配期由 attach_access 挂到卡上。
+    # 有窗的卡，排程先算「到上车点」的时刻，再按班次落到景区门口；
+    # 赶不上末班 = 换天/换打车直达，绝不硬塞一个没车的时刻。
+    access_service_name: str | None = None
+    access_depart_first: int | None = None
+    access_depart_last: int | None = None
+    access_ride_minutes: int | None = None
+    access_return_last: int | None = None
+    access_fare_text: str | None = None
+    access_boarding_stop: str | None = None
+    access_alight_stop: str | None = None
+    access_operator: str | None = None
+    access_depart_times: list[str] | None = None
+    access_return_times: list[str] | None = None
+    # 用户在接驳卡上点选的班次（2026-11-16 拍板「班次可以点击选取重排」）：
+    # 点过就按点选值回算离店/离场时刻，后续重排/重建不被默认班次覆盖。
+    access_chosen_depart: str | None = None
+    access_chosen_return: str | None = None
+    access_ticket_url: str | None = None
+    access_official_url: str | None = None
+    next_leg_detail: dict | None = None
     # Iron rule 19: user-confirmed items must not be moved by solver/LLM.
     pinned: bool = False
     # 必去/心愿卡（plan._merge_must_visits 装配期落标）：铁律 19 的去重
@@ -98,6 +173,19 @@ class VisitItem(BaseModel):
     # sunset/sunrise/any），solver 据此收窄开窗（夜景自动排晚上）；
     # None = 无信号（老数据/占位），按全天窗处理。
     best_visit_time: str | None = None
+    # 远郊件（2026-11-15 用户拍板「远郊景点 BEST VISIT TIME MORNING」）：
+    # 装配期按距城心 >_DAY_MIX_KM 打标（plan._mark_remote_visits，与日间
+    # 混排闸同口径）。solver 把它当头档优先件——远郊景点最佳游览时段=上午
+    # （早出发跑全天），排到 12:00 后开场计软罚，不拦可行性。
+    remote: bool = False
+    # 升旗时刻锚（flag_schedule 设计 2026-11-14）：装配期按官方升降旗表
+    # 打标的精确开始时刻（仅天安门广场；plan._apply_flag_schedule 落标）。
+    # solver 两路（CP/最廉插入）都把它当完全钉死项：start 恰落该点，且可
+    # 破 DAY_START 日始下界（升旗 4:45-7:36 早于 8:30 日始）。展示层不读
+    # 此字段。优先级（2026-11-14 用户拍板「数据库旗时最高优先级」）：旗时
+    # 压过附加信息窗的默认起止时间输入（pinned+start_time 落卡）——钉位
+    # 保留（卡不挪日），时刻以旗时为准。
+    fixed_sessions: list[time] | None = None
     # 路径 A 预填（show_booking_design §2，2026-10-26）：库行 booking_url
     # （演出=携程 sight SKU 页）并出——H5 票务直达直开成品页，跳过搜索；
     # None=无库链接，H5 走 order-intent 的 geo 模板兜底。
@@ -165,6 +253,16 @@ class UnplacedCandidate(BaseModel):
     day_hint: int | None = None
     # yield_must=必去让位被挤 / yield_rain=雨天软规则落选 / cap=日容量弃排
     reason: str | None = None
+    # 库行标签透传（2026-11-15「INTL 集合优先，其次找其它类型」）：补空档
+    # 排序用它认 INTL（intl/lp/ta/layla…）与体验类（show/tea/massage…）。
+    tags: list[str] | None = None
+    # 最佳时段透传（2026-11-16 浦江游览案）：补点探针要按它取窗——
+    # evening 件（17:00-21:00）此前被排到 12:45，就是这里丢了字段。
+    best_visit_time: str | None = None
+    # 口碑透传（2026-11-17 用户「补点也要看 priority 与 rating」）：补空档
+    # 排序在档位之后按 rating 降序；None=库行无评分（bulk 导入行常见，
+    # 沙滩嘉年华案）——零证据行同时失去 INTL 快车道资格（intl 牌≠口碑）。
+    rating: float | None = None
 
 
 class PlanAlternative(BaseModel):
@@ -225,6 +323,11 @@ class ItineraryPlan(BaseModel):
     # 结构化留痕，装配期作 chip 挂上相关卡右侧；assumptions 自由文本之外
     # 的机器可读池。
     unplaced: list[UnplacedCandidate] = Field(default_factory=list)
+    # 未排上必去名册（2026-11-17 一日游案）：出站审计算出的「点名必去但
+    # 任何天卡都没承载」名单——assumptions 是折叠块用户看不见，H5 拿本
+    # 字段出非折叠横幅（想去 chip 之外的主告知面）。随会话持久化，每次
+    # 过闸重算自愈。
+    unarranged_musts: list[str] = Field(default_factory=list)
     # 出发日期（ISO "YYYY-MM-DD"）——每日日期 = start_date + (day-1)，随快照
     # 持久化；行程卡日期与天气都以此为基准。None = 未设出发日期。
     start_date: str | None = None

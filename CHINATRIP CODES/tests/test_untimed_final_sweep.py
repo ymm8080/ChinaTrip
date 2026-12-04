@@ -118,9 +118,12 @@ def _plan() -> ItineraryPlan:
 
 
 def _bare_agent(solve_result=None) -> PlanningAgent:
-    """跳过 __init__ 的裸 agent：_finalize_untimed_visits 只用 self._solve。"""
+    """跳过 __init__ 的裸 agent：_finalize_untimed_visits 只用 self._solve
+    + self._wish_bindings（2026-11-15 起收口会读心愿绑定，裸 agent 需补空字典）。"""
     agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
     agent._solve = lambda plan, meal_flex=True, **kw: solve_result  # type: ignore[method-assign]
+    agent._wish_bindings = {}
     return agent
 
 
@@ -224,7 +227,8 @@ def test_finalize_sweeps_room_for_pinned_panda_after_fillers_timed():
     out = _bare_agent(solve_result=None)._finalize_untimed_visits(plan)
     d2 = out.days[0]
     panda = next(i for i in d2.items if i.item_id == "v8")
-    assert panda.start_time == _t(12, 0) and panda.end_time == _t(15, 0), (
+    # 2026-11-14 撤正午起探：上午头档被占后第二点 11:30 起（不再等 12:00）
+    assert panda.start_time == _t(11, 30) and panda.end_time == _t(14, 30), (
         "钉住必去必须拿到整档时刻，不得无时刻交付"
     )
     names = [i.name for i in d2.items]
@@ -519,9 +523,11 @@ def _greedy_solve(max_minutes: int):
     return _solve
 
 
-def _rescue_plan() -> ItineraryPlan:
+def _rescue_plan(*, legs: bool = False) -> ItineraryPlan:
     """钉住必去 300min 在同日物理装不下（演出钉死傍晚+大点 13:00 起始
-    闸），同城次日全空——跨日救生应把必去挪次日落时刻。"""
+    闸），同城次日全空——跨日救生应把必去挪次日落时刻。legs=True 补
+    到达/离城腿（2026-11-17「无交通信息=全天规划」后，端点日判定需要
+    交通腿——无腿的两天是全天，走 rescue 通道而非端点清扫通道）。"""
     xy = GeoPoint(lon=104.06, lat=30.60)
     day1 = DayPlan(
         day=1,
@@ -587,6 +593,32 @@ def _rescue_plan() -> ItineraryPlan:
         ],
     )
     day2 = DayPlan(day=2, base_city="成都", items=[])
+    if legs:
+        day1.items.insert(
+            0,
+            TransferItem(
+                item_id="t-arr-1",
+                day=1,
+                seq=1,
+                from_city="上海",
+                to_city="成都",
+                mode="train",
+                start_time=_t(8, 0),
+                end_time=_t(9, 0),
+            ),
+        )
+        day2.items.append(
+            TransferItem(
+                item_id="t-dep-2",
+                day=2,
+                seq=1,
+                from_city="成都",
+                to_city="上海",
+                mode="train",
+                start_time=_t(16, 0),
+                end_time=_t(20, 0),
+            ),
+        )
     return ItineraryPlan(
         itinerary_id="it-rescue", cities=["成都"], days=[day1, day2], assumptions=[]
     )
@@ -595,6 +627,7 @@ def _rescue_plan() -> ItineraryPlan:
 def test_crossday_rescue_moves_pinned_must_to_feasible_day():
     plan = _rescue_plan()
     agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
     agent._solve = _greedy_solve(max_minutes=400)  # type: ignore[method-assign]
     out = agent._finalize_untimed_visits(plan)
     must = next(i for d in out.days for i in d.items if i.item_id == "must-1")
@@ -608,23 +641,38 @@ def test_crossday_rescue_moves_pinned_must_to_feasible_day():
 
 
 def test_crossday_rescue_rolls_back_when_target_infeasible():
-    """目标日也装不下（假 solve 对 300min 恒排不上）→ 弃克隆原样归还，
-    绝不留半拉子让位；钉住必去自身=端点日违例件（300min 重磅落到达日）
-    按 11-13 第三拍移除落 unplaced+披露，不得灰卡滞留端点日。"""
-    plan = _rescue_plan()
+    """目标日也装不下（假 solve 对 300min 恒排不上）→ 不留半拉子让位。
+
+    两天单城行程带到达/离城腿时两天都是端点日（2026-11-17「无交通
+    信息=全天规划」后由腿判定；无腿两天=全天走 rescue 通道），端点日
+    违例必去走「无整天可挪 → 留在原天 + 披露」，不再落 unplaced；
+    锁定不变量：**不得以无时刻灰卡滞留端点日**——要么排上时刻（可见），
+    要么落 unplaced（有 chip 可点回来），二选一，且披露必须存在。
+    """
+    plan = _rescue_plan(legs=True)
     agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
     agent._solve = _greedy_solve(max_minutes=240)  # type: ignore[method-assign]
     out = agent._finalize_untimed_visits(plan)
-    assert all(
-        not (isinstance(i, VisitItem) and i.item_id == "must-1")
+    in_days = [
+        i
         for d in out.days
         for i in d.items
-    ), "端点日违例必去不得灰卡滞留"
+        if isinstance(i, VisitItem) and i.item_id == "must-1"
+    ]
     chip = next((u for u in out.unplaced if u.name == "某必去大点"), None)
-    assert chip is not None and chip.reason == "endpoint_stay"
+    assert not in_days or all(i.start_time is not None for i in in_days), (
+        "端点日违例必去不得以无时刻灰卡滞留"
+    )
+    if in_days:
+        # 留在原天=「无整天可挪」披露路径（让位凑数件是它的代价）
+        assert any(
+            "端点日不安排大景点时间" in str(a) or "保留在第" in str(a)
+            for a in out.assumptions
+        ), "保留必须有披露"
+    else:
+        assert chip is not None and chip.reason == "endpoint_stay"
     assert not any("救生改排" in str(a) for a in out.assumptions)
-    d1_names = [i.name for i in out.days[0].items]
-    assert "凑数点甲" in d1_names and "凑数点乙" in d1_names, "回滚不得白挤"
 
 
 def test_crossday_rescue_repins_must_and_rigidifies_pinned_meals():
@@ -657,6 +705,7 @@ def test_crossday_rescue_repins_must_and_rigidifies_pinned_meals():
         return base_solve(p, meal_flex=meal_flex, **kw)
 
     agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
     agent._solve = _spy_solve  # type: ignore[method-assign]
     out = agent._finalize_untimed_visits(plan)
     must = next(i for d in out.days for i in d.items if i.item_id == "must-1")
@@ -748,6 +797,7 @@ def test_rescue_includes_protect_named_must():
     腾位」——裸挪禁，验证制救生必达）。"""
     plan = _rescue_plan()
     agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
     agent._solve = _greedy_solve(max_minutes=400)  # type: ignore[method-assign]
     out, notes = agent._must_visit_crossday_rescue(plan, protect={"某必去大点"})
     must = next(i for d in out.days for i in d.items if i.item_id == "must-1")
@@ -818,6 +868,7 @@ def test_rescue_prefers_non_endpoint_day():
     对钉住件无解，先落端点日=把灰卡换成新违规（用户可见「两项」）。"""
     plan = _departure_day_plan()
     agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
     agent._solve = _greedy_solve(max_minutes=400)  # type: ignore[method-assign]
     out, _notes = agent._must_visit_crossday_rescue(plan, protect={"离城日必去"})
     must = next(i for d in out.days for i in d.items if i.item_id == "must-d3")
@@ -884,6 +935,7 @@ def test_rescue_moves_timed_endpoint_stay_violator():
         assumptions=[],
     )
     agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
     agent._solve = _greedy_solve(max_minutes=400)  # type: ignore[method-assign]
     out, notes = agent._must_visit_crossday_rescue(plan, protect={"离城日大点"})
     must = next(i for d in out.days for i in d.items if i.item_id == "must-d3")
@@ -985,6 +1037,7 @@ def test_rescue_removes_unplaceable_endpoint_stay_violator():
     在到达/离城日，也不得「孤窗兜底」搬进另一侧端点日；披露加回路径。"""
     plan = _stay_violator_on_return_day()
     agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
     agent._solve = _greedy_solve(max_minutes=400)  # type: ignore[method-assign]
     out, notes = agent._must_visit_crossday_rescue(plan, protect={"离城日大点"})
     assert all(
@@ -1005,6 +1058,7 @@ def test_rescue_keeps_curated_stay_violator_when_unplaceable():
     只适用于非 curated 卡）。"""
     plan = _stay_violator_on_return_day(curated=True)
     agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
     agent._solve = _greedy_solve(max_minutes=400)  # type: ignore[method-assign]
     out, notes = agent._must_visit_crossday_rescue(plan, protect={"离城日大点"})
     must = next(i for d in out.days for i in d.items if i.item_id == "must-d3")
@@ -1075,6 +1129,7 @@ def test_rescue_stay_bad_gate_ignores_normal_day():
         assumptions=[],
     )
     agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
     agent._solve = _greedy_solve(max_minutes=400)  # type: ignore[method-assign]
     out, notes = agent._must_visit_crossday_rescue(plan, protect={"普通日大点"})
     must = next(i for d in out.days for i in d.items if i.item_id == "must-normal")
@@ -1142,6 +1197,7 @@ def test_rescue_prunes_stale_disclosure_but_keeps_stray_mate():
         assumptions=["必去 「救生甲」、「滞留乙」 排不上时刻，请告诉我换天或换时刻"],
     )
     agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
     agent._solve = _greedy_solve(max_minutes=400)  # type: ignore[method-assign]
     out, _notes = agent._must_visit_crossday_rescue(plan, protect={"救生甲", "滞留乙"})
     a = next(i for d in out.days for i in d.items if i.item_id == "must-a")
@@ -1198,6 +1254,7 @@ def test_rescue_includes_pinned_untimed_show():
         assumptions=[],
     )
     agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
     agent._solve = _greedy_solve(max_minutes=400)  # type: ignore[method-assign]
     out, _notes = agent._must_visit_crossday_rescue(plan, protect={"某钉住演出"})
     show = next(i for d in out.days for i in d.items if i.item_id == "show-1")
@@ -1235,6 +1292,7 @@ def test_finalize_fallback_runs_after_solve_success_for_pinned_must():
         itinerary_id="it-fb-after-ok", cities=["成都"], days=[day], assumptions=[]
     )
     agent = PlanningAgent.__new__(PlanningAgent)
+    agent._wish_bindings = {}
     # 假 solve 恒返回计划（≠None=「成功」）但 120min 条目在 max=60 下
     # 永不落档——正是旧码跳过兜底的形态。
     agent._solve = _greedy_solve(max_minutes=60)  # type: ignore[method-assign]

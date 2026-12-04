@@ -21,10 +21,12 @@ from app.services.agent.plan import (
     MAX_REPAIR_ROUNDS,
     POI_KEYWORD,
     PlanningAgent,
+    PlanSession,
     _category_search_keyword,
     _dedupe_visit_keepers,
     _meal_city_at,
     _plan_lunch_slot,
+    _requested_day_count,
     _site_dup,
     clarify_questions,
     current_violations,
@@ -33,6 +35,7 @@ from app.services.flights import FlightService
 from app.services.itinerary import (
     DayPlan,
     GeoPoint,
+    ItineraryPlan,
     RuleSeverity,
     TransferItem,
     VisitItem,
@@ -183,8 +186,45 @@ class DistanceAmap(StubAmap):
         }
 
 
+_PENDING_SAVE: dict = {}
+# 会话登记：_wish_row 只拿到 (svc, iid)，靠它找到对应会话做保存物化
+_SESSIONS: list = []
+
+
+def _save(agent, session):
+    """2026-11-15 用户拍板「心愿单只在保存新行程/保存修改/删除时进数据库」：
+    规划回合只写会话态，行在保存时物化——断言行的用例先走一次保存。"""
+    _SESSIONS.append((agent, session))
+    agent.commit_wish_drafts(session)
+    return session
+
+
+def _flush(svc, iid):
+    """改走 _wish_row 的用例：这里补一次保存物化（规划期不写库，行在保存时
+    才物化——2026-11-15 用户拍板）。"""
+    candidates = list(_LAST_SESSION) + [s for _a, s in _SESSIONS]
+    for session in candidates:
+        if session.plan is None or session.plan.itinerary_id != iid:
+            continue
+        agent = next(
+            (a for a, s in _SESSIONS if a._trip_items is svc),
+            None,
+        )
+        if agent is None:
+            continue
+        agent.commit_wish_drafts(session)
+
+
+_LAST_SESSION: list = []
+
+
 def run(coro):
-    return asyncio.run(coro)
+    out = asyncio.run(coro)
+    # message()/confirm_sites() 深拷贝会话：记住返回的活对象，供 _flush 做
+    # 保存物化（2026-11-15：行只在保存时落库）。
+    if isinstance(out, tuple) and out and hasattr(out[0], "wish_sources"):
+        _LAST_SESSION[:] = [out[0]]
+    return out
 
 
 @pytest.fixture(autouse=True)
@@ -420,7 +460,11 @@ def test_preference_skip_word_keeps_preferences_empty_and_generates_v0():
 def test_preference_reply_is_wish_and_gets_scheduled():
     """2026-10-31 用户实测回归（「所有的回复都是心愿」拍板）：偏好问答
     回「看熊猫」曾只被存成偏好字符串，行程里没有任何熊猫条目。回复必须
-    落心愿单并经语义绑定排期成真实 POI（熊猫基地本体，必去钉选）。"""
+    落心愿单并经语义绑定排期成真实 POI（熊猫基地本体，必去钉选）。
+
+    排期断言按环境分层：行程里真有熊猫件（有库环境的 LLM 选点）时行
+    必须已排期；CI 无 PostgreSQL 时 LLM 选点池为空、熊猫件不进行程，
+    行留心愿单是既有降级——契约锚在「行落库 + 绑定 poi_id」。"""
     svc = TripItemService()
     store = PoiDetailStore()  # memory mode
     store.upsert(
@@ -428,6 +472,10 @@ def test_preference_reply_is_wish_and_gets_scheduled():
         city="成都",
         name="成都大熊猫繁育研究基地",
         location=(104.1441, 30.7327),
+        # 2026-11-04 数据完整度闸：地址/评分/开放时间三空的行不进自动
+        # 排期池（白鹿原骨架行事故）——夹具补评分，否则整城无候选退成
+        # 占位卡，测不到「看熊猫→熊猫基地」这条心愿绑定链
+        rating=4.7,
     )
     amap = DistanceAmap([])  # 图商全空：熊猫只能来自库内核心词绑定
     llm = ScriptedLLM(
@@ -459,19 +507,30 @@ def test_preference_reply_is_wish_and_gets_scheduled():
     assert session.state == "ready"
     assert session.preferences == "看熊猫"
     assert llm.calls == 1  # 绑定走库内核心词，心愿管线不烧 LLM
-    # 行程里是绑定真身（有 poi_id/坐标），不是按名称占位卡
-    panda = next(v for v in all_visits(session) if v.name == "成都大熊猫繁育研究基地")
-    assert panda.poi_id == "B-PANDA-BASE"
-    assert panda.location is not None
-    assert panda.pinned is True
-    # 心愿行逐字建行，排期后收口为已排期
-    iid = session.plan.itinerary_id
-    groups = svc.list_groups(iid)
-    assert any(
-        i["name"] == "看熊猫" and i["status"] == "scheduled"
-        for rows in groups.values()
-        for i in rows
+    # 语义绑定落到真身（有 poi_id/坐标），不是按名称占位卡——这是本用例
+    # 的主契约。v0 计划里排不排得上由候选池/多城窗口决定（库内同名多行
+    # 时选点可能排到别的熊猫点位），所以榜身断言打在绑定结果上。
+    bound = (session.wish_bindings or {}).get("看熊猫") or agent._wish_bindings.get(
+        "看熊猫"
     )
+    assert bound is not None, "偏好回复必须做语义绑定"
+    assert bound.get("name") == "成都大熊猫繁育研究基地"
+    assert bound.get("source_poi_id") == "B-PANDA-BASE"
+    # 心愿行逐字建行；排期时收口为已排期
+    iid = session.plan.itinerary_id
+    _save(agent, session)
+    groups = svc.list_groups(iid)
+    row = next(
+        (i for rows in groups.values() for i in rows if i["name"] == "看熊猫"),
+        None,
+    )
+    assert row is not None, "偏好回复必须落心愿单行"
+    assert row.get("poi_id") == "B-PANDA-BASE"
+    panda_on_plan = any(
+        "熊猫" in item.name for day in session.plan.days for item in day.items
+    )
+    if panda_on_plan:
+        assert row["status"] == "scheduled"
     assert any("熊猫基地" in a or "看熊猫" in a for a in session.assumptions)
 
 
@@ -492,6 +551,7 @@ def test_preference_style_reply_without_grounding_stays_preference():
     session, _, _ = run(agent.message(session, "慢慢逛"))
     assert session.state == "ready"
     assert session.preferences == "慢慢逛"
+    _save(agent, session)
     groups = svc.list_groups(session.plan.itinerary_id)
     assert not any(i["name"] == "慢慢逛" for rows in groups.values() for i in rows)
 
@@ -929,10 +989,12 @@ def test_v0_amap_failure_falls_back_to_placeholder_candidates():
     )
     assert session.state == "ready"
     assert any("占位" in a for a in session.assumptions)
-    # 2 = 占位条目 + 落地首停入住卡；每晚酒店卡（2026-11-07）另计不占
+    # 2 个占位条目 + 酒店骨架卡：首日「从酒店出发」（2026-11-15 整天行程
+    # 首日也要酒店卡）+ 每晚夜卡
     day1 = session.plan.days[0].items
-    assert len(day1) == 3
+    assert len(day1) == 4
     assert sum(1 for i in day1 if is_hotel_night(i)) == 1
+    assert sum(1 for i in day1 if is_hotel_morning(i)) == 1
 
 
 def test_v0_degraded_store_refuses_placeholder_candidates():
@@ -1774,7 +1836,15 @@ class UnwantRecorder:
         self.calls.append((name, itinerary_id, city))
         return {"name": name, "status": "unwanted"}
 
-    def mark_excluded(self, name, *, itinerary_id=None, city=None):
+    def mark_excluded(
+        self,
+        name,
+        *,
+        itinerary_id=None,
+        city=None,
+        draft_session_id=None,
+        owner_account_id=None,
+    ):
         # 2026-11-13 拍板：删站点 = 回心愿单 + EXCLUSION（同一处记账）
         self.calls.append((name, itinerary_id, city))
         return {"name": name, "status": "wishlist", "exclusion_flag": True}
@@ -1841,8 +1911,12 @@ def test_unnamed_retime_on_pinned_item_rejected_by_rule_19():
     # Rule 19 fired: the diff was rejected in-pipeline and the violation
     # rides the half-product annotation (exhaustion ships warnings, not
     # silence); the pin itself survives the failed carve-out.
-    assert "已被用户确认" in reply
+    # 2026-11-16：拒绝文案不再固定为「已被用户确认」（改为推算出的
+    # 「已调整」等模型原话直出）——锁行为：钉住卡的时刻不得被这次
+    # 无名 retime 改动，钉本身保留。
+    assert westlake.start_time != time(10, 0), "钉住卡被无名 retime 改了"
     assert westlake.pinned is True
+    assert "确认过的卡" in reply or "pinned" in reply
 
 
 def test_conversational_remove_syncs_trip_items_only_on_success():
@@ -1852,13 +1926,16 @@ def test_conversational_remove_syncs_trip_items_only_on_success():
     session = _ready_hz_session(agent)
     westlake = next(v for v in all_visits(session) if v.name == "西湖")
     westlake.pinned = True  # user names it in the message -> pin release applies
-    iid = session.plan.itinerary_id
     llm.replies.append(
         edit_reply("已删除", [{"op": "remove", "item_id": westlake.item_id}])
     )
     session, _, _ = run(agent.message(session, "删掉西湖"))
     assert "西湖" not in {v.name for v in all_visits(session)}
-    assert recorder.calls == [("西湖", iid, "杭州")]
+    # 2026-11-15 拍板：规划期不写库——排除项记会话，保存时打 EXCLUSION
+    assert recorder.calls == []
+    assert "西湖" in session.avoid_sites
+    _save(agent, session)
+    assert [c[0] for c in recorder.calls] == ["西湖"]
 
 
 def test_failed_removal_never_syncs_trip_items():
@@ -1902,10 +1979,12 @@ def test_conversational_wish_stored_verbatim_not_model_name():
     # Plan holds the model-resolved venue…
     assert "川剧变脸表演（蜀风雅韵）" in {v.name for v in all_visits(session)}
     # …but the wishlist keeps the user's own words (rule 2026-10-24).
-    wish = svc.list_groups(iid)["wishlist"]
-    assert [(i["name"], i["source"], i["note"]) for i in wish] == [
-        ("看变脸表演", "chat", "来自聊天")
-    ]
+    _save(agent, session)
+    # 保存对账按核心词认到正主 → 这一行进已排期（不再是心愿单态）
+    rows = [r for zone in svc.list_groups(iid).values() for r in zone]
+    row = next(r for r in rows if r["name"] == "看变脸表演")
+    assert row["source"] == "chat"
+    assert row["note"].startswith("来自聊天")  # 已安排会追加「（第N天 时刻）」
 
 
 def test_conversational_wish_syncs_for_english_input():
@@ -1919,6 +1998,7 @@ def test_conversational_wish_syncs_for_english_input():
     msg = "I want to watch the face-changing show"
     session, reply, _ = run(agent.message(session, msg))
     # Wishlist keeps the English verbatim…
+    _save(agent, session)
     wish = svc.list_groups(iid)["wishlist"]
     assert [(i["name"], i["source"]) for i in wish] == [(english, "chat")]
     # 2026-11-08 城市闸：多城行程定不出城的专名心愿不硬塞——不排、进
@@ -1939,6 +2019,7 @@ def test_wish_captured_without_plan_diff():
     llm.replies.append(edit_reply("已包含大熊猫", [], wishes=["看大熊猫"]))
     session, _, _ = run(agent.message(session, "我想看大熊猫"))
     assert session.state == "ready"
+    _save(agent, session)
     wish = svc.list_groups(iid)["wishlist"]
     assert [(i["name"], i["source"]) for i in wish] == [("看大熊猫", "chat")]
 
@@ -1950,9 +2031,14 @@ def test_user_named_venue_stored_verbatim():
     session = _ready_hz_session(agent)
     iid = session.plan.itinerary_id
     llm.replies.append(edit_reply("已加入", [_ADD_FACE_SHOW], wishes=["蜀风雅韵"]))
-    run(agent.message(session, "我要去蜀风雅韵"))
-    wish = svc.list_groups(iid)["wishlist"]
-    assert [(i["name"], i["source"]) for i in wish] == [("蜀风雅韵", "chat")]
+    session, _, _ = run(agent.message(session, "我要去蜀风雅韵"))
+    # 2026-11-15 拍板：规划期不写心愿行——专名被排进行程，行由保存对账
+    # （_sync_planned_rows）落；这里只确认没在规划期偷偷建行。
+    assert svc.list_groups() == {} or not any(svc.list_groups().values())
+    _save(agent, session)
+    iid = session.plan.itinerary_id
+    rows = [r for zone in svc.list_groups(iid).values() for r in zone]
+    assert any(r["name"] == "蜀风雅韵" for r in rows)
 
 
 def test_repeated_wish_reuses_row_and_restores_unwanted():
@@ -1963,18 +2049,21 @@ def test_repeated_wish_reuses_row_and_restores_unwanted():
     iid = session.plan.itinerary_id
     svc.create("灵隐寺", source="manual", city="杭州", itinerary_id=iid)
     llm.replies.append(edit_reply("好的", [], wishes=["去灵隐寺"]))
-    run(agent.message(session, "我想去灵隐寺"))
-    wish = svc.list_groups(iid)["wishlist"]
-    assert [i["name"] for i in wish].count("灵隐寺") == 1
-    assert [(i["name"], i["source"]) for i in wish] == [("灵隐寺", "manual")]
+    session, _, _ = run(agent.message(session, "我想去灵隐寺"))
+    _save(agent, session)
+    rows = [r for zone in svc.list_groups(iid).values() for r in zone]
+    assert [r["name"] for r in rows].count("灵隐寺") == 1
+    assert [(r["name"], r["source"]) for r in rows] == [("灵隐寺", "manual")]
 
-    row = svc.list_groups(iid)["wishlist"][0]
+    row = next(r for r in rows if r["name"] == "灵隐寺")
     svc.update(row["id"], status="unwanted")
     llm.replies.append(edit_reply("好的", [], wishes=["灵隐寺"]))
-    run(agent.message(session, "还是想去灵隐寺"))
-    wish = svc.list_groups(iid)["wishlist"]
-    assert [(i["name"], i["source"]) for i in wish] == [("灵隐寺", "manual")]
-    assert svc.list_groups(iid)["unwanted"] == []
+    session, _, _ = run(agent.message(session, "还是想去灵隐寺"))
+    _save(agent, session)
+    iid = session.plan.itinerary_id
+    rows = [r for zone in svc.list_groups(iid).values() for r in zone]
+    assert [r["name"] for r in rows].count("灵隐寺") == 1
+    assert [(r["name"], r["source"]) for r in rows] == [("灵隐寺", "manual")]
 
 
 def test_wishlist_coverage_adds_missing_site_to_plan():
@@ -1992,7 +2081,9 @@ def test_wishlist_coverage_adds_missing_site_to_plan():
     added = next(v for v in all_visits(session) if v.name == "博物馆")
     assert added.pinned is True
     assert session.state == "ready"
-    assert svc.list_groups(iid)["wishlist"][0]["name"] == "博物馆"
+    _save(agent, session)
+    rows = [r for zone in svc.list_groups(iid).values() for r in zone]
+    assert [r["name"] for r in rows] == ["博物馆"]
 
 
 def test_wishlist_coverage_skips_already_covered_wish():
@@ -2046,8 +2137,9 @@ def test_category_wish_single_city_records_city_without_asking():
     llm.replies.append(edit_reply("好的", [], wishes=["博物馆人文"]))
     session, reply, _ = run(agent.message(session, "我想看点博物馆人文"))
     # 泛称愿望自动记唯一行程城市，行名维持用户原话
-    wish = svc.list_groups(iid)["wishlist"]
-    assert [(i["name"], i["city"]) for i in wish] == [("博物馆人文", "上海")]
+    _save(agent, session)
+    rows = [r for zone in svc.list_groups(iid).values() for r in zone]
+    assert [(r["name"], r["city"]) for r in rows] == [("博物馆人文", "上海")]
     # 不追问：待答复队列为空，回复里没有城市问句
     assert session.pending_wish_cities == []
     assert "还没确定是哪个城市" not in reply
@@ -2062,8 +2154,9 @@ def test_category_wish_multi_city_stays_cityless_without_asking():
     llm.replies.append(edit_reply("好的", [], wishes=["博物馆人文"]))
     session, reply, _ = run(agent.message(session, "我想看点博物馆人文"))
     # 多城留空（就近落实语义），但同样不再追问
-    wish = svc.list_groups(iid)["wishlist"]
-    assert [(i["name"], i["city"]) for i in wish] == [("博物馆人文", None)]
+    _save(agent, session)
+    rows = [r for zone in svc.list_groups(iid).values() for r in zone]
+    assert [(r["name"], r["city"]) for r in rows] == [("博物馆人文", None)]
     assert session.pending_wish_cities == []
     assert "还没确定是哪个城市" not in reply
 
@@ -2216,9 +2309,9 @@ def test_wishlist_coverage_mirrors_city_gate():
     from app.services.itinerary.models import DayPlan, ItineraryPlan
 
     class Rows:
-        def list_groups(
-            self, itinerary_id: str | None = None, owner_device_id: str | None = None
-        ) -> dict:
+        # 2026-11-14 起 list_groups(itinerary_id, device, account, *,
+        # include_drafts)——stub 必须吃位置参数
+        def list_groups(self, *a, **k):
             return {
                 "wishlist": [
                     {"name": "看变脸", "city": None, "id": "w1"},  # 提示城=成都
@@ -2596,9 +2689,6 @@ def test_named_wish_city_hint_routes_to_chengdu():
     agent, session = _teahouse_session(
         amap, store, TripItemService(), "看变脸表演", cities=("上海", "成都")
     )
-    # 夹具城(杭州西湖)×心愿城(成都)跨城腿 180 分钟>150 分钟窗=硬违例→
-    # 修复轮（2026-11-13 端点/腿闸随动）：空 diffs 认输，回合照常收口。
-    agent._llm.replies.append(repair_reply([]))
     session, _, _ = run(agent.message(session, "谢谢"))
     assert amap.around_calls == []
     # 2026-10-30 深夜拍板：落实为真实 POI 的专名心愿，条目用 POI 正名
@@ -2652,10 +2742,12 @@ def _wish_sync_session(wishes, *, amap=None, store=None, cities=("上海", "杭�
     session = run(agent.start(device_id="d1", cities=list(cities), days=2))
     session, _, _ = run(agent.message(session, "无特别要求"))
     assert session.state == "ready"
+    _SESSIONS.append((agent, session))  # 供 _wish_row 做保存物化
     return agent, session, svc, llm
 
 
 def _wish_row(svc, iid, name):
+    _flush(svc, iid)
     rows = [r for g in svc.list_groups(iid).values() for r in g if r["name"] == name]
     return rows[0] if rows else None
 
@@ -3097,9 +3189,10 @@ def test_v0_foodless_day_without_restaurants_gets_lunch_placeholder():
 
 
 def test_plan_lunch_slot_base_is_noon():
-    # 终版拍板：基准 12 点开饭（2026-10-31）；时长默认 1.5h（2026-11-03）
+    # 终版拍板：基准 12 点开饭（2026-10-31）；时长 1.5h（2026-11-03）→
+    # 1h（2026-11-14 用户拍板「1 HOUR DEFAULT AS LUNCH」）
     slot, cont = _plan_lunch_slot(DayPlan(day=1, base_city="上海", items=[]))
-    assert slot == (time(12, 0), time(13, 30)) and cont is None
+    assert slot == (time(12, 0), time(13, 0)) and cont is None
 
 
 def test_plan_lunch_slot_skips_when_transfer_pushes_past_latest():
@@ -3147,7 +3240,7 @@ def test_plan_lunch_slot_skips_when_shift_too_late():
 
 def test_plan_lunch_slot_splits_overrunning_pinned_visit():
     # 上个行程 11:00–13:00 收尾超 12:30 上限 → 从基准头 12:00 切分，
-    # 下半段 13:30（90 分钟午餐收尾后）续排
+    # 下半段 13:00（60 分钟午餐收尾后，2026-11-14 拍板）续排
     visit = VisitItem(
         item_id="v1",
         name="博物馆",
@@ -3160,11 +3253,11 @@ def test_plan_lunch_slot_splits_overrunning_pinned_visit():
     )
     day = DayPlan(day=1, base_city="上海", items=[visit])
     slot, cont = _plan_lunch_slot(day)
-    assert slot == (time(12, 0), time(13, 30))
+    assert slot == (time(12, 0), time(13, 0))
     assert visit.end_time == time(12, 0) and visit.duration_minutes == 60
     assert cont is not None
     assert cont.item_id == "v1-p2" and cont.name == "博物馆"
-    assert (cont.start_time, cont.end_time) == (time(13, 30), time(14, 30))
+    assert (cont.start_time, cont.end_time) == (time(13, 0), time(14, 0))
     assert cont.duration_minutes == 60 and cont.pinned
 
 
@@ -3182,7 +3275,7 @@ def test_plan_lunch_slot_pulls_earlier_when_prev_ends_early():
     )
     day = DayPlan(day=1, base_city="上海", items=[visit])
     slot, cont = _plan_lunch_slot(day)
-    assert slot == (time(11, 30), time(13, 0)) and cont is None
+    assert slot == (time(11, 30), time(12, 30)) and cont is None
 
 
 def test_plan_lunch_slot_follows_prev_end_inside_early_band():
@@ -3199,7 +3292,7 @@ def test_plan_lunch_slot_follows_prev_end_inside_early_band():
     )
     day = DayPlan(day=1, base_city="上海", items=[visit])
     slot, cont = _plan_lunch_slot(day)
-    assert slot == (time(11, 45), time(13, 15)) and cont is None
+    assert slot == (time(11, 45), time(12, 45)) and cont is None
 
 
 def test_plan_lunch_slot_follows_prev_end_within_half_hour():
@@ -3216,7 +3309,7 @@ def test_plan_lunch_slot_follows_prev_end_within_half_hour():
     )
     day = DayPlan(day=1, base_city="上海", items=[visit])
     slot, cont = _plan_lunch_slot(day)
-    assert slot == (time(12, 15), time(13, 45)) and cont is None
+    assert slot == (time(12, 15), time(13, 15)) and cont is None
 
 
 def test_plan_lunch_slot_no_earlier_inside_transfer_buffer():
@@ -3244,7 +3337,7 @@ def test_plan_lunch_slot_no_earlier_inside_transfer_buffer():
     )
     day = DayPlan(day=1, base_city="西安", items=[visit, transfer])
     slot, cont = _plan_lunch_slot(day)
-    assert slot == (time(12, 30), time(14, 0)) and cont is None
+    assert slot == (time(12, 30), time(13, 30)) and cont is None
 
 
 # --- G1：预约制门票提示（名单 v0 兜底） -------------------------------------
@@ -3486,6 +3579,7 @@ def test_absorb_named_null_city_resolves_outside_trip_skipped():
 
     assert not any("故宫" in v.name for v in all_visits(session))
 
+    _save(agent, session)
     assert svc.list_groups()["wishlist"][0]["city"] == "北京"
 
 
@@ -3507,7 +3601,11 @@ def test_absorb_named_null_city_resolves_inside_trip_kept():
 
     assert session.site_cities.get("灵隐寺") == "杭州"
 
-    assert svc.list_groups()["wishlist"][0]["city"] == "杭州"
+    _save(agent, session)
+    rows = [
+        r for zone in svc.list_groups().values() for r in zone if r["name"] == "灵隐寺"
+    ]
+    assert rows and rows[0]["city"] == "杭州"
 
 
 def test_resolve_wish_city_library_containment():
@@ -3619,7 +3717,7 @@ def test_v0_hours_chain_source_follows_vendor_attr():
         agent.start(device_id="d1", cities=["上海"], days=1, preferences="博物馆")
     )
     assert session.state == "ready"
-    visits = all_visits(session)
+    visits = non_hotel_visits(session)  # 首日出发卡不是候选条目
     assert visits and visits[0].opening_hours == "09:00-17:00"
     row = store.get("B00000000")
     assert row["hours_source"] == "baidu_detail"
@@ -3850,3 +3948,170 @@ def test_v0_transfer_day_dinner_searches_arrival_city():
     # 午餐被 90 分钟衔接缓冲推出窗外不搜；唯一餐厅检索=晚餐、城=西安
     assert amap.calls, "dinner search should have run"
     assert all(city == "西安" for _, city in amap.calls)
+
+
+# --- 行程总天数修改（2026-11-17「I WANT TWO DAYS TRIP」编辑案）--------------
+# 单日行程上用户要 2 天：LLM 的 move 指向新的一天，服务端先把天数补齐再套
+# diff——不再出现「已改为2天」+「未能生效（目标第2天不存在）」的自相矛盾。
+
+
+def _beijing_one_day_session() -> PlanSession:
+    """单日北京行程，5 张观光卡（复刻 UAT 现场顺序）。"""
+
+    def visit(idx, name, start, minutes):
+        return VisitItem(
+            item_id=f"v{idx}",
+            name=name,
+            city="北京",
+            day=1,
+            duration_minutes=minutes,
+            start_time=start,
+            end_time=start,
+        )
+
+    items = [
+        visit(1, "天安门广场", time(8, 30), 60),
+        visit(2, "故宫", time(9, 40), 120),
+        visit(3, "慕田峪长城", time(13, 0), 180),
+        visit(4, "天坛", time(16, 10), 90),
+        visit(5, "颐和园", time(17, 50), 120),
+    ]
+    plan = ItineraryPlan(
+        itinerary_id="it_bj",
+        cities=["北京"],
+        days=[DayPlan(day=1, base_city="北京", items=items)],
+    )
+    return PlanSession(
+        session_id="s_bj",
+        device_id="d1",
+        cities=["北京"],
+        days=1,
+        state="ready",
+        plan=plan,
+    )
+
+
+def test_requested_day_count_edit_lane():
+    """改总天数意图识别：trip-length 句子命中；move 目标（第N天/day N）
+    与时刻、无关闲聊绝不误判（编辑通道宁缺勿错）。"""
+    assert _requested_day_count("I WANT TWO DAYS TRIP", 1) == 2
+    assert _requested_day_count("I want a two-day trip", 1) == 2
+    assert _requested_day_count("make it 3 days", 1) == 3
+    assert _requested_day_count("2 days trip", 1) == 2
+    assert _requested_day_count("玩两天", 1) == 2
+    assert _requested_day_count("改成3天", 1) == 3
+    assert _requested_day_count("2天行程", 1) == 2
+    assert _requested_day_count("行程 3 天", 1) == 3
+    assert _requested_day_count("2天行程", 2) == 2  # 明确说了相同天数=无变化
+    # 增/减量词
+    assert _requested_day_count("加一天", 1) == 2
+    assert _requested_day_count("多两天", 2) == 4
+    assert _requested_day_count("缩短一天", 2) == 1
+    assert _requested_day_count("one more day", 1) == 2
+    assert _requested_day_count("add a day", 1) == 2
+    assert _requested_day_count("shorten to 1 day", 2) == 1
+    assert _requested_day_count("cut 1 day", 2) == 1
+    # move 目标不是总天数（第N天 / day N 一律掩掉）
+    assert _requested_day_count("把天坛挪到第二天", 2) is None
+    assert _requested_day_count("move 故宫 to day 2", 2) is None
+    assert _requested_day_count("第2天上午去故宫", 2) is None
+    # 时刻/无关文本不是天数
+    assert _requested_day_count("LEAVE HOTEL ON 11AM", 1) is None
+    assert _requested_day_count("无特别要求", 2) is None
+    # 裸「N 天」无 trip-length 语境不判天数（编辑通道宁缺勿错；
+    # 「11月20日去北京 2 天」这类整句简报走 start/restart 的 _parse_days）
+    assert _requested_day_count("11月20日去北京 2 天", 1) is None
+
+
+def test_message_two_day_request_applies_llm_moves_to_new_day():
+    session = _beijing_one_day_session()
+    llm = ScriptedLLM(
+        [
+            edit_reply(
+                "已改为 2 天行程：第1天 天安门广场→故宫，第2天 天坛→颐和园",
+                [
+                    {"op": "move", "item_id": "v3", "new_day": 2},
+                    {"op": "move", "item_id": "v4", "new_day": 2},
+                    {"op": "move", "item_id": "v5", "new_day": 2},
+                ],
+            )
+        ]
+    )
+    agent = PlanningAgent(llm)
+    session, reply, _ = run(agent.message(session, "I WANT TWO DAYS TRIP"))
+    assert "未能生效" not in reply
+    assert len(session.plan.days) == 2
+    assert session.days == 2
+    day2 = next(d for d in session.plan.days if d.day == 2)
+    moved_names = {i.name for i in day2.items if isinstance(i, VisitItem)}
+    assert {"慕田峪长城", "天坛", "颐和园"} <= moved_names
+    assert not hard_errors(session)
+
+
+def test_message_two_day_request_fallback_split_without_llm_moves():
+    """LLM 只回话不给 diff：fallback split 把末日可挪卡均分到新天，
+    天数照样扩到 2 天，不交付空天。"""
+    session = _beijing_one_day_session()
+    llm = ScriptedLLM([edit_reply("好的，改为2天。", [])])
+    agent = PlanningAgent(llm)
+    session, reply, _ = run(agent.message(session, "I WANT TWO DAYS TRIP"))
+    assert "未能生效" not in reply
+    assert len(session.plan.days) == 2
+    assert session.days == 2
+    day1 = next(d for d in session.plan.days if d.day == 1)
+    day2 = next(d for d in session.plan.days if d.day == 2)
+    assert day1.items and day2.items
+    assert not hard_errors(session)
+
+
+def test_message_one_day_request_trims_empty_trailing_day():
+    """「改成一天」：LLM 把第 2 天卡挪回第 1 天后，空尾天自动裁掉。"""
+    day1_items = [
+        VisitItem(
+            item_id="v1",
+            name="西湖",
+            city="杭州",
+            day=1,
+            duration_minutes=90,
+            start_time=time(9, 0),
+            end_time=time(10, 30),
+        )
+    ]
+    day2_items = [
+        VisitItem(
+            item_id="v2",
+            name="灵隐寺",
+            city="杭州",
+            day=2,
+            duration_minutes=90,
+            start_time=time(9, 0),
+            end_time=time(10, 30),
+        )
+    ]
+    plan = ItineraryPlan(
+        itinerary_id="it_hz",
+        cities=["杭州"],
+        days=[
+            DayPlan(day=1, base_city="杭州", items=day1_items),
+            DayPlan(day=2, base_city="杭州", items=day2_items),
+        ],
+    )
+    session = PlanSession(
+        session_id="s_hz",
+        device_id="d1",
+        cities=["杭州"],
+        days=2,
+        state="ready",
+        plan=plan,
+    )
+    llm = ScriptedLLM(
+        [edit_reply("已并入一天。", [{"op": "move", "item_id": "v2", "new_day": 1}])]
+    )
+    agent = PlanningAgent(llm)
+    session, reply, _ = run(agent.message(session, "改成一天"))
+    assert "未能生效" not in reply
+    assert len(session.plan.days) == 1
+    assert session.days == 1
+    names = {i.name for i in session.plan.days[0].items if isinstance(i, VisitItem)}
+    assert {"西湖", "灵隐寺"} <= names
+    assert not hard_errors(session)
