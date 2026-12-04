@@ -190,6 +190,100 @@ def test_existing_return_chain_blocks_hotel_gap_leg():
     assert plan.days[0].items[0].next_leg_hotel_missing is True  # 晨卡①口径照旧
 
 
+def test_hotel_leg_still_missing_after_returning_to_city():
+    """远郊回城后在城里吃晚饭（晚饭锚在回城渲染卡上）：回酒店这段仍要挂上限腿。
+
+    D1 北京真实形状：圆明园 → 🚌 回城（打车回市区）→ 晚饭 → 夜卡。
+    回城链起自圆明园，不等于「人已到酒店」——最后一段照旧缺，要上限口径。
+    """
+    mt = _v("mt", "慕田峪长城", time(10, 8), time(13, 8), loc=(116.5598, 40.4267))
+    # 真回城链（班次档案）挂在慕田峪卡上，回城卡紧随其后
+    mt.access_mode = "shuttle"
+    mt.access_boarding = GeoPoint(lon=116.3982, lat=39.8988)
+    mt.access_service_minutes = 90
+    mt.access_wait_minutes = 10
+    mt.access_last_mile_minutes = 8
+    mt.access_ride_minutes = 90
+    mt.access_return_times = ["14:30", "15:30", "16:30"]
+    mt.access_service_name = "前门旅游专线"
+    mt.access_boarding_stop = "前门大街北口"
+    mt.access_alight_stop = "慕田峪长城 P1"
+    back = VisitItem(
+        item_id="access-return-d1",
+        name="🚌 回城（打车回市区）",
+        category="transfer",
+        city="北京",
+        day=1,
+        start_time=time(15, 30),
+        end_time=time(16, 30),
+    )
+    dinner = VisitItem(
+        item_id="food-dinner-ph-d1",
+        name="晚饭（自由安排）",
+        category="food",
+        city="北京",
+        day=1,
+        duration_minutes=90,
+        anchor_from_prev=True,
+        start_time=time(19, 0),
+        end_time=time(20, 30),
+    )
+    plan = _plan([_morning(), mt, back, dinner, _night()])
+    annotate_legs(plan)
+    # 回城链真的在场（起自慕田峪），回城卡是它的渲染件
+    assert (mt.next_leg_detail or {}).get("direction") == "return"
+    assert dinner.next_leg_hotel_missing is True
+    assert dinner.next_leg_minutes == 60
+    assert (dinner.next_leg_detail or {}).get("to_hotel") is True
+
+
+def test_coordless_last_placeholder_still_gets_hotel_leg():
+    """末站是无坐标占位餐卡（D7 上海落地午饭）：回酒店腿照样挂上限口径。
+
+    回酒店腿终点本就是未知酒店、前端不依赖坐标（高德路线页自填终点），
+    不能因为末站算不出坐标就让这最后一段整段消失。
+    """
+    lunch = VisitItem(
+        item_id="food-lunch-ph-d1",
+        name="午饭（自由安排）",
+        category="food",
+        city="北京",
+        day=1,
+        duration_minutes=60,
+        start_time=time(12, 0),
+        end_time=time(13, 0),
+    )
+    plan = _plan([_morning(), lunch, _night()])
+    annotate_legs(plan)
+    assert lunch.next_leg_hotel_missing is True
+    assert lunch.next_leg_minutes == 60
+    assert (lunch.next_leg_detail or {}).get("to_hotel") is True
+
+
+def test_cross_city_tail_gets_no_hotel_leg_on_origin_city_card():
+    """落地日尾段（午饭还在上一座城、随后换乘）：「回酒店」由换乘卡负责。
+
+    D7 上海真实形状：西安午饭 12:00 → 17:00 换乘飞上海 → 夜卡 21:00。
+    把上限腿挂在西安的午饭卡上等于说「从西安午饭打车回上海酒店」，是错的。
+    """
+    lunch = VisitItem(
+        item_id="food-lunch-ph-d1",
+        name="午饭（自由安排）",
+        category="food",
+        city="北京",
+        day=1,
+        duration_minutes=60,
+        start_time=time(12, 0),
+        end_time=time(13, 0),
+    )
+    night = _night()
+    night.city = "上海"
+    plan = _plan([_morning(), lunch, night])
+    annotate_legs(plan)
+    assert lunch.next_leg_hotel_missing is False
+    assert lunch.next_leg_minutes is None
+
+
 def test_gap_leg_is_idempotent():
     """annotate 重复跑：上限腿重推导，不叠加、不残留（_clear_leg 幂等）。"""
     plan = _plan(

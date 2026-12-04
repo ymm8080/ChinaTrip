@@ -1781,7 +1781,7 @@ def _attach_hotel_gap_legs(plan: ItineraryPlan) -> None:
             if nxt_ok:
                 _hotel_gap_leg_fields(item, to_hotel=False)
             break  # 每天最多一张晨卡
-        # ② 回酒店腿：夜卡无真坐标 → 当天最后一张带坐标的真实停靠卡挂上限腿。
+        # ② 回酒店腿：夜卡无真坐标（或夜卡缺坐标）→ 当天最后一张停靠卡挂上限腿。
         night = None
         for item in day.items:
             if (
@@ -1792,11 +1792,6 @@ def _attach_hotel_gap_legs(plan: ItineraryPlan) -> None:
                 break
         if night is None or night.location is not None:
             continue  # 无夜卡（离境日等）没有「回酒店」；酒店已验证=真测算照旧
-        if any(
-            _has_return_chain(i) for i in day.items if isinstance(i, VisitItem)
-        ):
-            continue  # 当天已有真实回城链（班次/远郊打车回城）：回程已安排，
-            # 不再往同址占位卡上叠「回酒店」上限腿（慕田峪 test_leg_fares 回归）
         last: VisitItem | None = None
         for item in day.items:
             if not isinstance(item, VisitItem) or item.start_time is None:
@@ -1807,15 +1802,45 @@ def _attach_hotel_gap_legs(plan: ItineraryPlan) -> None:
                 continue
             if getattr(item, "category", "") == "transfer":
                 continue  # 桥卡/回城卡/去程卡是渲染件，不是停靠点
-            if _point(item) is None:
-                continue
+            # 没坐标的占位餐卡也作锚点：回酒店腿的终点本来就是未知酒店，
+            # 前端上限分支不用坐标（高德路线页自填终点），不能因为它算不出
+            # 坐标就让这最后一段整段消失（2026-12-04 D7 上海午饭后无腿案）。
             last = item
         if last is None:
+            continue
+        # 末站在另一座城（D7 上海落地日：午饭还在西安、随后换乘卡飞上海）：
+        # 「回酒店」是落地后的那段，由换乘卡负责，不能挂在西安的午饭卡上。
+        if (
+            night.city
+            and getattr(last, "city", None)
+            and str(last.city) != str(night.city)
+        ):
             continue
         if _has_return_chain(last) or last.next_leg_mode == "access":
             continue  # 真回城链/班次链在场：那是档案数据，不覆盖
         if last.distance_to_next_km is not None:
             continue  # 已有到真实下一站（带坐标卡）的腿：那条腿负责
+        # 回城链若就起自「最后一站」同一地点（人还站在那儿，如全天在慕田峪、
+        # 晚饭锚在景区），这最后一段已由链负责，不叠上限腿（test_leg_fares
+        # 回归口径）。链起自别处、且中间已有回城卡（远郊回城后又在城里吃
+        # 晚饭，D1 北京真实形状）→ 回酒店这最后一段仍缺，照挂上限腿。
+        idx_last = day.items.index(last)
+        chain_idx = None
+        for j in range(idx_last - 1, -1, -1):
+            prev_item = day.items[j]
+            if isinstance(prev_item, VisitItem) and _has_return_chain(prev_item):
+                chain_idx = j
+                break
+        if chain_idx is not None:
+            chain_item = day.items[chain_idx]
+            # 链挂在回城渲染卡上（或链与末站之间已有回城卡）=回城已经走完，
+            # 人回到城里，回酒店这最后一段仍缺 → 照挂上限腿。
+            returned = getattr(chain_item, "category", "") == "transfer" or any(
+                isinstance(x, VisitItem) and getattr(x, "category", "") == "transfer"
+                for x in day.items[chain_idx + 1 : idx_last]
+            )
+            if not returned:
+                continue
         _hotel_gap_leg_fields(last, to_hotel=True)
 
 
