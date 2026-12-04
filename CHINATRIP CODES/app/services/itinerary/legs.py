@@ -32,6 +32,7 @@ from app.services.itinerary.models import (
     VisitItem,
 )
 from app.services.itinerary.rules import (
+    HOTEL_MISSING_LEG_MINUTES,
     MORNING_RUSH_EXTRA_MINUTES,
     SAME_VENUE_KM,
     SCHEDULED_ACCESS_MODES,
@@ -603,6 +604,18 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
         # 2026-11-16 用户拍板「网页正确显示时间和成本预估」：腿的时间用后端
         # 统一口径（含景区专线接驳链），成本按城市价目表估；前端只展示。
         city = a.city or b.city or ""
+
+        # Same-venue exemption (2026-11-14 用户拍板 ‘街区+同址宴‘）：
+        # 两可计项目坐标均存在且直线距离≤SAME_VENUE_KM（0.5km），免接驳链，
+        # 按直线距离 walk 模式，不记行（如长安十二时辰主题街区↔唐宴约0.1km）。
+        if a.location is not None and b.location is not None:
+            if km <= SAME_VENUE_KM:
+                a.next_leg_mode = "walk"
+                a.next_leg_minutes = max(1, round(km * TRAVEL_MIN_PER_KM))
+                a.next_leg_cost_cny = 0
+                # distance_to_next_km already set above at line 600
+                continue
+
         br = access_breakdown(a, b)
         if br is not None:
             a.next_leg_mode = "access"
@@ -1722,7 +1735,8 @@ def attach_outbound_taxi_cards(plan: ItineraryPlan) -> ItineraryPlan:
 #: 假公里数假费用；前端统一腿行照常渲染、点击照常进高德（起点=我的位置，
 #: 不依赖酒店坐标）。酒店验证后有真坐标，annotate 每轮全量重算即恢复
 #: 真实测算。
-HOTEL_MISSING_LEG_MINUTES = 60
+#: （常量本体在 rules.HOTEL_MISSING_LEG_MINUTES，排期与展示同口径；
+#: 此处再导出保持 legs.HOTEL_MISSING_LEG_MINUTES 读法。）
 
 
 def _hotel_gap_leg_fields(item: VisitItem, *, to_hotel: bool) -> None:
