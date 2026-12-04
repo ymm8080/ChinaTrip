@@ -690,7 +690,7 @@ async def get_itinerary_detail(
         days = (
             session.query(ItineraryDay)
             .filter(
-                ItineraryDay.itinerary_id == uid, ItineraryDay.snapshot_id.is_(None)
+                ItineraryDay.itinerary_id == uid
             )
             .order_by(ItineraryDay.day)
             .all()
@@ -698,7 +698,7 @@ async def get_itinerary_detail(
         items = (
             session.query(ItineraryItem)
             .filter(
-                ItineraryItem.itinerary_id == uid, ItineraryItem.snapshot_id.is_(None)
+                ItineraryItem.itinerary_id == uid
             )
             .order_by(ItineraryItem.day, ItineraryItem.position)
             .all()

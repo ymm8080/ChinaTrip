@@ -19,7 +19,7 @@ from datetime import time as dtime
 
 from fastapi.testclient import TestClient
 
-from app.api.plan import _resync_engine_shuttle_timetable, get_plan_sessions
+from app.api.plan import _resync_engine_shuttle_timetable, _save_session, get_plan_sessions
 from app.services.itinerary import VisitItem
 from tests.test_plan_api import (
     DEVICE_HEADERS,
@@ -92,6 +92,35 @@ def test_resync_snaps_drifted_card_and_day_agrees():
         assert notes2 == []
         after = {i.item_id: _times(i) for i in session.plan.days[0].items}
         assert before == after
+    finally:
+        access_services.configure_store(None)
+
+
+def test_save_session_persists_real_930_98min_arrival():
+    """it-d5ce80e6bc4d Day1 落库口：09:30 车 + 90 车上 + 8 落客=11:08，
+    不能把慕田峪开游/到站钉在 10:38。"""
+    access_services = _engine_mutianyu_store()
+    try:
+        _app, session = _unit_session()
+        session.plan.itinerary_id = "it-d5ce80e6bc4d"
+        _out, _mt, _morning = _drift_like_live(session)
+        _out.start_time = dtime(9, 0)
+        _out.end_time = dtime(10, 38)
+        _mt.start_time = dtime(10, 38)
+
+        class _Store:
+            saved = None
+
+            def save(self, value):
+                self.saved = value
+
+        store = _Store()
+        _save_session(object(), store, session)
+
+        items = {i.item_id: i for i in session.plan.days[0].items}
+        assert _times(items["access-out-mt"]) == ((9, 30), (11, 8))
+        assert _times(items["mt"])[0] == (11, 8)
+        assert store.saved is session
     finally:
         access_services.configure_store(None)
 

@@ -177,6 +177,42 @@ def _is_morning_hotel(item: VisitItem) -> bool:
     return str(getattr(item, "item_id", "") or "").startswith("hotel-morning")
 
 
+#: 酒店信息缺失时晨卡出发腿 / 回酒店腿的上限分钟（与 legs.
+#: HOTEL_MISSING_LEG_MINUTES 同口径：无真坐标不报假公里/假车程，按「最多
+#: 约 1 小时」上限估算，且排期也要留出这一小时）。
+HOTEL_MISSING_LEG_MINUTES = 60
+
+
+def morning_hotel_missing_gap(
+    items: list[VisitItem], morning: VisitItem | None
+) -> int | None:
+    """晨卡酒店信息缺失时的出发腿分钟；不适用返回 None。
+
+    对齐 legs._attach_hotel_gap_legs 晨卡条件：hotel-morning 无真坐标、
+    未挂班次链（next_leg_mode != "access"）、当天存在同城带坐标的下一
+    站（渲染件不计）。命中返回 HOTEL_MISSING_LEG_MINUTES。"""
+    if morning is None or not _is_morning_hotel(morning):
+        return None
+    if morning.location is not None:
+        return None  # 酒店已验证：真坐标真测算，不按上限腿
+    if getattr(morning, "next_leg_mode", None) == "access":
+        return None  # 已挂班次链：真实测算在场
+    city = getattr(morning, "city", None)
+    for cand in items:
+        if cand is morning or not isinstance(cand, VisitItem):
+            continue
+        if cand.start_time is None:
+            continue
+        if (getattr(cand, "category", "") or "") == "transfer":
+            continue  # 桥卡/去程卡是渲染件，不是落脚点
+        if getattr(cand, "city", None) != city:
+            continue
+        if cand.location is None and getattr(cand, "anchor_location", None) is None:
+            continue
+        return HOTEL_MISSING_LEG_MINUTES
+    return None
+
+
 def _hhmm_minutes(text: str | None) -> int | None:
     """'09:30' → 570；脏值返回 None。"""
     raw = str(text or "").strip().replace("：", ":")

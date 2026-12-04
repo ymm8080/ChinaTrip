@@ -406,7 +406,7 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
       必去/餐/酒店可顺延到 23:00 硬顶，再超=整日回滚。
     * 改动后夜卡按「末件尾+30」重贴（_clamp_chain_gaps 同口径）。
     幂等：间隔已合法即零动作。"""
-    from ...itinerary.rules import travel_gap_needed
+    from ...itinerary.rules import morning_hotel_missing_gap, travel_gap_needed
 
     notes: list[str] = []
     day_end_soft = 21 * 60 + 30
@@ -424,6 +424,11 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
         dropped: list = []
         moved: list[str] = []
         aborted = False
+        # 酒店信息缺失晨卡出发腿（legs._attach_hotel_gap_legs 同口径）：
+        # 晨卡无真坐标、未挂班次链 → 出发腿按「最多约 1 小时」上限计入
+        # 排期——首站不得早于「离店时刻 + 该上限分钟」，不能显示 1 小时
+        # 车程却仍排在离店 +0。pending 跨过无坐标渲染卡，到首个真落点生效。
+        pending_morning_missing: tuple[VisitItem, int] | None = None
 
         def _revert() -> None:
             for it in timed:
@@ -450,6 +455,14 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                 _g = travel_gap_needed(last_real, cur)
                 if _g:
                     required = max(required, _end_hhmm_of(last_real) + int(_g))
+            if pending_morning_missing is not None and (
+                cur.location is not None
+                or getattr(cur, "anchor_location", None) is not None
+            ):
+                _pm_morning, _pm_gap = pending_morning_missing
+                # 离店时刻 + 1h 上限车程 → 首站不早于此（8:30 + 60 = 9:30）
+                required = max(required, _hhmm_of(_pm_morning) + int(_pm_gap))
+                pending_morning_missing = None
             if _hhmm_of(cur) < required:
                 if (
                     cur.pinned
@@ -458,8 +471,23 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                 ) or getattr(cur, "fixed_sessions", None):
                     aborted = True  # 钉/场次锚不挪——整日回滚，交校验点名
                     break
-                _set_hhmm(cur, required, dur)
-                moved.append(str(cur.name or cur.item_id))
+                show_sessions = _show_session_anchor_starts(cur)
+                if show_sessions:
+                    # 演出场次锚（R?-演出真场次不让位）：演出必须落真场次点
+                    # ——场次信息在场（opening_hours「约11:00/14:00/17:00」/
+                    # 以当日公告为准）时，车程顺延不得把演出顶到非场次时刻
+                    # （实录《秦俑情》11/14/17 被顺延到 16:24）。改吸附到
+                    # >=required 的下一个真场次；无可行场次=整日回滚保留原
+                    # 场次点，交校验器诚实点名车程冲突，不制造更差的时刻表。
+                    snap = next((s for s in show_sessions if s >= required), None)
+                    if snap is None or snap + dur > day_end_hard:
+                        aborted = True
+                        break
+                    _set_hhmm(cur, snap, dur)
+                    moved.append(str(cur.name or cur.item_id))
+                else:
+                    _set_hhmm(cur, required, dur)
+                    moved.append(str(cur.name or cur.item_id))
             end = _hhmm_of(cur) + dur
             orig_start = orig[id(cur)][0].hour * 60 + orig[id(cur)][0].minute
             if end > day_end_soft and _hhmm_of(cur) != orig_start:
@@ -484,6 +512,9 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                 last_real = cur
             else:
                 last_real = None
+            # 当前卡是酒店信息缺失的晨卡 → 为后续首个真落点挂上 1h 上限腿
+            _pm = morning_hotel_missing_gap(day.items, cur)
+            pending_morning_missing = (cur, _pm) if _pm is not None else pending_morning_missing
             any_prev_end = max(any_prev_end, end)
         if aborted:
             _revert()
@@ -513,6 +544,29 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
 
 def _is_night_card(item) -> bool:
     return str(getattr(item, "item_id", "") or "").startswith("hotel-night")
+
+
+def _show_session_anchor_starts(item) -> list[int]:
+    """演出场次锚分钟表（唯一真值源 itinerary.solver.effective_show_sessions）：
+
+    演出条目（best_visit_time=show 或 category=entertainment，与 solver._is_show
+    同口径）且带真场次（opening_hours「约11:00/14:00/17:00」/「xx:xx场」）或
+    「以当日公告/现场为准」回落默认晚场 → 当日场次起点升序表；用户自钉
+    （pinned）不参与（铁律 19 由上方钉住分支管）；非演出/无场次回 []。
+
+    车程顺延（enforce_travel_gaps）据此把演出吸附回真场次点，不得把演出顶到
+    非场次时刻。
+    """
+    if getattr(item, "pinned", False):
+        return []
+    from ...itinerary.solver import _is_show, effective_show_sessions
+
+    if not _is_show(item):
+        return []
+    return effective_show_sessions(
+        getattr(item, "best_visit_time", None),
+        getattr(item, "opening_hours", None),
+    )
 
 
 def _apply_flag_anchors(days, snapshot: "FactSnapshot") -> None:
