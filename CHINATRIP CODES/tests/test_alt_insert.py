@@ -168,13 +168,17 @@ def test_insert_alt_guard_chain():
     )
     assert resp.status_code == 422
     assert resp.json() == {"detail": "day_not_found"}
+    # 落点锚放宽（2026-12-03 与 /move 同口径）：认不出的 after_item_id 不再
+    # 422 打断插入——降级为「当天日首」照做，插入本身不被拦。
     resp = client.post(
         f"/api/v1/plan/{sid}/items/{host}/insert-alt",
         json={"name": "灵隐寺", "day": 2, "after_item_id": "v_none"},
         headers=DEVICE_HEADERS,
     )
-    assert resp.status_code == 422
-    assert resp.json() == {"detail": "after_not_found"}
+    assert resp.status_code == 200
+    data = resp.json()
+    assert _visit(data, "灵隐寺")["day"] == 2
+    assert _visit(data, "雷峰塔")["item_id"] == host  # 仍是插入不是换点
     resp = client.post(
         f"/api/v1/plan/{sid}/items/{host}/insert-alt",
         json={"name": "库里没有的点", "day": 2},

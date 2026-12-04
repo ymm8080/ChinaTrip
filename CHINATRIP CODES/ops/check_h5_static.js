@@ -430,7 +430,22 @@ function gateE() {
   drop({ item: mk("visit-block", { "data-id": "v3" }), to: mk("day-items", { "data-day": "3" }, []) }, box, { days: [] });
   if (calls.length) fail("备选拖入门: 跨天拖整卡不应发插入请求");
 
-  ok("备选拖入门 chip 落点→after_item_id、日首 null、整卡拖不误触");
+  /* ④ 落点前一格是响应副本渲染件（data-synth=1 桥卡/打车卡/回城卡）：
+     盘面上没有这个实体，锚必须跳过它回落到真条目（2026-12-03 用户实报
+     「城际腿挪不到前一天」根因——锚=桥卡 id，后端 422 打断整手拖拽）。 */
+  calls = [];
+  const chip3 = mk("alt-swap-box", { "data-alt-name": "灵隐寺", "data-alt-host": "v1" });
+  const day3 = mk("day-items", { "data-day": "2" }, [
+    mk("visit-block", { "data-id": "v1" }),
+    mk("visit-block", { "data-id": "leg-bridge-v1-v2", "data-synth": "1" }),
+    chip3,
+  ]);
+  drop({ item: chip3, to: day3 }, box, { days: [] });
+  if (calls.length !== 1 || !calls[0].body || calls[0].body.after_item_id !== "v1")
+    fail("备选拖入门: 落点前一格是渲染件时应回落到真锚 v1，实得 " +
+      JSON.stringify(calls[0] && calls[0].body));
+
+  ok("备选拖入门 chip 落点→after_item_id、日首 null、整卡拖不误触、渲染件不当锚");
 }
 
 
@@ -658,10 +673,10 @@ function gateH() {
     }
     const ipdSrc = src.slice(pIpd, jI + 1);
     const cfgs = [];
-    const mkNode = (cls, id) => {
+    const mkNode = (cls, id, synth) => {
       const n = { _cls: new Set(String(cls || "").split(/\s+/).filter(Boolean)) };
       n.classList = { contains: (c) => n._cls.has(c) };
-      n.getAttribute = (k) => (k === "data-id" ? id : null);
+      n.getAttribute = (k) => (k === "data-id" ? id : (k === "data-synth" ? (synth || null) : null));
       return n;
     };
     const mkCont = (day, kids) => ({
@@ -732,6 +747,12 @@ function gateH() {
       dragRun(planT, 3, [mkNode("visit-block", "v5"), nT9], nT9);
       if (calls.length !== 1 || calls[0].body.day !== 3 || calls[0].body.after_item_id !== "v5")
         fail("城际卡门: transfer 跨天应发 move(day=3, after=v5)，实得 " + JSON.stringify(calls));
+      /* 落点前一格是响应副本渲染件（data-synth=1 桥卡/打车卡/回城卡）：锚必须
+         回落到真条目 v5——2026-12-03 用户实报「城际腿挪不到前一天」根因就是
+         拿渲染件 id 当 after_item_id，后端认不出 → 422 打断整手拖拽 */
+      dragRun(planT, 3, [mkNode("visit-block", "v5"), mkNode("visit-block", "leg-bridge-v5-t9", "1"), nT9], nT9);
+      if (calls.length !== 1 || calls[0].body.after_item_id !== "v5")
+        fail("城际卡门: 渲染件不得当锚，应回落 v5，实得 " + JSON.stringify(calls));
     }
   }
   if (failed === before) ok("城际卡门 isIntercity 判据、委托先于 site-link、bridgeFollows 让位、gotoBook 预填/日期、en 词条、transfer 行可拖+onEnd 全量块序");

@@ -110,6 +110,16 @@ def attach_gap_bridges(plan: "ItineraryPlan") -> "ItineraryPlan":
         if len(timed) < 2:
             continue
         timed.sort(key=lambda i: (_mins(i.start_time), str(i.item_id)))
+        # 城际腿是空档的硬边界（2026-12-04：把城际腿拖到当天傍晚后，D5 出现
+        # 15:00 → 19:00 的空档，中间正是 17:00-19:00 的航班——桥卡横跨交通
+        # 会渲染成「自由活动 4 小时」，与「换程卡前后不桥」的既定口径相撞）。
+        leg_spans = [
+            (_mins(i.start_time), _mins(i.end_time) or _mins(i.start_time))
+            for i in day.items
+            if not isinstance(i, VisitItem)
+            and getattr(i, "from_city", None)
+            and i.start_time is not None
+        ]
         spans = [
             (_mins(i.start_time), _mins(i.end_time) or _mins(i.start_time), i)
             for i in timed
@@ -125,6 +135,8 @@ def attach_gap_bridges(plan: "ItineraryPlan") -> "ItineraryPlan":
             g0, g1 = merged[k][1], merged[k + 1][0]
             if g1 - g0 <= BRIDGE_GAP_MIN:
                 continue  # 仅零/负间隔（嵌套）不出桥
+            if any(ls > g0 and ls < g1 for ls, _le in leg_spans):
+                continue  # 空档里夹着城际腿：桥卡不得横跨交通
             # 嵌套同时刻多卡（宿主+嵌餐同起点）：起点取可桥卡中最晚者、
             # 终点取可桥卡中最早者——占位餐卡/系统卡不进桥的两端。
             prev = max(

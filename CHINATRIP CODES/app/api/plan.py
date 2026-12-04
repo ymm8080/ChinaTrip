@@ -61,6 +61,7 @@ from app.services.agent.hotel_stays import (
     is_hotel_night,
     paired_hotel_card,
     reanchor_hotel_cards,
+    reanchor_hotel_nights,
     sync_hotel_stay,
     sync_stay_cities,
 )
@@ -3628,6 +3629,23 @@ async def move_plan_item(
             raise HTTPException(status_code=404, detail="item_not_found") from None
         raise HTTPException(status_code=422, detail=code) from None
     await agent.refresh_legs(session)
+    # 傍晚/夜间腿的收尾收口（2026-12-04 用户实报「拖到前一天晚上失败」）：
+    # 腿按落点退到 19:30 之后，到达城入住卡若还压在腿前、夜卡城还写着出发城，
+    # 用户看到的就是「飞了但没到」——与 GET 读闸同口径就地收口：①先飞行后
+    # 入住（reseat）②住宿卡拨回实际睡的那座城（sync_stay_cities，只动占位
+    # 卡、幂等）。两闸都是纯计算，异常不阻断这次拖拽。
+    try:
+        for _note in _reseat_arrival_hotel_after_intercity(session, agent):
+            logger.warning("plan/session %s move-hotel-reseat: %s", session_id, _note)
+        if session.plan is not None:
+            sync_stay_cities(session.plan.days)
+            # 夜卡按「末件收尾 + 30」顺延（只后移不回拨）：晚班落地后夜卡
+            # 不能压在晚饭卡里（19:00 落地 vs 19:30 夜卡 vs 19:00-20:30 晚餐）。
+            reanchor_hotel_nights(session.plan.days)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "plan/session %s move post-pass failed", session_id, exc_info=True
+        )
     store.save(session)
     reply = L("已按你的顺序调整", "Reordered to your sequence") + (
         f"（{'；'.join(notes)}）" if notes else ""
