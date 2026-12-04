@@ -310,10 +310,14 @@ def test_block_budget_keeps_total_within_two_single_raises():
 def test_chunked_escalation_real_path_fills_empty_days(monkeypatch):
     # Real enrich/solve/assemble on a small synthetic pool: the merged plan
     # stays well-formed. Tiers are lowered only to keep the suite fast.
-    monkeypatch.setattr(chunked, "CHUNK_TIER_DET", 0.5)
-    monkeypatch.setattr(chunked, "CHUNK_TIER2_DET", 0.5)
-    monkeypatch.setattr(chunked, "CHUNK_BUDGET_S", 5.0)
-    monkeypatch.setattr(chunked, "CHUNK_MIN_BUDGET_S", 5.0)
+    # 2026-12-04 去抖：0.5 dtime/5s 对 4 天块是边际预算——8 线程组合搜索
+    # 在高负载机器上时而搜不到可行点（块 1 全空、断言 [0,0,0,0,4,4] 红，
+    # 双会话门禁同撞）；断言不变，只把「为套件速度调低」的旋钮抬回
+    # 4× 头部空间（探针实证 2.0/20s 满负载下 [4,4,4,4,4,4] 稳定绿）。
+    monkeypatch.setattr(chunked, "CHUNK_TIER_DET", 2.0)
+    monkeypatch.setattr(chunked, "CHUNK_TIER2_DET", 2.0)
+    monkeypatch.setattr(chunked, "CHUNK_BUDGET_S", 20.0)
+    monkeypatch.setattr(chunked, "CHUNK_MIN_BUDGET_S", 20.0)
     # must be a well-formed engine plan and strictly fuller than the old one.
     # 30 sights: the first chunk must not starve the second one.
     snap = _snapshot(days=6, candidates=[_cand(i) for i in range(30)])
