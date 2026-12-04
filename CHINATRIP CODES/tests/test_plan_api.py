@@ -6,7 +6,7 @@ PlanSessionStore per app, dependency overrides only.
 
 import json
 import os
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 
 import pytest
 from fastapi import FastAPI
@@ -6532,3 +6532,54 @@ def test_engine_seam_brief_vs_preferences_equivalent(monkeypatch):
             assert "外滩" in calls[0]["musts"]
             assert "豫园" in calls[0]["musts"]
         monkeypatch.undo()
+
+
+# --- R-1（R90）：save 路径必去灰卡不冻进行程库快照 ------------------------
+def test_save_demotes_untimed_must_instead_of_freezing_grey_card():
+    """R-1 出口一致性：save 侧 drop 暂留的无时刻必去必须降级到 unplaced，
+    不能带无时刻灰卡冻进冻结快照（GET 路径已有同款 demote，此处锁 save 侧）。"""
+    from app.services.itinerary_store import ItineraryRecord
+
+    anchor = VisitItem(
+        item_id="v-anchor", name="外滩", day=1, city="上海",
+        start_time=time(9, 0), end_time=time(10, 0),
+    )
+    must_grey = VisitItem(
+        item_id="v-must-grey", name="颐和园", day=1, city="上海", must=True,
+        start_time=None, end_time=None,
+    )
+    plan = ItineraryPlan(
+        itinerary_id="it-r90-save", cities=["上海"],
+        days=[DayPlan(day=1, base_city="上海", items=[anchor, must_grey])],
+    )
+    agent = PlanningAgent(StubAdapter([]))
+    client = client_for(agent)
+    store = client.app.dependency_overrides[get_plan_sessions]()
+    itin_store = client.app.dependency_overrides[get_store]()
+    # 预置行程库记录（save 走 upsert 分支）
+    itin_store.put(ItineraryRecord(
+        itinerary_id="it-r90-save", owner_device_id="device-1",
+        created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+        plan=plan.model_copy(deep=True),
+    ))
+    session = PlanSession(
+        session_id="ts-r90-save", device_id="device-1",
+        cities=["上海"], days=1, must_visits=["颐和园"],
+    )
+    session.plan = plan
+    session.state = "ready"
+    store.save(session)
+
+    resp = client.post(
+        "/api/v1/plan/ts-r90-save/save", json={"name": "R90 save"}, headers=DEVICE_HEADERS
+    )
+    assert resp.status_code == 201, resp.text
+    # 冻结快照里：day.items 不再有无时刻必去灰卡；unplaced 里能找到它
+    rec = itin_store.get("it-r90-save")
+    frozen = rec.plan
+    assert all(
+        i.item_id != "v-must-grey" for i in frozen.days[0].items
+    ), "无时刻必去灰卡不得冻进行程库快照"
+    assert any(u.name == "颐和园" for u in (frozen.unplaced or [])), (
+        "必去应降级到 unplaced 可见"
+    )
