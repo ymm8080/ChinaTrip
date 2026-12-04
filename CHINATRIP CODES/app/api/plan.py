@@ -166,6 +166,12 @@ router = APIRouter(prefix="/api/v1", tags=["plan"])
 logger = logging.getLogger(__name__)
 
 
+# R91（2026-12-04）读闸墙钟预算：冷缓存 10 天会话首开实测探针 120s/420s 超时
+# ——24 对腿 × amap 单次超时 + 逐城 top200 补点池 + 班次表回填串成一条长链。
+# 预算内能测多少测多少；超时即停发新的实测/库扫，腿保留直线估算并披露，
+# 补点留到下次打开。GET 必须在有限时间内返回，绝不挂死。
+GET_GATE_BUDGET_SECONDS = 25.0
+
 _MAX_START_IMAGES = 4
 _MAX_IMAGE_BYTES = 6 * 1024 * 1024
 _ALLOWED_IMAGE_MIME = {
@@ -1316,6 +1322,9 @@ async def get_plan_session(
         raise HTTPException(status_code=404, detail="session_not_found")
     if session.plan is None:
         raise HTTPException(status_code=400, detail="no_plan")
+    # R91：读闸墙钟预算起点——下面每一道「可选增强」重闸（班次回填 / 补点池
+    # / 实测腿）都带它，超预算就跳，保留直线估算与下次自愈，绝不把 GET 拖死。
+    _gate_deadline = monotonic() + GET_GATE_BUDGET_SECONDS
     # R25c：KEEP 会话的盘面由引擎负责（快照期已按 POI 去重、按天气选天）——
     # 读路径不再做同站合并/雨日对调，免得拆掉用户写明的整天块。
     _keep_seq = str(getattr(session, "sequence_choice", "") or "") in (
@@ -1329,7 +1338,7 @@ async def get_plan_session(
             session.plan
         )  # R57 城际傍晚读闸（2026-11-29 用户令「城市交通腿放下午/晚上到达」）：
     # 存量早晨桩腿打开即改选傍晚班并重排受影响天；幂等，早回上午窗不动。
-    if not _keep_seq:
+    if not _keep_seq and monotonic() < _gate_deadline:
         for note in await _heal_intercity_evening_stubs(session, agent):
             logger.warning(
                 "plan/session %s intercity-evening heal: %s", session_id, note
@@ -1389,8 +1398,10 @@ async def get_plan_session(
     # 08:30 日始，上午空出来的天按类型多样性补点；无空上午的行程零成本空转，
     # 绝不在刷新时往行程里加新卡。R39c：引擎盘不给读路径加卡。
     if not _keep_seq:
-        await agent.fill_leftover_gaps(session, morning_only=True)
-    await agent.refresh_legs(session)
+        await agent.fill_leftover_gaps(
+            session, morning_only=True, deadline=_gate_deadline
+        )
+    await agent.refresh_legs(session, deadline=_gate_deadline)
     # 覆盖审计要在 save 之前跑（2026-11-17）：所有端点都是先落库再组响应，
     # 只在响应层审计会让披露/清脏不落库——GET 是持久化主路径，幂等可重入。
     # 白天入场闸读闸（2026-11-17 二拍）同位落库：越闸非钉普通观光卡退回
@@ -1419,7 +1430,7 @@ async def get_plan_session(
     # 完全一致（同一个 helper）：只动无号 xfer 腿，用户已填班次不覆盖，
     # 查不到班就保留占位卡不造号；无此类腿立即返回（零 IO 快路径）。
     # 幂等：补完班次号即不再命中，重复刷新不重复查表。
-    if _has_unfilled_structural_legs(session.plan):
+    if _has_unfilled_structural_legs(session.plan) and monotonic() < _gate_deadline:
         try:
             from app.services.trip_solver.leg_numbers import (
                 fill_structural_leg_numbers,

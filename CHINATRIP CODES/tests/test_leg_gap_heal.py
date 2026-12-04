@@ -431,7 +431,7 @@ def test_get_endpoint_heals_stale_session():
 
     agent = PlanningAgent(_StubAdapter())
 
-    async def _noop_refresh_legs(session):
+    async def _noop_refresh_legs(session, **_kw):
         return None
 
     agent.refresh_legs = _noop_refresh_legs
