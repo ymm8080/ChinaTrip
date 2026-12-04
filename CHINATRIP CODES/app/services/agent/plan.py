@@ -4904,17 +4904,21 @@ def _geo_near_sameday(a: dict, b: dict) -> bool:
     「西城区恭王府景区」同一地址、~41m，原被名字前缀导致伞名判据
     返回 False 而不被 _bundle_umbrella_spec_days 拉回同日）。"""
 
-
-    if str(a.get("city") or "").removesuffix("市") != str(b.get("city") or "").removesuffix("市"):
+    if str(a.get("city") or "").removesuffix("市") != str(
+        b.get("city") or ""
+    ).removesuffix("市"):
         return False
     axy = _cand_xy(a)
     bxy = _cand_xy(b)
     if axy is None or bxy is None:
         return False
-    return haversine_km(
-        GeoPoint(lon=axy[0], lat=axy[1]),
-        GeoPoint(lon=bxy[0], lat=bxy[1]),
-    ) <= _NEAR_SAMEDAY_KM
+    return (
+        haversine_km(
+            GeoPoint(lon=axy[0], lat=axy[1]),
+            GeoPoint(lon=bxy[0], lat=bxy[1]),
+        )
+        <= _NEAR_SAMEDAY_KM
+    )
 
 
 def _bundle_umbrella_spec_days(

@@ -260,7 +260,10 @@ def test_enforce_session_anchored_show_not_moved_off_real_session():
     下一个真场次；场次信息在场（opening_hours「约11:00/14:00/17:00」）即
     场次锚，与 fixed_sessions 同权；无可行场次则整日回滚保留原场次点。
     """
-    from app.services.itinerary.solver import effective_show_sessions, show_session_starts
+    from app.services.itinerary.solver import (
+        effective_show_sessions,
+        show_session_starts,
+    )
 
     qyq_hours = "多场（约11:00/14:00/17:00，以当日公告为准）"
     sessions = show_session_starts(qyq_hours)
@@ -305,7 +308,15 @@ def test_enforce_session_anchored_show_not_moved_off_real_session():
 def test_enforce_session_anchored_show_rolls_back_when_no_session_fits():
     """无可行真场次（车程需求越过末场）→ 整日回滚保留原场次点，不造非场次盘面。"""
     qyq_hours = "多场（约11:00/14:00/17:00，以当日公告为准）"
-    a = _visit("v1", "西安钟楼", 1, time(9, 0), time(23, 0), loc=GeoPoint(lon=108.9415, lat=34.2622), city="西安")
+    a = _visit(
+        "v1",
+        "西安钟楼",
+        1,
+        time(9, 0),
+        time(23, 0),
+        loc=GeoPoint(lon=108.9415, lat=34.2622),
+        city="西安",
+    )
     show = VisitItem(
         item_id="qyq",
         name="《秦俑情》",

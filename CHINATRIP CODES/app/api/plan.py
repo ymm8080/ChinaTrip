@@ -3456,7 +3456,9 @@ def _site_names_en_payload(session) -> dict[str, str]:
         return {}
 
 
-def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True, _r87_guard: bool = True) -> dict:
+def _plan_turn_body(
+    session, reply: str, change, *, alternatives: bool = True, _r87_guard: bool = True
+) -> dict:
     """Shared response envelope for message + sites/confirm turns."""
     if _site_list_round_open(session) and session.history:
         _q = (
@@ -3558,7 +3560,9 @@ def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True, _
             _fill_detail_from_store(session.plan, agent.poi_details)  # noqa: F821
         except Exception:  # noqa: BLE001 - 显示糖，失败不挡交付
             logger.warning(
-                "plan/get %s address backfill failed", session_id, exc_info=True  # noqa: F821
+                "plan/get %s address backfill failed",
+                session_id,
+                exc_info=True,  # noqa: F821
             )
         # 2026-11-13 快路径：备选 chip 装配是整池扫描（18 件 ~4.5s），
         # 加心愿回合先跳过——卡片本体完整，备选在下次普通回合/打开行程补回。
