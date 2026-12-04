@@ -12,8 +12,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api.auth import router as auth_router
 from app.api.amap import get_search_chain
+from app.api.auth import router as auth_router
 from app.api.itineraries import (
     _account_from_auth,
     get_account_service,
@@ -30,8 +30,8 @@ from app.api.plan import (
 )
 from app.api.plan import router as plan_router
 from app.config import Settings, get_settings
-from app.services.accounts import AccountService
 from app.middleware.lang import LangMiddleware
+from app.services.accounts import AccountService
 from app.services.agent.plan import (
     PlanningAgent,
     PlanSession,
@@ -51,8 +51,8 @@ from app.services.itinerary import (
 from app.services.itinerary_store import InMemoryItineraryStore
 from app.services.llm.base import ChatResult
 from app.services.llm.zhipu import LLMError
-from app.services.state_persist import SqliteStateBackend
 from app.services.poi_details import PoiDetailStore
+from app.services.state_persist import SqliteStateBackend
 
 DEVICE_HEADERS = {"X-Device-ID": "device-1"}
 
