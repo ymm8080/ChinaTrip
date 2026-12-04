@@ -3314,6 +3314,7 @@ def _save_session(
             opener(session)
         except Exception:
             logger.warning("plan: site-list confirm open failed", exc_info=True)
+    _resync_engine_shuttle_timetable(session)
     store.save(session)
 
 
@@ -3561,7 +3562,7 @@ def _plan_turn_body(
         except Exception:  # noqa: BLE001 - 显示糖，失败不挡交付
             logger.warning(
                 "plan/get %s address backfill failed",
-                session_id,
+                session.session_id,
                 exc_info=True,  # noqa: F821
             )
         # 2026-11-13 快路径：备选 chip 装配是整池扫描（18 件 ~4.5s），
