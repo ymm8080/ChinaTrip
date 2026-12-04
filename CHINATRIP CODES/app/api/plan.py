@@ -125,6 +125,7 @@ from app.services.itinerary.request_coverage import (
     dedupe_unplaced_against_scheduled,
     demote_untimed_musts,
     ensure_must_disclosure,
+    overcapacity_advice,
     unarranged_must_visits,
 )
 from app.services.itinerary_store import (
@@ -3102,7 +3103,9 @@ def _audit_must_coverage(session: PlanSession) -> None:
     # R12-C（2026-11-19 拍板「餐厅放午餐/晚餐卡上」）：存量/回退计划
     # 里观光卡形态的餐馆折进餐卡——读闸自愈，刷新即正。
     notes += fold_restaurant_visit_cards(session.plan, lang=lang)
-    untimed = demote_untimed_musts(session.plan, lang=lang)
+    # R-3（2026-12-04 用户拍板「按点名顺序降级，点名卡 > MUST VISIT」）：
+    # 降级产物按 must_visits 原始点名序落 unplaced，先点名的先落想去。
+    untimed = demote_untimed_musts(session.plan, lang=lang, must_order=must_names)
     if evicted:
         # 读闸不做重解行程（2026-11-22 复核）：让位腾出的窗口只交给
         # rescue_entry_gated_musts 那条带入场闸/邻卡约束的安全通道（它在
@@ -3185,6 +3188,21 @@ def _audit_must_coverage(session: PlanSession) -> None:
     session.plan.unarranged_musts = unarranged_must_visits(
         session.plan, must_names, must_poi_ids=must_poi_ids
     )
+    # R-2 超容量主动建议（2026-12-04 用户拍板）：必去物理上排不下时，
+    # 不只把卡塞进 unplaced 让用户猜——主动给「加天数 / 精简必去」的解法。
+    # 走既有 assumptions 披露通道（H5 的 unarranged_musts 横幅照常弹），
+    # 按内容去重幂等，重开/刷新不重复刷行。
+    advice = overcapacity_advice(
+        session.plan.unarranged_musts,
+        must_names,
+        len(session.plan.days or []),
+        lang=lang,
+    )
+    if advice and advice not in session.plan.assumptions:
+        logger.warning(
+            "plan/session %s over-capacity advice: %s", session.session_id, advice
+        )
+        session.plan.assumptions.append(advice)
 
 
 def _save_session(
