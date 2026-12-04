@@ -75,6 +75,13 @@ def apply_diffs(plan: ItineraryPlan, diffs: list[DiffOp]) -> ItineraryPlan:
         elif op.op == "remove":
             item = _find_item(new_plan, op.item_id)
             day_by_no[item.day].items.remove(item)
+            # R93 级联（2026-12-04 圆明园重复腿案）：站点被移除时，它的去程/
+            # 回城/打车接驳渲染卡（access-out-<id> / access-return-<id> /
+            # taxi-board-<id>）必须随卡带走——否则留下幽灵班车卡（1520 会话
+            # 实录：八达岭已删、Day1 仍挂 09:00「去程·前门发车中心→班车约
+            # 110 分」），腿链跨幽灵卡重算 → 同一段回程打车三处显示、交通
+            # 时长重复计入。
+            _drop_dependent_render_cards(new_plan, op.item_id)
         elif op.op == "move":
             if op.new_day is None:
                 raise PipelineError(
@@ -109,6 +116,59 @@ def apply_diffs(plan: ItineraryPlan, diffs: list[DiffOp]) -> ItineraryPlan:
             raise PipelineError(L(f"未知 op: {op.op}", f"unknown op: {op.op}"))
     _recompute_end_times(new_plan)
     return new_plan
+
+
+_RENDER_CARD_PREFIXES = ("access-out-", "access-return-", "taxi-board-")
+
+
+def _render_card_owner_id(item_id: str | None) -> str | None:
+    """'access-out-v1' / 'access-return-v1' / 'taxi-board-v1' → 'v1'。"""
+    iid = str(item_id or "")
+    for prefix in _RENDER_CARD_PREFIXES:
+        if iid.startswith(prefix) and len(iid) > len(prefix):
+            return iid[len(prefix):]
+    return None
+
+
+def _drop_dependent_render_cards(plan: ItineraryPlan, owner_id: str | None) -> int:
+    """站点 remove 的级联：删掉挂在该站点 id 上的接驳渲染卡。"""
+    if not owner_id:
+        return 0
+    tails = {
+        f"access-out-{owner_id}",
+        f"access-return-{owner_id}",
+        f"taxi-board-{owner_id}",
+    }
+    dropped = 0
+    for day in plan.days:
+        keep = [i for i in day.items if str(i.item_id or "") not in tails]
+        dropped += len(day.items) - len(keep)
+        day.items = keep
+    return dropped
+
+
+def drop_orphan_render_cards(plan: ItineraryPlan) -> int:
+    """R93 孤儿接驳卡终闸（2026-12-04 圆明园重复腿案）：access-out- /
+    access-return- / taxi-board- 卡的宿主站点已不在盘面（任何一天）即整卡
+    移除。覆盖两类来源：①升级前旧 remove 链留下的幽灵卡（1520 会话实录：
+    八达岭已删、Day1 仍挂 09:00 去程班车 110 分）；②任何旁路删除。幂等，
+    只清渲染件不动真站点；返回移除张数。"""
+    if plan is None:
+        return 0
+    site_ids = {
+        i.item_id for d in plan.days for i in d.items if i.item_id
+    }
+    dropped = 0
+    for day in plan.days:
+        keep = []
+        for i in day.items:
+            owner = _render_card_owner_id(i.item_id)
+            if owner is not None and owner not in site_ids:
+                dropped += 1
+                continue
+            keep.append(i)
+        day.items = keep
+    return dropped
 
 
 def _item_name(item: VisitItem | TransferItem) -> str:

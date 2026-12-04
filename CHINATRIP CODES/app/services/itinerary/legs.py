@@ -1226,6 +1226,17 @@ def _return_card_name(detail: dict) -> tuple[str, str]:
     return (L("🚌 回城（打车回市区）", "🚌 Return to city (taxi)"), "")
 
 
+def _return_hint_source(detail: dict) -> dict:
+    """R93（2026-12-04 圆明园重复腿案）：hint 文案的口径源。纯打车回程
+    （无 service_name）时 detail 的 taxi_minutes/next_stop 就是回程打车
+    本身（next_stop=「市区」）——hint 再拼「打车约N分 → 市区」等于同一段
+    说两遍（与回城卡页脚腿行三处同屏）。班车回程（service_name 在）的
+    taxi_minutes 是「落点 → 下一站」真尾段，保留。"""
+    if not (detail.get("service_name") or "").strip():
+        return {k: v for k, v in detail.items() if k not in ("taxi_minutes", "next_stop")}
+    return detail
+
+
 def _return_hint_text(detail: dict) -> str:
     depart = detail.get("depart_time") or ""
     arrive = detail.get("arrive_time") or ""
@@ -1380,9 +1391,19 @@ def attach_return_cards(plan: ItineraryPlan) -> ItineraryPlan:
         # 卡，下一站无来路，时间线上「回城 → 下一站」的交通段整段不可见
         # （day3 慕田峪案）。卡上腿字段与 H5 导航/CALL TAXI 共用；响应副
         # 本渲染件，幂等重建、不入库。
+        # R93（2026-12-04 用户实报「回城打车 REPEAT THREE TIMES，还把同一段
+        # 重复计入交通时长」）：尾段腿只对班车回程成立——纯打车回程（无
+        # service_name）的 taxi_minutes 就是回程本身（next_stop=「市区」），
+        # 再挂卡上腿字段=卡面 14:10-14:40 这段车程又在页脚重复一行「距下一
+        # 站 13.5 km · 打车约30分」，且时长被算两遍。卡本身就是这段腿。
         _tail_min = detail.get("taxi_minutes")
         _tail_km = float(detail.get("taxi_km") or 0.0)
-        if isinstance(_tail_min, int) and _tail_min > 0 and detail.get("next_stop"):
+        if (
+            isinstance(_tail_min, int)
+            and _tail_min > 0
+            and detail.get("next_stop")
+            and (detail.get("service_name") or "").strip()
+        ):
             card.distance_to_next_km = round(_tail_km, 2)
             card.next_walk_minutes = max(
                 1, round(_tail_km * 1000.0 * DETOUR_FACTOR / WALK_METERS_PER_MINUTE)
@@ -1391,7 +1412,10 @@ def attach_return_cards(plan: ItineraryPlan) -> ItineraryPlan:
             card.next_leg_mode = "taxi"
             card.next_leg_minutes = _tail_min
             card.next_leg_cost_cny = detail.get("taxi_cost")
-        hint = _return_hint_text(detail)
+        # R93：hint 从同步后的 card_detail 出文案——钳时刻/让位顺延后 hint
+        # 与卡面时刻一致（此前用原始 detail，1520 会话实报 hint「回城
+        # 14:49 · 约 16:01」与卡面 15:35-16:47 同屏冲突）。
+        hint = _return_hint_text(_return_hint_source(card_detail))
         # 明细留在景区卡上（下一轮装配还要用它重算回城卡，幂等）；
         # 摘要行清掉，前端按 return_hint 跳过这整段块（不重复显示）。
         site.return_hint = hint or None
@@ -1446,7 +1470,26 @@ def reconcile_return_projection(plan: ItineraryPlan) -> None:
             item.next_leg_cost_cny = None
             item.next_leg_cost_note = None
             if not getattr(item, "return_hint", None):
-                item.return_hint = _return_hint_text(detail) or None
+                # R93：hint 时刻以当天实际回城卡为准（单一样式单一来源），
+                # 明细里的 depart/arrive 可能落后于卡面钳值；纯打车回程不拼
+                # 尾段（同 _return_hint_source 契约）。
+                hint_src = _return_hint_source(detail)
+                card = next(
+                    (
+                        i
+                        for i in day.items
+                        if str(i.item_id or "")
+                        == f"{RETURN_CARD_PREFIX}{item.item_id}"
+                    ),
+                    None,
+                )
+                if card is not None and card.start_time:
+                    hint_src = dict(hint_src)
+                    hint_src["depart_time"] = card.start_time.strftime("%H:%M")
+                    hint_src["arrive_time"] = (
+                        card.end_time.strftime("%H:%M") if card.end_time else None
+                    )
+                item.return_hint = _return_hint_text(hint_src) or None
 
 
 def _attach_engine_outbound_legs(plan: ItineraryPlan) -> None:

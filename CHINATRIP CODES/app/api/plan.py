@@ -555,6 +555,15 @@ async def save_plan(
         )
         _BG_PREFETCH_TASKS.add(_warm)
         _warm.add_done_callback(_BG_PREFETCH_TASKS.discard)
+    # R93 孤儿接驳卡终闸（2026-12-04 圆明园重复腿案）：冻结快照前清掉宿主
+    # 站点已不在盘面的 access-out-/access-return-/taxi-board- 卡——幽灵班车
+    # 卡（1520 会话实录）不能进行程库；清到即落回会话。
+    from app.services.itinerary.pipeline import drop_orphan_render_cards
+
+    if drop_orphan_render_cards(plan):
+        logger.warning("plan/save %s orphan render cards dropped", session_id)
+        session.plan = plan
+        store.save(session)
     # 入库终闸（2026-10-28 变脸 x4 事故）：冻结快照前强制同站合并——
     # 任何来源（旧代码进程编辑/历史脏会话）的重复站点从此进不了行程库；
     # 合并发生时把工作副本一并存回会话。
@@ -2885,6 +2894,34 @@ def _restore_measured_legs(plan, snap):
     return restored
 
 
+def _sweep_orphan_render_cards(plan):
+    """R93（2026-12-04 圆明园重复腿案）：下发副本清孤儿接驳卡——宿主站点
+    已不在盘面（任何一天）的 access-out- / access-return- / taxi-board-
+    卡（1520 会话实录：八达岭在站点确认时已删，Day1 仍挂 09:00「去程·
+    前门发车中心→班车约110分」幽灵卡，腿链跨幽灵卡重算 → 同一段回程
+    打车三处显示、交通时长重复计入）。copy-on-write：无孤儿时原对象透传，
+    session.plan 本体不动。"""
+    if plan is None:
+        return plan
+    from app.services.itinerary.pipeline import (
+        _render_card_owner_id,
+        drop_orphan_render_cards,
+    )
+
+    site_ids = {i.item_id for d in plan.days for i in d.items if i.item_id}
+    if not any(
+        (owner := _render_card_owner_id(i.item_id)) is not None
+        and owner not in site_ids
+        for d in plan.days
+        for i in d.items
+    ):
+        return plan
+    out = plan.model_copy(deep=True)
+    dropped = drop_orphan_render_cards(out)
+    logger.info("plan: orphan render cards swept: %d", dropped)
+    return out
+
+
 def _with_gap_bridges(plan):
     """R12 响应件：>=45 分钟同日空档挂「前往下一站」交通桥卡（幂等、
     非变异链路下游再挂一次也安全）。展示糖——挂挂失守绝不挂挂挂挂
@@ -2971,6 +3008,7 @@ def _plan_for_response(plan):
     「早晨卡只有出发时间，没有 DURATION」），最后挂同级备选 chip。所有
     返回完整行程的端点（start / from-itinerary / _plan_turn_body 一族）
     统一走本入口，禁止旁路。"""
+    plan = _sweep_orphan_render_cards(plan)
     plan = _dedupe_plan_assumptions(plan)
     plan = _plan_with_alternatives(
         _morning_point_cards(_hotel_cards_front_back(_strip_untimed_items(plan)))
