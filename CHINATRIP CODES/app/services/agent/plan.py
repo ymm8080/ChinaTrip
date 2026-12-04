@@ -23079,6 +23079,14 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             if any(_same_site(name, m) for m in session.must_visits):
                 continue
             session.must_visits.append(name)
+            # 2026-12-04 用户令「对话框和点名卡手填 > 心愿单」：心愿行虽然
+            # 走 must_visits 强钉（引擎照常排入），但要留来源标记——清单轮
+            # 据此把它归到「❤️ 心愿单」档，不当对话框点名排到顶排。
+            # 只记真正新吸收的（已在 must_visits 的点名不算心愿来源）。
+            if not any(
+                _same_site(name, w) for w in (session.absorbed_wish_names or [])
+            ):
+                session.absorbed_wish_names.append(name)
             if city:
                 session.site_cities.setdefault(name, city)
             absorbed.append(name)

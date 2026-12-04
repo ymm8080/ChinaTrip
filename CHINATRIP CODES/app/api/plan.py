@@ -1861,6 +1861,9 @@ async def start_plan(
     # musts 交给引擎；跨城跳过披露随会话带出。legacy 路径不受影响（它自己
     # 在 _generate_v0 里吸收），这里只在引擎缝分支生效。
     seam_wish_musts: list[str] = []
+    # 2026-12-04：心愿来源标记——区分「对话框点名」与「心愿单吸收」的
+    # must_visits，清单轮按此分档（手填/对话 > 心愿单 > 已排 > 备选）。
+    seam_wish_names: list[str] = []
     seam_wish_notes: list[str] = []
     # D-12（2026-12-03）：开局 brief 点名必去（在下方引擎缝内同源解析，
     # 与 musts/披露同生命周期；不进缝时恒空）。
@@ -1915,9 +1918,10 @@ async def start_plan(
                 seam_wish_musts, seam_wish_notes = await agent._absorb_wishlist(
                     wish_probe
                 )
+                seam_wish_names = list(getattr(wish_probe, "absorbed_wish_names", None) or [])
             except Exception:
                 logger.warning("plan/start seam wishlist absorb failed", exc_info=True)
-                seam_wish_musts, seam_wish_notes = [], []
+                seam_wish_musts, seam_wish_notes, seam_wish_names = [], [], []
 
             # D-12（2026-12-03）：开局 brief 点名必去进引擎缝。此前点名解析
             # 只在 live.py 从 preferences 收（:1974），R60 闸翻转后 brief 直
@@ -2183,6 +2187,10 @@ async def start_plan(
         session.must_visits = list(
             dict.fromkeys([*(session.must_visits or []), *seam_wish_musts])
         )
+        if seam_wish_names:
+            session.absorbed_wish_names = list(
+                dict.fromkeys([*(session.absorbed_wish_names or []), *seam_wish_names])
+            )
         if seam_wish_musts:
             session.assumptions.append(
                 L(
@@ -2366,6 +2374,7 @@ async def message_plan(
         trip_session = None
         trip_outcome = None
         restart_wish_musts: list[str] = []
+        restart_wish_names: list[str] = []
         restart_wish_notes: list[str] = []
         try:
             from app.services.trip_solver.entry import (
@@ -2423,12 +2432,15 @@ async def message_plan(
                         restart_wish_musts,
                         restart_wish_notes,
                     ) = await agent._absorb_wishlist(wish_probe)
+                    restart_wish_names = list(
+                        getattr(wish_probe, "absorbed_wish_names", None) or []
+                    )
                 except Exception:
                     logger.warning(
                         "plan/message restart seam wishlist absorb failed",
                         exc_info=True,
                     )
-                    restart_wish_musts, restart_wish_notes = [], []
+                    restart_wish_musts, restart_wish_notes, restart_wish_names = [], [], []
 
                 def _ts_restart():
                     # R13k：镜像 legacy restart_with_brief 的 fresh-start
@@ -2493,6 +2505,12 @@ async def message_plan(
                 session.must_visits = list(
                     dict.fromkeys([*(session.must_visits or []), *restart_wish_musts])
                 )
+                if restart_wish_names:
+                    session.absorbed_wish_names = list(
+                        dict.fromkeys(
+                            [*(session.absorbed_wish_names or []), *restart_wish_names]
+                        )
+                    )
                 if restart_wish_musts:
                     session.assumptions.append(
                         L(
@@ -3273,17 +3291,25 @@ def _site_card_names(session) -> list[str]:
 def _site_groups_payload(session) -> list[dict]:
     """景点清单确认轮的按城市分组载荷：已排景点（行程序）+ 用户点名要的
     （必去/自建）+ 心愿单面 + 每城「未纳入」备选；城市顺序 = 在行程中首次
-    出现的顺序。取值优先级（2026-12-04 用户令）：手填/对话输入 > 心愿单 >
-    已排 > 备选——wants 与 sites 分开，卡面才能按同一优先级排版。"""
+    出现的顺序。取值优先级（2026-12-04 用户令）：手填/对话点名 > 心愿单 >
+    已排 > 备选——wants 与 sites 分开，卡面才能按同一优先级排版。
+
+    2026-12-04 二令「对话框和点名卡手填 > 心愿单」：心愿行开局被
+    _absorb_wishlist 并进 must_visits 强钉，但来源已记在
+    absorbed_wish_names——这些点归心愿单行，不占对话框点名的顶排。"""
     from app.services.agent.plan import _same_site
 
     named = [
         *(getattr(session, "must_visits", None) or []),
         *(getattr(session, "created_sites", None) or []),
     ]
+    absorbed = list(getattr(session, "absorbed_wish_names", None) or [])
 
     def _by_user(name: str) -> bool:
         return any(_same_site(name, n) for n in named)
+
+    def _from_wishlist(name: str) -> bool:
+        return any(_same_site(name, w) for w in absorbed)
 
     groups: dict[str, list[str]] = {}
     for name in session.pending_sites:
@@ -3300,13 +3326,25 @@ def _site_groups_payload(session) -> list[dict]:
     for city, names in groups.items():
         # 心愿面与已排面互斥：清单轮开着时用户加了点、sync 重写清单后，
         # 已排进本城的点不再重复出现在心愿行（同一 chip 两处会重复计数）。
-        _w = [w for w in (wishes.get(city) or []) if w not in names]
-        _want = [n for n in names if _by_user(n)]
+        # 但被吸收成必去的心愿行例外——它们本来就该在心愿行（低对话框点名
+        # 一档），从顶排 wants 挪过来。
+        _w = [
+            w
+            for w in (wishes.get(city) or [])
+            if not any(_same_site(w, n) for n in names)
+        ]
+        _w += [
+            n
+            for n in names
+            if _from_wishlist(n) and not any(_same_site(n, w) for w in _w)
+        ]
+        _want = [n for n in names if _by_user(n) and not _from_wishlist(n)]
+        _in_wish = lambda n: any(_same_site(n, w) for w in _w)
         out.append(
             {
                 "city": city,
                 "wants": _want,
-                "sites": [n for n in names if n not in _want],
+                "sites": [n for n in names if n not in _want and not _in_wish(n)],
                 "wishes": _w,
                 "alts": list(alts.get(city) or []),
             }

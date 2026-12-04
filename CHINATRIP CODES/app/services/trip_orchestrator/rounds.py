@@ -598,6 +598,19 @@ class RoundsMixin:
         wish_names = [
             n for names in (session.pending_site_wishes or {}).values() for n in names
         ]
+        # 2026-12-04 二令「对话框和点名卡手填 > 心愿单」：心愿行开局被
+        # _absorb_wishlist 并进 must_visits 强钉，但来源留了标记——归心愿单
+        # 档，不当对话框点名占最高档；仍在 must_visits 里保证引擎照常排入。
+        wish_names += [
+            n
+            for n in (getattr(session, "absorbed_wish_names", None) or [])
+            if any(_same_site(n, m) for m in (session.must_visits or []))
+            and not any(_same_site(n, w) for w in wish_names)
+        ]
+
+        def _in_wish(name: str) -> bool:
+            return any(_same_site(name, w) for w in wish_names)
+
         alt_names = [
             n for names in (session.pending_site_alts or {}).values() for n in names
         ]
@@ -631,19 +644,26 @@ class RoundsMixin:
             return [n for n in added if n in pool_names]
 
         # 「用户对话框输入」= 必去/自建名单：这些点即便已被引擎排进行程，
-        # 也属于最高档（用户点名的），不能屈居「已排」普通档。
-        user_named = [*(session.must_visits or []), *(session.created_sites or [])]
+        # 也属于最高档（用户点名的），不能屈居「已排」普通档。心愿来源的
+        # must_visits 除外——那是心愿单档（2026-12-04 二令）。
+        user_named = [
+            *(m for m in (session.must_visits or []) if not _in_wish(m)),
+            *(session.created_sites or []),
+        ]
 
         def _by_user(name: str) -> bool:
             return any(_same_site(name, u) for u in user_named)
 
+        # 档位顺序 = 卡面行序 = 扣减保序：卡手填 → 对话框点名 → 心愿单
+        # （含吸收） → 已排 → 备选。
         ordered = list(
             dict.fromkeys(
                 [
                     *_tier(extra_names),
                     *[s for s in kept if _by_user(s)],
                     *_tier(wish_names),
-                    *[s for s in kept if not _by_user(s)],
+                    *[s for s in kept if _in_wish(s)],
+                    *[s for s in kept if not _by_user(s) and not _in_wish(s)],
                     *_tier(alt_names),
                 ]
             )
@@ -656,26 +676,30 @@ class RoundsMixin:
             ).append(name)
         keep_names: set[str] = set()
         displaced: list[tuple[str, str, int]] = []  # 让位的已排景点
+        wish_cut: list[tuple[str, str, int]] = []  # 心愿单档没排上的
         deducted: list[tuple[str, str, int]] = []  # 未加入的多勾点
         for city, names in by_city.items():
             limit = cap.get(city, len(names))
             keep_names.update(names[:limit])
             for n in names[limit:]:
-                if n in kept_set:
-                    displaced.append((n, city, limit))
-                else:
+                if n not in kept_set:
                     deducted.append((n, city, limit))
-        if displaced or deducted:
+                elif _in_wish(n):
+                    wish_cut.append((n, city, limit))
+                else:
+                    displaced.append((n, city, limit))
+        if displaced or wish_cut or deducted:
             kept = [s for s in kept if s in keep_names]
             added = [n for n in added if n in keep_names]
-        if displaced:
-            _dn = [n for n, _c, _p in displaced]
-            self._drop_sites_from_plan(session, _dn, record=False)
-            # 让位的点不能留在必去里，否则下一次重排会被当作必去排回来
+        if displaced or wish_cut:
+            # 心愿没排上同样要撤卡、撤必去：不记「不想去」，心愿行还在，
+            # 下次减掉别处再说「加上 X」就能排回。
+            _cut = [n for n, _c, _p in [*displaced, *wish_cut]]
+            self._drop_sites_from_plan(session, _cut, record=False)
             session.must_visits = [
                 m
                 for m in (session.must_visits or [])
-                if not any(_same_site(m, n) for n in _dn)
+                if not any(_same_site(m, n) for n in _cut)
             ]
         session.pending_sites = []
         session.pending_site_alts = {}
@@ -707,7 +731,7 @@ class RoundsMixin:
             for _w in unmatched
         ]
         change: ChangeSummary | None = None
-        if not unchecked and not added and not deducted and not displaced:
+        if not unchecked and not added and not deducted and not displaced and not wish_cut:
             reply = L(
                 "好的，就按这版行程走。",
                 "Great — here's your itinerary as drafted.",
@@ -793,25 +817,27 @@ class RoundsMixin:
                 reply = L(
                     "已按你的确认调整行程。", "Itinerary updated per your confirmation."
                 )
-        if deducted or displaced:
+        if deducted or displaced or wish_cut:
             # 超选扣减要正面回应（2026-12-03 用户令）：点名扣了哪些、每城
             # 容量是多少、怎么加回来——不静默丢、也不塞成无时刻灰卡。
-            # 2026-12-04 用户令：按「手填/对话输入 > 心愿单 > 已排 > 备选」
-            # 取值，回执要写明这条优先级，并区分「多勾没加」与「已排让位」。
+            # 2026-12-04 二令：区分「多勾没加」「心愿没排上」「已排让位」。
             _dn = [n for n, _c, _cap in deducted]
+            _wn = [n for n, _c, _cap in wish_cut]
             _pn = [n for n, _c, _cap in displaced]
             _dc = list(
-                dict.fromkeys(c for _n, c, _cap in [*deducted, *displaced] if c)
+                dict.fromkeys(
+                    c for _n, c, _cap in [*deducted, *wish_cut, *displaced] if c
+                )
             )
             _cap_txt = "、".join(
                 f"{c} 本次可排 {cap.get(c, 0)} 个" for c in _dc
             ) or f"每城每次可排 {max(cap.values() or [0])} 个"
-            _back = _pn[0] if _pn else _dn[0]
+            _back = _pn[0] if _pn else (_wn[0] if _wn else _dn[0])
             zh = (
                 "安排容量不够："
                 + _cap_txt
                 + f"（每城每天最多 {_SITE_CAP_PER_DAY} 个景点）。"
-                + "按优先级保留（手填/对话输入 > 心愿单 > 已排 > 备选）"
+                + "按优先级保留（手填·对话框点名 > 心愿单 > 已排 > 备选）"
             )
             en = (
                 "Not enough room: "
@@ -819,6 +845,9 @@ class RoundsMixin:
                 + f" (max {_SITE_CAP_PER_DAY} sights per city per day). "
                 + "Kept by priority (typed/wished > scheduled > backups)"
             )
+            if _wn:
+                zh += "，心愿单没排上——" + "、".join(_wn)
+                en += "; wishes not fitted: " + ", ".join(_wn)
             if _pn:
                 zh += "，已排景点让位——" + "、".join(_pn)
                 en += "; scheduled sights stepped aside: " + ", ".join(_pn)

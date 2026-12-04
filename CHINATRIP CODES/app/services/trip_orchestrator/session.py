@@ -102,6 +102,11 @@ class PlanSession(BaseModel):
     # 中心 source=manual 的心愿行不进 must_visits 强钉——入池置顶+让位档
     # 0，物理不可排时仍可出局（有心愿绝对安全在上）。
     created_sites: list[str] = Field(default_factory=list)
+    # 心愿单来源标记（2026-12-04 用户令「对话框和点名卡手填 > 心愿单」）：
+    # _absorb_wishlist 把心愿行并进 must_visits 时同步记名。清单确认轮据此
+    # 把这些点归到「❤️ 心愿单」档，而不是当对话框点名排到顶排——取值优先
+    # 级：手填/对话点名 > 心愿单 > 已排 > 备选。
+    absorbed_wish_names: list[str] = Field(default_factory=list)
     site_kinds: dict[str, str] = Field(default_factory=dict)  # name -> sight|food
     site_cities: dict[str, str] = Field(default_factory=dict)  # name -> city
     pending_restos: list[PendingResto] = Field(default_factory=list)
