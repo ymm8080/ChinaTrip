@@ -21,11 +21,11 @@ from app.api.feedback import router as feedback_router
 from app.api.health import router as health_router
 from app.api.hotels import router as hotels_router
 from app.api.itineraries import router as itineraries_router
+from app.api.plan import router as plan_router
 from app.api.metrics import router as metrics_router
 from app.api.navigation import router as navi_router
 from app.api.offers import router as offers_router
 from app.api.payments import router as payments_router
-from app.api.plan import router as plan_router
 from app.api.pois import router as pois_router
 from app.api.profile import links_router, profile_router
 from app.api.share import router as share_router
