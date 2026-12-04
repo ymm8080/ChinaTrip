@@ -14457,7 +14457,6 @@ def _leg_minutes_estimate(a: VisitItem, b: VisitItem) -> int | None:
                         hit = hits[0]
                         loc = hit.get("location", {})
                         if isinstance(loc, dict) and loc.get("lon") and loc.get("lat"):
-
                             lon, lat = float(loc["lon"]), float(loc["lat"])
                             # 新建行或更新现有行的坐标
                             if row:

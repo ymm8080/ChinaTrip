@@ -20,6 +20,7 @@ import inspect
 from datetime import time as _t
 
 import pytest
+
 from app.api import plan as plan_api
 from app.api.plan import _plan_turn_body
 from app.services.itinerary.models import DayPlan, ItineraryPlan, VisitItem
@@ -77,9 +78,7 @@ def _quiet_turn_helpers(monkeypatch):
     )
     monkeypatch.setattr(plan_api, "_open_meal_leg_gaps", lambda plan: [])
     monkeypatch.setattr(plan_api, "enforce_entry_gate", lambda plan: [])
-    monkeypatch.setattr(
-        plan_api, "annotate_legs", lambda plan, only_missing=False: 0
-    )
+    monkeypatch.setattr(plan_api, "annotate_legs", lambda plan, only_missing=False: 0)
     monkeypatch.setattr(plan_api, "_audit_must_coverage", lambda session: None)
     monkeypatch.setattr(plan_api, "_with_free_meal_fill", lambda plan, session: plan)
     monkeypatch.setattr(plan_api, "_with_gap_bridges", lambda plan: plan)
@@ -98,9 +97,7 @@ def test_turn_body_fills_address_from_process_store(monkeypatch, _quiet_turn_hel
     )
     monkeypatch.setattr(plan_api, "get_poi_detail_store", lambda: store)
 
-    body = _plan_turn_body(
-        session, "ok", None, alternatives=False, _r87_guard=False
-    )
+    body = _plan_turn_body(session, "ok", None, alternatives=False, _r87_guard=False)
 
     item = body["plan"].days[0].items[0]
     assert item.address == "北京市东城区天坛路甲1号"
