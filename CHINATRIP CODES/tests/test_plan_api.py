@@ -6,7 +6,7 @@ PlanSessionStore per app, dependency overrides only.
 
 import json
 import os
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 import pytest
 from fastapi import FastAPI
