@@ -17,7 +17,24 @@ def _g01():
 
 
 def _base(snapshot):
-    return solve_snapshot(enrich(snapshot), budget_s=3.0)
+    # R87b：3.0s 墙钟对 g01 空载 1.2–1.7s 只有 ~2× 余量。solve.py:332 仍把
+    # max_time_in_seconds 设成剩余墙钟，高负载下会截断搜索 → UNKNOWN → 空解，
+    # 于是本文件所有断言都建立在「空基准」上（曾经报出来的红/假绿都是这个）。
+    # 分层搜索本应由 dtime 定档（solve.py:344）；这里给足墙钟头部空间，
+    # 让墙钟只当灾难兜底，不参与定档。
+    out = solve_snapshot(enrich(snapshot), budget_s=60.0)
+    assert not out.wall_capped, "墙钟兜底触发——预算再加，否则本用例结论不可信"
+    assert out.items, "基准解为空，后续断言无意义"
+    return out
+
+
+#: R87b: use-case 走的是「交互预算」口径（edit.py:30 EDIT_BUDGET_SECONDS=0.8，
+#: 超时即返回 previous 并标 RETIMING），不是求解器的确定性口径。g01 空载
+#: wall_ms 实测 300–480ms，离 800ms 只有 1.7× 余量——门禁高负载时单次越线，
+#: 一次调用拿到 previous(8 项)、另一次拿到真正重解(5 项)，断言必红；两次都
+#: 越线时反而假绿（都等于 prev）。确定性断言要测的是求解器，不是交互悬崖，
+#: 故此处把交互预算抬到远超单次求解量级，让 RETIMING 短路不可能触发。
+_EDIT_BUDGET_S = 60.0
 
 
 # --- A) days op ----------------------------------------------------------------
@@ -26,11 +43,18 @@ def _base(snapshot):
 def test_days_extend_adds_day_and_regresses_deterministically():
     snap = _g01()
     prev = _base(snap)
-    out = edit_resolve(snap, prev, [DiffOp(kind="days", cid="", days=3)])
+    out = edit_resolve(
+        snap, prev, [DiffOp(kind="days", cid="", days=3)], edit_budget_s=_EDIT_BUDGET_S
+    )
+    # 越过交互预算会拿到 previous 而非本次重解——那不是求解结果，别拿它比
+    assert out.status != "RETIMING"
     assert out.solution.status in ("OPTIMAL", "FEASIBLE")
     days_used = {i.day for i in out.solution.items}
     assert days_used <= {1, 2, 3}
-    again = edit_resolve(snap, prev, [DiffOp(kind="days", cid="", days=3)])
+    again = edit_resolve(
+        snap, prev, [DiffOp(kind="days", cid="", days=3)], edit_budget_s=_EDIT_BUDGET_S
+    )
+    assert again.status != "RETIMING"
     assert [(i.day, i.start_min) for i in out.solution.items] == [
         (i.day, i.start_min) for i in again.solution.items
     ]
@@ -39,7 +63,12 @@ def test_days_extend_adds_day_and_regresses_deterministically():
 def test_days_shrink_surfaces_unplaced_never_silent():
     snap = _g01()  # 5 musts on 2 days
     prev = _base(snap)
-    out = edit_resolve(snap, prev, [DiffOp(kind="days", cid="", days=1)])
+    out = edit_resolve(
+        snap, prev, [DiffOp(kind="days", cid="", days=1)], edit_budget_s=_EDIT_BUDGET_S
+    )
+    # 同上：RETIMING 会原样返回 previous（全排上、unplaced 空），本用例会
+    # 空转成假绿——「不静默丢弃」这条语义根本得不到验证。
+    assert out.status != "RETIMING"
     placed = [i for i in out.solution.items]
     names_placed = {i.cid for i in placed}
     must_cids = {c.cid for c in snap.candidates if c.rid}
