@@ -1,0 +1,10 @@
+=== 9 天 / 45 池 ===
+full-9d                wall= 14.27s status=OPTIMAL   items= 28 unplaced= 0 days=[1, 2, 3, 4, 5, 6, 7, 8, 9] per_day=[3, 4, 3, 3, 2, 3, 4, 3, 3] objs[coverage=0, preference=3832]
+chunk0-3d              wall= 15.89s status=FEASIBLE  items= 12 unplaced= 0 days=[1, 2, 3] per_day=[4, 4, 4] objs[coverage=0, makespan_early_access=12690, preference=1596, remote_first=0, travel=540]
+chunk1-3d              wall= 16.23s status=FEASIBLE  items=  9 unplaced= 0 days=[1, 2, 3] per_day=[3, 3, 3] objs[coverage=0, preference=1284]
+chunk2-3d              wall= 22.24s status=FEASIBLE  items=  9 unplaced= 0 days=[1, 2, 3] per_day=[3, 3, 3] objs[coverage=0, preference=1282]
+chunk-total            wall= 54.35s objs[coverage=0, makespan_early_access=12690, preference=4162, remote_first=0, travel=540]
+chunk per_day          days=[1, 2, 3, 4, 5, 6, 7, 8, 9] sig=[4, 4, 4, 3, 3, 3, 3, 3, 3]
+
+判定：objective_values 分层口径若与 full-9d 不同（尤其 coverage/preference 总量级），
+      说明分块后全局目标被破坏——词典序最优性无法保证，分块 ≠ 等价加速。
