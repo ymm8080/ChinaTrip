@@ -37511,6 +37511,27 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                         ],
                     )
             if _ts_edit is not None:
+                # R86（2026-12-03 用户实报「城市间交通腿最新测试没出现」）：
+                # 引擎编辑重解与 start/restart/replan 三缝同口径——重解出的
+                # xfer-* 结构腿自动回填真实班次号与起止时刻（此前本缝是四条
+                # 引擎缝中唯一不回填的一条，开局缝选定的班次在编辑重解后
+                # 整批丢失）；用户已填班次由 helper 内部跳过；失败保留占位
+                # 卡，不造号、不拦交付。
+                try:
+                    from app.services.trip_solver.leg_numbers import (
+                        fill_structural_leg_numbers,
+                    )
+
+                    _leg_notes = await fill_structural_leg_numbers(
+                        _ts_edit,
+                        start_date=session.start_date,
+                        trains=self._trains,
+                        flights=self._flights,
+                    )
+                    if _leg_notes:
+                        session.assumptions.extend(_leg_notes)
+                except Exception:
+                    logger.warning("plan: edit leg backfill failed", exc_info=True)
                 _note = L("已按你的改动重排。", "Re-arranged with your change.")
                 return _ts_edit, None, [_note]
             # R13h：引擎编辑失手但 seam 有披露型 outcome（未就绪/快照
