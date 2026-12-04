@@ -6440,9 +6440,7 @@ def test_legacy_lane_brief_named_musts_unchanged(monkeypatch):
     )
     assert resp.status_code == 200, resp.text
     # legacy 道（1 天）可能无 assumptions 键——用 .get 兜底
-    assert not any(
-        "已从简报带入必去" in a for a in resp.json().get("assumptions", [])
-    )
+    assert not any("已从简报带入必去" in a for a in resp.json().get("assumptions", []))
 
 
 def test_engine_seam_brief_vs_preferences_equivalent(monkeypatch):
