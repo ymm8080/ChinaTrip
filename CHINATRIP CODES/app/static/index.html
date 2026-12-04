@@ -2194,17 +2194,16 @@ function hopPickRow(it, legD, dir) {
       '<span class="muted" style="font-size:12px">' + label + "</span>" + chips + "</div>";
   };
   // 同一个接驳卡：去程按本卡回算离店，返程按下一站卡回推离场（2026-11-16
-  // 「来回程都显示出来、班次可点选重排」）。
+  // 「班次可点选重排」）。去程/返程分开：去程卡（早晨）只列去程班次；
+  // 返程班次只在自己的返程卡上列出（如 15:30 返程班），不在去程班次之下重复
+  // （2026-12-04 用户报「返程班次已经在下午3:30显示出来，就不应该在早晨
+  // 在去程班次之下显示」FIX）。
   const ownerId = legD.owner_item_id || it.item_id; // 回城卡：点班次仍按景区卡重排
   if (dir === "return") {
     return mkRow(Array.isArray(legD.returns) && legD.returns.length ? legD.returns : legD.departures,
       "return", legD.depart_time, ownerId);
   }
-  const out = mkRow(legD.departures, "out", legD.depart_time, ownerId);
-  const ret = (Array.isArray(legD.returns) && legD.returns.length && legD.next_item_id)
-    ? mkRow(legD.returns, "return", "", legD.next_item_id)
-    : "";
-  return out + ret;
+  return mkRow(legD.departures, "out", legD.depart_time, ownerId);
 }
 
 
@@ -2686,7 +2685,7 @@ function planCard(plan) {
               });
               blk.appendChild(el('<div class="legbox"><div class="legopts">' + blocks.join("") + "</div></div>"));
               const picksRow = hopPickRow(it, legD, legD.direction === "return" ? "return" : "out");
-              if (picksRow) blk.appendChild(frag(picksRow)); // 去程+返程两行：el() 只取首节点
+              if (picksRow) blk.appendChild(frag(picksRow)); // 单行（去程卡只出去程、返程卡只出返程）：el() 只取首节点
             } else {
             const rows = [];
             const tips = [];
@@ -2762,7 +2761,7 @@ function planCard(plan) {
             }
             if (rows.length) blk.appendChild(el('<div class="legbox">' + rows.join("") + "</div>"));
             const picksRow = hopPickRow(it, legD, isRet ? "return" : "out");
-            if (picksRow) blk.appendChild(frag(picksRow)); // 去程+返程两行：el() 只取首节点
+            if (picksRow) blk.appendChild(frag(picksRow)); // 单行（去程卡只出去程、返程卡只出返程）：el() 只取首节点
             }
           }
         }
@@ -2886,10 +2885,10 @@ function planCard(plan) {
         ev.preventDefault(); // R57：导航由本分支接管——卡内腿链接（步行 href）不再原生二次打开
         if (brg.getAttribute("data-bridge") === "taxi") callTaxiTo(bnm, blon, blat);
         // R57（用户令「其它方式就跳转到公共交通」）：接驳/专线桥卡 → 高德公交路线（mode=bus）
-        else if (brg.getAttribute("data-bridge") === "bus") window.open("https://uri.amap.com/navigation?to=" + blon + "," + blat + "," + encodeURIComponent(bnm) + "&mode=bus&src=chinatrip&coordinate=gaode&callnative=1", "_blank", "noopener");
+        else if (brg.getAttribute("data-bridge") === "bus") location.href = "https://uri.amap.com/navigation?to=" + blon + "," + blat + "," + encodeURIComponent(bnm) + "&mode=bus&src=chinatrip&coordinate=gaode&callnative=1";
         // 步行腿固定高德（2026-11-23 用户点名高德；与 CALL TAXI 的 amapuri 同口径，
         // 不受 MAP_VENDOR 图商开关影响——当前线上 provider=baidu，amapWalkUrl 会落百度 marker 页）
-        else window.open("https://uri.amap.com/navigation?to=" + blon + "," + blat + "," + encodeURIComponent(bnm) + "&mode=walk&src=chinatrip&coordinate=gaode&callnative=1", "_blank", "noopener");
+        else location.href = "https://uri.amap.com/navigation?to=" + blon + "," + blat + "," + encodeURIComponent(bnm) + "&mode=walk&src=chinatrip&coordinate=gaode&callnative=1";
       }
       return;
     }
@@ -6737,7 +6736,7 @@ function legRowParts(it, items, idx, dest) {
       : I18N.tf("card.leg.fromHotelMax", "距下一站最多约 1 小时");
     const hmNote = I18N.tf("card.leg.hotelMissing", "（酒店信息缺失，按上限估算）");
     const hmTxt = hmMain + hmNote;
-    return '<a class="leg-link" target="_blank" rel="noopener" href="' + hmHref + '" title="' + I18N.tf("card.leg.hotelMissingTitle", "打开高德路线（起点=当前位置）") + '">' + hmTxt + "</a>";
+    return '<a class="leg-link" href="' + hmHref + '" title="' + I18N.tf("card.leg.hotelMissingTitle", "打开高德路线（起点=当前位置）") + '">' + hmTxt + "</a>";
   }
   let seg = "";
   let text = it.name || ""; // 无距离可算（两端缺坐标）：沿用后端桥卡名「前往下一站（自由安排）」
@@ -6746,7 +6745,7 @@ function legRowParts(it, items, idx, dest) {
       // 打车模型：≤1.5km 近距步行口径（不付叫车开销，与后端 _taxi_leg_min 同式）
       const walkHref = nxt ? amapWalkUrl(nxt) : "";
       seg = walkHref
-        ? ' · <a class="leg-link" target="_blank" rel="noopener" href="' + walkHref + '" title="' + I18N.tf("card.walk.titlePre", "在地图打开步行导航（起点=我的位置，终点=") + esc(nxt.name) + I18N.tf("card.walk.titleClose", "）") + '">' + I18N.tf("card.walkLink", "步行约 ") + it.next_walk_minutes + I18N.t("card.walk_min") + "</a>"
+        ? ' · <a class="leg-link" href="' + walkHref + '" title="' + I18N.tf("card.walk.titlePre", "在地图打开步行导航（起点=我的位置，终点=") + esc(nxt.name) + I18N.tf("card.walk.titleClose", "）") + '">' + I18N.tf("card.walkLink", "步行约 ") + it.next_walk_minutes + I18N.t("card.walk_min") + "</a>"
         : I18N.t("card.walk") + it.next_walk_minutes + I18N.t("card.walk_min");
     } else if (nxt || (it.next_leg_detail && it.next_leg_detail.to_city)) {
       // 打车（默认出行）：车程/费用以后端为准（含景区专线接驳链），旧会话没有
@@ -6777,11 +6776,11 @@ function legRowParts(it, items, idx, dest) {
       const stripDot = (s) => String(s).replace(/^\s*·\s*/, "");
       if (legAccess) {
         seg = transitHref
-          ? ' · <a class="leg-link" target="_blank" rel="noopener" href="' + transitHref + '" title="' + I18N.tf("card.transit.titlePre", "打开高德公交路线（起点=当前位置，终点=") + esc(destName) + I18N.tf("card.walk.titleClose", "）") + '">' + stripDot(legLabel) + taxiMin + legTail + legFare + "</a>"
+          ? ' · <a class="leg-link" href="' + transitHref + '" title="' + I18N.tf("card.transit.titlePre", "打开高德公交路线（起点=当前位置，终点=") + esc(destName) + I18N.tf("card.walk.titleClose", "）") + '">' + stripDot(legLabel) + taxiMin + legTail + legFare + "</a>"
           : legLabel + taxiMin + legTail + legFare;
       } else {
         seg = driveHref
-          ? ' · <a class="leg-link" target="_blank" rel="noopener"' + taxiAttrs + ' href="' + driveHref + '" title="' + I18N.tf("card.drive.titlePre", "打开高德打车（起点=当前位置，终点=") + esc(destName) + I18N.tf("card.drive.titleClose", "）") + '"' + stripDot(legLabel) + taxiMin + legTail + legFare + "</a>"
+          ? ' · <a class="leg-link"' + taxiAttrs + ' href="' + driveHref + '" title="' + I18N.tf("card.drive.titlePre", "打开高德打车（起点=当前位置，终点=") + esc(destName) + I18N.tf("card.drive.titleClose", "）") + '"' + stripDot(legLabel) + taxiMin + legTail + legFare + "</a>"
           : legLabel + taxiMin + legTail + legFare;
       }
     }
@@ -6805,38 +6804,13 @@ function legRowParts(it, items, idx, dest) {
 }
 
 // R58（2026-11-29 用户令「CLICK SITE WILL TURN TO AMAP, YET DEFAULT START POINT SHOULD BE CURRENT ADDRESS. FIX」）：
-// 站点/导航点击的起点=浏览器定位当前位置——点击手势内同步开窗（异步回调里 window.open
-// 会被弹窗拦截器拦掉），URI 先不带 from= 立即落高德路线页；定位回包（≤3.5s，60s 缓存
-// 复用）后经 wgs2gcj 纠偏（浏览器 WGS-84 → 高德 GCJ-02，源头一次转换）拼
-// from=lon,lat,我的位置/My location 改址；定位不可用/被拒/超时=保留原窗
-//（移动端高德 from 空=自动定位，现状兜底不变）。
+// 站点/导航点击在同页打开高德路线页，使浏览器「后退」可回到策划页（原为 window.open("_blank") 新标签页，
+// 后退无法返回策划页）。起点 from= 缺省时高德自动以「我的位置」为起点（同 R58 口径）；同页跳转无法等待
+// 异步定位，故不再拼 from=，定位兜底由高德侧完成（移动端高德 from 空=自动定位，现状兜底不变）。
 function openAmapNavTo(name, lon, lat, mode) {
   const base = "https://uri.amap.com/navigation?to=" + lon + "," + lat + "," + encodeURIComponent(name) +
     "&mode=" + (mode || "car") + "&src=chinatrip&coordinate=gaode&callnative=1";
-  let win = null;
-  try { win = window.open(base, "_blank"); } catch (e) { win = null; }
-  if (win) { try { win.opener = null; } catch (e) { /* 断 opener 失败不拦导航 */ } }
-  const nav = window.navigator;
-  if (!(win && nav && nav.geolocation)) return; // 无窗（拦截器）或无定位 API：原页已是终态
-  let done = false, timer = null;
-  const finish = (q) => {
-    if (done) return; done = true;
-    if (timer) clearTimeout(timer);
-    if (!q) return; // 定位不可用：保留不带 from 的原窗（高德侧自动定位兜底）
-    try { win.location.replace(base + "&from=" + q); } catch (e) { /* 已被 App 接管/跨域：留原窗 */ }
-  };
-  timer = setTimeout(() => finish(""), 4000); // geolocation timeout 之外的兜底闸
-  try {
-    nav.geolocation.getCurrentPosition(
-      (pos) => {
-        if (done) return;
-        const g = wgs2gcj(pos.coords.longitude, pos.coords.latitude);
-        finish(g.lon.toFixed(6) + "," + g.lat.toFixed(6) + "," + encodeURIComponent(I18N.tf("card.nav.fromMe", "我的位置")));
-      },
-      () => finish(""),
-      { enableHighAccuracy: true, timeout: 3500, maximumAge: 60000 }
-    );
-  } catch (e) { finish(""); }
+  location.href = base; // 同页打开高德，点击浏览器「后退」即回策划页
 }
 
 function callTaxiTo(name, lon, lat) {
