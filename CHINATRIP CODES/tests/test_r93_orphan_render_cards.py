@@ -18,17 +18,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.services.itinerary.models import DayPlan, DiffOp, ItineraryPlan, VisitItem
-from app.services.itinerary.pipeline import (
-    apply_diffs,
-    drop_orphan_render_cards,
-    _drop_dependent_render_cards,
-)
 from app.services.itinerary.legs import (
     _return_hint_source,
     _return_hint_text,
     attach_return_cards,
     reconcile_return_projection,
+)
+from app.services.itinerary.models import DayPlan, DiffOp, ItineraryPlan, VisitItem
+from app.services.itinerary.pipeline import (
+    apply_diffs,
+    drop_orphan_render_cards,
 )
 
 
@@ -56,9 +55,7 @@ def _visit(item_id: str, name: str, start="09:00", minutes=120) -> VisitItem:
 
 
 def _by_id(plan: ItineraryPlan, item_id: str):
-    return next(
-        i for d in plan.days for i in d.items if (i.item_id or "") == item_id
-    )
+    return next(i for d in plan.days for i in d.items if (i.item_id or "") == item_id)
 
 
 # ---------------------------------------------------------------- 级联删除
@@ -170,11 +167,14 @@ def test_shuttle_return_keeps_tail():
     site.next_leg_detail = detail
     plan = _plan(site)
     out = attach_return_cards(plan)
-    card = next(i for i in out.days[0].items if (i.item_id or "").startswith("access-return-"))
+    card = next(
+        i for i in out.days[0].items if (i.item_id or "").startswith("access-return-")
+    )
     # R38 班车回程：落点 → 下一站真尾段保留
     assert card.distance_to_next_km == 13.37
     assert card.next_leg_minutes == 30
     assert card.next_leg_cost_cny == 37
+
 
 def test_hint_synced_after_clamp():
     # 班次 depart 早于散场 → 钳到卡面 end_time，hint 必须跟卡面（1520 会话
@@ -185,7 +185,9 @@ def test_hint_synced_after_clamp():
     site.next_leg_detail = detail
     plan = _plan(site)
     out = attach_return_cards(plan)
-    card = next(i for i in out.days[0].items if (i.item_id or "").startswith("access-return-"))
+    card = next(
+        i for i in out.days[0].items if (i.item_id or "").startswith("access-return-")
+    )
     assert str(card.start_time) == "14:10:00"
     assert _by_id(out, "v2").return_hint == "🚌 回城 14:10 · 约 14:40"
 
@@ -201,7 +203,9 @@ def test_reconcile_hint_uses_card_times_and_no_taxi_tail():
     site.next_leg_detail = detail
     site.next_leg_minutes = 72
     site.distance_to_next_km = 22.39
-    card = _visit("access-return-v2", "🚌 回城（打车回市区）", start="15:35", minutes=72)
+    card = _visit(
+        "access-return-v2", "🚌 回城（打车回市区）", start="15:35", minutes=72
+    )
     card.next_leg_detail = dict(detail, owner_item_id="v2", to_city=True)
     plan = _plan(site, card)
     reconcile_return_projection(plan)

@@ -358,7 +358,9 @@ class RoundsMixin:
         预选数=每城容量（城基准天数×4，与卡面「还能排几个」同一口径）；
         「未纳入」备选继续往后取。开轮失败（库不可用/无候选/信息不全）
         返回 False，调用方回落原路径（先出首版行程再开轮）。"""
-        if session.state == "site_confirm" or getattr(session, "sites_confirmed", False):
+        if session.state == "site_confirm" or getattr(
+            session, "sites_confirmed", False
+        ):
             return False
         if session.plan is not None or not session.cities or session.days <= 0:
             return False
@@ -709,9 +711,7 @@ class RoundsMixin:
         kept = [s for s in pending if s in picked]
         unchecked = [s for s in pending if s not in picked]
         added = [s for s in pool if s in picked and s not in pending]
-        if session.plan is None and getattr(
-            session, "site_list_preconfirm", False
-        ):
+        if session.plan is None and getattr(session, "site_list_preconfirm", False):
             # 生成前清单轮（open_site_list_preconfirm 开的秒级候选卡）：
             # 首版行程还没排——确认 = 定必去名单 + 未勾的预选点记「不想去」
             # （预选与引擎候选池同源，不排除会被自动选回），然后此刻才跑

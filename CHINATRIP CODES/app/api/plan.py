@@ -3391,8 +3391,10 @@ def _site_groups_payload(session) -> list[dict]:
             if _from_wishlist(n) and not any(_same_site(n, w) for w in _w)
         ]
         _want = [n for n in names if _by_user(n) and not _from_wishlist(n)]
+
         def _in_wish(n):
             return any(_same_site(n, w) for w in _w)
+
         out.append(
             {
                 "city": city,

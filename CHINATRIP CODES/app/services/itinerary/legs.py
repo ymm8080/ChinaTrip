@@ -1233,7 +1233,9 @@ def _return_hint_source(detail: dict) -> dict:
     说两遍（与回城卡页脚腿行三处同屏）。班车回程（service_name 在）的
     taxi_minutes 是「落点 → 下一站」真尾段，保留。"""
     if not (detail.get("service_name") or "").strip():
-        return {k: v for k, v in detail.items() if k not in ("taxi_minutes", "next_stop")}
+        return {
+            k: v for k, v in detail.items() if k not in ("taxi_minutes", "next_stop")
+        }
     return detail
 
 
@@ -1478,8 +1480,7 @@ def reconcile_return_projection(plan: ItineraryPlan) -> None:
                     (
                         i
                         for i in day.items
-                        if str(i.item_id or "")
-                        == f"{RETURN_CARD_PREFIX}{item.item_id}"
+                        if str(i.item_id or "") == f"{RETURN_CARD_PREFIX}{item.item_id}"
                     ),
                     None,
                 )
@@ -1784,17 +1785,14 @@ def _attach_hotel_gap_legs(plan: ItineraryPlan) -> None:
         # ② 回酒店腿：夜卡无真坐标 → 当天最后一张带坐标的真实停靠卡挂上限腿。
         night = None
         for item in day.items:
-            if (
-                isinstance(item, VisitItem)
-                and str(item.item_id or "").startswith("hotel-night")
+            if isinstance(item, VisitItem) and str(item.item_id or "").startswith(
+                "hotel-night"
             ):
                 night = item
                 break
         if night is None or night.location is not None:
             continue  # 无夜卡（离境日等）没有「回酒店」；酒店已验证=真测算照旧
-        if any(
-            _has_return_chain(i) for i in day.items if isinstance(i, VisitItem)
-        ):
+        if any(_has_return_chain(i) for i in day.items if isinstance(i, VisitItem)):
             continue  # 当天已有真实回城链（班次/远郊打车回城）：回程已安排，
             # 不再往同址占位卡上叠「回酒店」上限腿（慕田峪 test_leg_fares 回归）
         last: VisitItem | None = None
