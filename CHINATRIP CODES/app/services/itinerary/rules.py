@@ -732,6 +732,22 @@ def _check_opening_hours(
 # --- iron rule 4: visit <-> transfer connection buffer --------------------
 
 
+def _is_legit_staged_untimed(v: VisitItem) -> bool:
+    """③ 跨城日无时刻卡的「合法暂存」身份判定（2026-12-04）。
+
+    与 agent.plan._untimed_protected_reason / request_coverage 的保护面
+    同源（必去 / 手建 / 精选 / 名录王牌 tier≤3 / 用户钉），只用于 rule4
+    豁免：这些卡不会静默消失——必去走 demote_untimed_musts 落 unplaced +
+    横幅，其余走读闸暂留披露。普通无时刻卡不在此列，仍记 error。
+    """
+    if getattr(v, "pinned", False) or getattr(v, "must", False):
+        return True
+    if getattr(v, "created", False) or getattr(v, "curated", False):
+        return True
+    tier = getattr(v, "tier", None)
+    return isinstance(tier, int) and tier <= 3
+
+
 def _check_transfer_buffer(
     day_no: int, visits: list[VisitItem], transfers: list[TransferItem]
 ) -> list[RuleViolation]:
@@ -745,6 +761,16 @@ def _check_transfer_buffer(
         tr_end_window = tr_end if tr_end is not None else tr_start
         for v in visits:
             if v.start_time is None or v.end_time is None:
+                # ③ 跨城日「合法暂存」王牌卡豁免（2026-12-04 用户拍板 A）：
+                # 装配层把排不下时刻的必去/王牌卡暂留原天、下轮重排；这类卡
+                # 是合法暂存身份，出站闸 _audit_must_coverage 会 demote 到
+                # unplaced + 横幅披露（必去）或披露暂留（created/curated/
+                # tier≤3/pinned）。再记 rule4 error 会是「同一张卡既是合法
+                # 暂存又被校验点名」的矛盾（此前 10 处硬校验的一类）。
+                # 豁免面严格限定为上游受保护身份——普通无时刻卡（如
+                # 「第3天厦门 + 9am 航班」）仍硬失败，不静默漏检。
+                if _is_legit_staged_untimed(v):
+                    continue
                 # Untimed visits are invisible to every downstream check, so
                 # a "day 3 in Xiamen + 9am flight" layout ships silently.
                 # Hard-fail it: the caller must time or relocate the visit.

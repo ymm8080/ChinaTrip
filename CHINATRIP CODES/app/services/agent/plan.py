@@ -9362,6 +9362,14 @@ def _untimed_protected_reason(v: "VisitItem") -> str | None:
     宴秀卡（curated+food）不在此列：取消/让位走簇跟随者既定口径。"""
     if (v.category or "") == "food" and _is_show_banquet_item(v):
         return None
+    # R-1 统一出口（2026-12-04 用户拍板）：必去卡排不下时刻时**永不走
+    # drop 删除通道**——暂留原天待重排，随后由出站闸 _audit_must_coverage
+    # 里的 demote_untimed_musts 降级到 unplaced + 横幅披露（铁律 19 诚实：
+    # 必去不允许无声消失，且四个消失出口收敛到同一个 unplaced 出口）。
+    # 颐和园案（⑥）：此前普通 must（非 created/curated/tier≤3）会被这里
+    # 当残渣删除，等不到后面的 demote——补上 must 身份保护即闭环。
+    if getattr(v, "must", False):
+        return L("点名必去", "a must-visit on your list")
     if getattr(v, "created", False):
         return L("为您手动添加的点位", "your custom pick")
     if getattr(v, "curated", False):
