@@ -74,6 +74,17 @@ def _isolate_plan_session_store(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _reset_amap_breakers():
+    """R89：高德端点熔断状态是模块级的，跨用例会互相污染——一个用例把
+    /v3/direction 熔断，后续用例直接拿到 circuit open。每个用例前后清零。"""
+    from app.services.amap_client import reset_amap_breakers
+
+    reset_amap_breakers()
+    yield
+    reset_amap_breakers()
+
+
+@pytest.fixture(autouse=True)
 def _default_engine_legacy_for_tests(monkeypatch):
     """R29（2026-11-24 用户令「ALWAYS USE CP-SAT」）：产品缺省引擎改为 CP-SAT；
     老回归用例多数是按 legacy 服务形状写的断言，这里显式钉 legacy 作测试基线——

@@ -1,5 +1,6 @@
 import logging
 import re
+import time
 
 import httpx
 
@@ -41,6 +42,71 @@ class AmapServiceUnavailableError(AmapError):
     2026-11-04 实测：/v5/place/around 连续调用约百次后开始返 10002，
     冷却后恢复；与 10021（配额尽）不同，但同样应立即停批而非逐行重试。
     """
+
+
+class AmapCircuitOpenError(AmapServiceUnavailableError):
+    """端点处于熔断冷却期：本轮不再发请求（限流/配额/WAF/连续超时）。
+
+    R89（2026-12-04）：生产实测一次 GET 刷新在高德限流下逐腿重试几十次、
+    每次等满 timeout，把事件循环堵死数分钟——/health 一起不答，用户侧就是
+    「无响应」。熔断期内直接抛本异常，调用方既有的「本腿失败」处理链路原样
+    生效，只是不再等网络。继承 ServiceUnavailable，老调用方无需改动。
+    """
+
+
+# 端点级熔断参数（R89）：按**完整端点路径**记账——高德配额池与风控都是
+# 端点族独立的（代码上方 10021 注释：/place/text 尽时 /place/around 仍可用），
+# 所以 /v5/place/text 被打下不能连坐 /v5/place/around。
+_CAPACITY_COOLDOWN_S = 60.0
+_TIMEOUT_TRIP_AFTER = 5
+_TIMEOUT_COOLDOWN_S = 30.0
+_BREAKERS: dict[str, dict[str, float]] = {}
+
+
+def _breaker(path: str) -> dict[str, float]:
+    state = _BREAKERS.get(path)
+    if state is None:
+        state = {"open_until": 0.0, "timeouts": 0.0}
+        _BREAKERS[path] = state
+    return state
+
+
+def breaker_open_for(path: str) -> bool:
+    """该端点当前是否处于熔断冷却期（观测/测试用）。"""
+    return time.monotonic() < _breaker(path)["open_until"]
+
+
+def reset_amap_breakers() -> None:
+    """清空熔断状态（测试隔离用；生产不调用）。"""
+    _BREAKERS.clear()
+
+
+def _trip_breaker(path: str, reason: str) -> None:
+    state = _breaker(path)
+    state["open_until"] = time.monotonic() + _CAPACITY_COOLDOWN_S
+    state["timeouts"] = 0.0
+    logger.warning(
+        "amap circuit open %ds: %s (%s)", int(_CAPACITY_COOLDOWN_S), path, reason
+    )
+
+
+def _note_timeout(path: str) -> None:
+    state = _breaker(path)
+    state["timeouts"] += 1
+    if state["timeouts"] >= _TIMEOUT_TRIP_AFTER:
+        state["open_until"] = time.monotonic() + _TIMEOUT_COOLDOWN_S
+        state["timeouts"] = 0.0
+        logger.warning(
+            "amap circuit open %ds: %s (consecutive timeouts)",
+            int(_TIMEOUT_COOLDOWN_S),
+            path,
+        )
+
+
+def _note_success(path: str) -> None:
+    state = _breaker(path)
+    state["open_until"] = 0.0
+    state["timeouts"] = 0.0
 
 
 # 阿里云 WAF 对 httpx/python-requests 默认 UA 敏感；浏览器式 UA 降低触发概率。
@@ -414,6 +480,10 @@ class AmapClient:
     async def _request_json(
         self, path: str, params: dict[str, str], *, timeout_seconds: float | None = None
     ) -> dict:
+        # R89：熔断期内零网络直接失败——限流/配额/WAF/连续超时期间，
+        # 逐腿重试只会把读路径拖成分钟级（2026-12-04 生产实测）。
+        if breaker_open_for(path):
+            raise AmapCircuitOpenError(f"amap circuit open: {path}", "circuit_open")
         async with httpx.AsyncClient(
             base_url=self._base_url,
             timeout=timeout_seconds or self._timeout_seconds,
@@ -423,6 +493,7 @@ class AmapClient:
             try:
                 response = await http.get(path, params=params)
             except httpx.TimeoutException as exc:
+                _note_timeout(path)
                 raise AmapTimeoutError("amap request timed out") from exc
             except httpx.RequestError as exc:
                 raise AmapError(f"amap network error: {type(exc).__name__}") from exc
@@ -430,6 +501,7 @@ class AmapClient:
             data = response.json()
         except ValueError as exc:
             if _is_punish_page(response.content):
+                _trip_breaker(path, "waf punish page")
                 raise AmapPunishedError(
                     "amap WAF deny page (bixi punish) — endpoint cooldown"
                 ) from exc
@@ -438,19 +510,36 @@ class AmapClient:
             raise AmapError("amap returned unexpected JSON shape")
         if data.get("status") != "1":
             if _is_quota_exhausted(data):
+                _trip_breaker(path, "quota exhausted")
                 raise AmapQuotaExhaustedError(
                     _as_str(data.get("info")) or "amap daily quota exhausted",
                     _as_str(data.get("infocode")) or "",
                 )
             if _as_str(data.get("infocode")) == "10002":
+                _trip_breaker(path, "service unavailable (10002)")
                 raise AmapServiceUnavailableError(
                     _as_str(data.get("info")) or "amap service unavailable",
                     "10002",
+                )
+            # 2026-12-04 生产实录：info=CUQPS_HAS_EXCEEDED_THE_LIMIT（QPS 限流，
+            # infocode 不是 10002）——此前落到通用 AmapError，调用方按「本腿失败」
+            # 继续敲下一个腿，几十次后就是分钟级卡顿。按容量类同样熔断。
+            _info = (_as_str(data.get("info")) or "").upper()
+            if (
+                "CUQPS" in _info
+                or "EXCEEDED_THE_LIMIT" in _info
+                or "TOO_FREQUENT" in _info
+            ):
+                _trip_breaker(path, "qps limit")
+                raise AmapServiceUnavailableError(
+                    _as_str(data.get("info")) or "amap qps limit",
+                    _as_str(data.get("infocode")) or "",
                 )
             raise AmapError(
                 _as_str(data.get("info")) or "amap request failed",
                 _as_str(data.get("infocode")) or "",
             )
+        _note_success(path)
         return data
 
     async def geocode(self, address: str, *, city: str | None = None) -> dict:
