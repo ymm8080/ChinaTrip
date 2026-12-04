@@ -80,3 +80,11 @@
 ### 大方案判断（不再往下做，理由留档）
 
 solver 模型层**不是空白**：`c01_c04` 的 C-02/C-06 入场闸与远 escap、`c03_travel` 的 C-08 接驳区间替代、`c09_c16` 的班次窗锚与远郊约束、`objectives`/`certificate` 的 access 口径都在。再加「整日锚」重复度高；且并行会话正在同树改 `trip_solver/chunked.py` 与 `trip_orchestrator/session.py`，此时动模型层收益低于风险。引擎侧 `unplaced` 是结构化 chips 而非文本，若要给同样选项属于 H5 改动，另案。
+
+---
+
+## 七、全量门禁与基线变动（12:10）
+
+- 全量 `pytest -q`：**4915 passed, 1 skipped, 1 failed, 6 deselected**（27m26s）。唯一失败 `test_rename_city_candidates_h5.py::test_sw_bumped_for_city_candidate_shell` 是**跑的过程中基线变了**：并行会话随后提交 `94489ed8` 把壳版本断言从「等式」改成「覆盖」口径（v184 的变更日志被 v185 bump 覆盖本就是覆盖关系），并 merge origin 成 `b3f67345`。该用例单跑现已通过，全量失败是过期快照。
+- 新 HEAD `b3f67345` 上复验本会话相关用例：29 passed。
+- 本会话提交序列：`ab051992` → `95b7f42c` → `f7b1d67c` → `dc60e130` → `dc9879de` → `fe461f03` → `d790adb4`。均未 push。
