@@ -159,8 +159,8 @@ def test_site_list_card_wiring_and_i18n_keys():
     assert order == sorted(order), order
     assert 'I18N.tf("plan.sites.confirmPlan", "✅ 确认，按此规划")' in html
     assert (
-        "planConfirmSites(all, must, null, { planRound: true, kept: kept, extra: extraByCity })"
-        in html
+        "planConfirmSites(all, must, null, { planRound: true, "
+        "kept: kept, extra: extraByCity })" in html
     )
     for key in _NEW_KEYS:
         # 行序驱动的四条（extraTitle/wishTitle/plannedTitle/notIncluded）中文
@@ -417,7 +417,8 @@ const has = (n, cls) => n.html.indexOf(cls) >= 0;
 const BLUE = "#2563eb";
 const nameOf = (n) => (n.html.match(/data-name="([^"]+)"/) || [])[1];
 const rows = inner.children.filter(c => has(c, 'class="chips"'))
-  .map(r => r.children.map(n => ({ name: nameOf(n), on: n.style.background === BLUE })));
+  .map(r => r.children.map(n => ({ name: nameOf(n),
+    on: n.style.background === BLUE })));
 const muted = inner.children.filter(x => has(x, 'class="muted"')).map(x => x.html);
 const cap = inner.children.filter(x => has(x, 'site-cap-note'))[0].textContent;
 console.log(JSON.stringify({ rows, muted, cap }));
@@ -490,7 +491,9 @@ await planConfirmSites(["西湖", "灵隐寺"], new Set(["西湖"]), "keep", und
 out.legacy = { posted, msgs: msgs.slice() };
 // 每城补充输入框：只回传仍勾着的（点掉的手填点不发）
 msgs.length = 0; posted = null; planSession.state = "site_confirm";
-await planConfirmSites(kept.concat(["M50创意园", "武康路"]), new Set([...kept, "M50创意园"]), null, { planRound: true, kept: kept, extra: { "上海": ["M50创意园", "武康路"] } });
+await planConfirmSites(
+  kept.concat(["M50创意园", "武康路"]), new Set([...kept, "M50创意园"]),
+  null, { planRound: true, kept: kept, extra: { "上海": ["M50创意园", "武康路"] } });
 out.extra = { posted, msgs: msgs.slice() };
 console.log(JSON.stringify(out));
 })().catch((e) => { console.error(e && e.stack || e); process.exit(1); });

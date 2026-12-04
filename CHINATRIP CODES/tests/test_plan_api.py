@@ -6415,7 +6415,6 @@ def test_engine_seam_brief_named_musts_negation(monkeypatch):
     解析器会把「不去西湖」连否定词一起捞出；D-12 用现成否定闸剔除。
     """
     monkeypatch.setenv("TRIP_SOLVER", "cpsat")
-    from app.services.trip_solver import live as _live
 
     calls = []
     _live, _spy = _brief_must_spy(calls)
@@ -6447,7 +6446,6 @@ def test_engine_seam_brief_named_musts_dedup_wishlist(monkeypatch):
     心愿单披露覆盖，不再重复出「已从简报带入必去」（R19 反重复锚口径）。"""
     monkeypatch.setenv("TRIP_SOLVER", "cpsat")
     from app.services.trip_items import TripItemService
-    from app.services.trip_solver import live as _live
 
     calls = []
     _live, _spy = _brief_must_spy(calls)
