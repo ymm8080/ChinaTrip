@@ -1261,6 +1261,26 @@ def _reseat_arrival_hotel_after_intercity(
     return notes
 
 
+def _has_unfilled_structural_legs(plan) -> bool:
+    """R86b 快路径扫描：盘里是否还有「无班次号的结构腿」。
+
+    判定与 fill_structural_leg_numbers 同源（xfer-* 引擎自造卡 + 班次号
+    双空），保证「扫到＝确实要补」：盘里没有这种腿时读路径零 IO、零查询，
+    不因一次刷新去打时刻表。用户已填班次（intake/手工端点）不算待补。
+    """
+    if plan is None:
+        return False
+    for day in getattr(plan, "days", ()) or ():
+        for it in getattr(day, "items", ()) or ():
+            if not isinstance(it, TransferItem):
+                continue
+            if it.train_no or it.flight_no:
+                continue
+            if str(it.item_id or "").startswith("xfer"):
+                return True
+    return False
+
+
 @router.get("/plan/{session_id}")
 async def get_plan_session(
     session_id: str,
@@ -1373,6 +1393,36 @@ async def get_plan_session(
     # R39d：heal 可能补出午/晚餐卡（补卡晚于 refresh_legs 的 annotate），
     # 落库前补一次「只补缺腿」的腿——新卡（颐和园→12:00 午饭）才有腿；
     # 已有实测腿（leg_source=amap）原样保留。
+    # R86b（2026-12-04）：R86 编辑缝回填上线**之前**已被打坏的盘，刷新即
+    # 自愈——GET 是 H5 刷新/重开页面的唯一恢复口，也是这类盘的唯一活路。
+    # 生产会话 ts-20261203225021285855（10 天 北京/成都/重庆/上海）实测：
+    # 编辑重解出的 xfer-* 腿只剩 08:30 占位、无班次号/车站，而 assumptions
+    # 里还留着开局缝的旧「自动选定 MU1001/G2445」行。口径与四条引擎缝
+    # 完全一致（同一个 helper）：只动无号 xfer 腿，用户已填班次不覆盖，
+    # 查不到班就保留占位卡不造号；无此类腿立即返回（零 IO 快路径）。
+    # 幂等：补完班次号即不再命中，重复刷新不重复查表。
+    if _has_unfilled_structural_legs(session.plan):
+        try:
+            from app.services.trip_solver.leg_numbers import (
+                fill_structural_leg_numbers,
+            )
+
+            _heal_leg_notes = await fill_structural_leg_numbers(
+                session.plan,
+                start_date=getattr(session, "start_date", None),
+                trains=getattr(agent, "_trains", None),
+                flights=getattr(agent, "_flights", None),
+            )
+            if _heal_leg_notes:
+                session.plan.assumptions.extend(_heal_leg_notes)
+                logger.info(
+                    "plan/get %s leg heal: %d note(s)",
+                    session_id,
+                    len(_heal_leg_notes),
+                )
+        except Exception:
+            # 读路径绝不因回填失败而 5xx：占位卡照常下发，下回刷新再试。
+            logger.warning("plan/get: leg backfill failed", exc_info=True)
     annotate_legs(session.plan, only_missing=True)
     _save_session(agent, store, session)
     return _plan_turn_body(session, None, None)
