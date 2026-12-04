@@ -6,7 +6,7 @@ PlanSessionStore per app, dependency overrides only.
 
 import json
 import os
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 import pytest
 from fastapi import FastAPI
@@ -3289,7 +3289,10 @@ def test_text_with_date_skips_intake_card():
     plan = body["plan"]
     assert plan["cities"] == ["北京"]
     assert len(plan["days"]) == 2
-    assert plan["start_date"] == "2026-11-20"
+    # 11-20 当天未过算今年，过了滚下一年（与解析器 candidate < today 同口径）
+    _today = date.today()
+    _year = _today.year if (_today.month, _today.day) <= (11, 20) else _today.year + 1
+    assert plan["start_date"] == f"{_year}-11-20"
 
 
 def test_text_without_date_asks_intake_card():

@@ -58,7 +58,7 @@ def _write(name: str, fixture: dict) -> None:
 def build_g02() -> dict:
     """B-07: tower must respect the entry cap with post-rollback attributes."""
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "source": "golden-fixture",
         "library_version": "poi-snapshot-2026-11-17",
         "request": {
@@ -209,7 +209,8 @@ def build_g04(base: dict) -> dict:
     fixture = copy.deepcopy(base)
     fixture["source"] = "golden-fixture-variant"
     fixture["provenance"] = {
-        "incident": "B-11 endpoint days: arrival/departure times constrain day 1 and the last day",
+        "incident": "B-11 endpoint days: arrival/departure times constrain "
+        "day 1 and the last day",
         "built_at": "2026-11-18",
         "builder": "tests/golden/build_corpus_v1.py",
         "base": "g01.json (ids stripped)",
