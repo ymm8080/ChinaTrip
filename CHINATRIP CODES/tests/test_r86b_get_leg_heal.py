@@ -130,7 +130,9 @@ def _no_service_plan() -> ItineraryPlan:
         cities=["成都", "重庆"],
         start_date="2026-12-07",
         days=[
-            DayPlan(day=1, base_city="成都", items=[_sight("v1", "宽窄巷子", 1, "成都")]),
+            DayPlan(
+                day=1, base_city="成都", items=[_sight("v1", "宽窄巷子", 1, "成都")]
+            ),
             DayPlan(
                 day=2,
                 base_city="重庆",

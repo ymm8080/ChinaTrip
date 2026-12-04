@@ -68,9 +68,7 @@ _XA = ("xa", "兵马俑", "西安", "ct_xa_1", 109.28, 34.39)
 
 
 def _mid_leg(plan):
-    return next(
-        i for i in plan.days[1].items if getattr(i, "item_id", "") == "xfer-d2"
-    )
+    return next(i for i in plan.days[1].items if getattr(i, "item_id", "") == "xfer-d2")
 
 
 def test_lookup_decodes_tuple_encoding():
@@ -136,9 +134,7 @@ def test_closed_return_leg_override_applies():
         _sol([("bj", 1, 540), ("xa", 2, 540), ("xa", 3, 540)]), snap
     )
     legs = [
-        i
-        for i in plan.days[2].items
-        if getattr(i, "item_id", "") == "xfer-return-d3"
+        i for i in plan.days[2].items if getattr(i, "item_id", "") == "xfer-return-d3"
     ]
     assert len(legs) == 1
     leg = legs[0]

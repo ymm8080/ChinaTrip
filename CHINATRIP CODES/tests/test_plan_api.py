@@ -6493,9 +6493,7 @@ def test_legacy_lane_brief_named_musts_unchanged(monkeypatch):
     )
     assert resp.status_code == 200, resp.text
     # legacy 道（1 天）可能无 assumptions 键——用 .get 兜底
-    assert not any(
-        "已从简报带入必去" in a for a in resp.json().get("assumptions", [])
-    )
+    assert not any("已从简报带入必去" in a for a in resp.json().get("assumptions", []))
 
 
 def test_engine_seam_brief_vs_preferences_equivalent(monkeypatch):
@@ -6541,15 +6539,25 @@ def test_save_demotes_untimed_must_instead_of_freezing_grey_card():
     from app.services.itinerary_store import ItineraryRecord
 
     anchor = VisitItem(
-        item_id="v-anchor", name="外滩", day=1, city="上海",
-        start_time=time(9, 0), end_time=time(10, 0),
+        item_id="v-anchor",
+        name="外滩",
+        day=1,
+        city="上海",
+        start_time=time(9, 0),
+        end_time=time(10, 0),
     )
     must_grey = VisitItem(
-        item_id="v-must-grey", name="颐和园", day=1, city="上海", must=True,
-        start_time=None, end_time=None,
+        item_id="v-must-grey",
+        name="颐和园",
+        day=1,
+        city="上海",
+        must=True,
+        start_time=None,
+        end_time=None,
     )
     plan = ItineraryPlan(
-        itinerary_id="it-r90-save", cities=["上海"],
+        itinerary_id="it-r90-save",
+        cities=["上海"],
         days=[DayPlan(day=1, base_city="上海", items=[anchor, must_grey])],
     )
     agent = PlanningAgent(StubAdapter([]))
@@ -6557,29 +6565,38 @@ def test_save_demotes_untimed_must_instead_of_freezing_grey_card():
     store = client.app.dependency_overrides[get_plan_sessions]()
     itin_store = client.app.dependency_overrides[get_store]()
     # 预置行程库记录（save 走 upsert 分支）
-    itin_store.put(ItineraryRecord(
-        itinerary_id="it-r90-save", owner_device_id="device-1",
-        created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
-        plan=plan.model_copy(deep=True),
-    ))
+    itin_store.put(
+        ItineraryRecord(
+            itinerary_id="it-r90-save",
+            owner_device_id="device-1",
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+            plan=plan.model_copy(deep=True),
+        )
+    )
     session = PlanSession(
-        session_id="ts-r90-save", device_id="device-1",
-        cities=["上海"], days=1, must_visits=["颐和园"],
+        session_id="ts-r90-save",
+        device_id="device-1",
+        cities=["上海"],
+        days=1,
+        must_visits=["颐和园"],
     )
     session.plan = plan
     session.state = "ready"
     store.save(session)
 
     resp = client.post(
-        "/api/v1/plan/ts-r90-save/save", json={"name": "R90 save"}, headers=DEVICE_HEADERS
+        "/api/v1/plan/ts-r90-save/save",
+        json={"name": "R90 save"},
+        headers=DEVICE_HEADERS,
     )
     assert resp.status_code == 201, resp.text
     # 冻结快照里：day.items 不再有无时刻必去灰卡；unplaced 里能找到它
     rec = itin_store.get("it-r90-save")
     frozen = rec.plan
-    assert all(
-        i.item_id != "v-must-grey" for i in frozen.days[0].items
-    ), "无时刻必去灰卡不得冻进行程库快照"
+    assert all(i.item_id != "v-must-grey" for i in frozen.days[0].items), (
+        "无时刻必去灰卡不得冻进行程库快照"
+    )
     assert any(u.name == "颐和园" for u in (frozen.unplaced or [])), (
         "必去应降级到 unplaced 可见"
     )

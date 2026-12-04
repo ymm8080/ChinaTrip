@@ -3309,6 +3309,8 @@ def _site_capacity_payload(session) -> dict[str, int]:
     try:
         from app.services.trip_orchestrator.rounds import (
             _SITE_CAP_PER_DAY,
+        )
+        from app.services.trip_orchestrator.rounds import (
             _canonical_city as _cc,
         )
 

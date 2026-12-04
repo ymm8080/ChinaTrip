@@ -694,9 +694,7 @@ def test_site_list_alts_prefers_headliners_and_skips_blocked(monkeypatch):
         PlanSession(session_id="s", device_id="d", cities=["上海"], days=1),
         {"上海": ["外滩"]},
     )
-    assert alts == {
-        "上海": ["头部景点", *[f"景点{i}" for i in range(6)]]
-    }
+    assert alts == {"上海": ["头部景点", *[f"景点{i}" for i in range(6)]]}
     # 心愿面的点不与备选重复（extra_blocked）
     assert many._site_list_alts(
         PlanSession(session_id="s", device_id="d", cities=["上海"], days=1),
@@ -1029,9 +1027,7 @@ def test_confirm_wish_names_ride_as_added_musts(monkeypatch):
         return session, None, ""
 
     monkeypatch.setattr(agent, "_add_must_visits", _fake_add)
-    out = _confirm(
-        client, body["session_id"], [*body["sites"], "田子坊"]
-    ).json()
+    _confirm(client, body["session_id"], [*body["sites"], "田子坊"]).json()
     assert calls == [["田子坊"]]
     assert "田子坊" in _session_of(client, body["session_id"]).must_visits
 

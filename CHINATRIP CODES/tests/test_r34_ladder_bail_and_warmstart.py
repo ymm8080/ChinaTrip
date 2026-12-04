@@ -72,7 +72,9 @@ def test_coverage_retry_passes_first_solution_as_hint(monkeypatch):
 
     monkeypatch.setattr(entry, "solve_trip", fake_solve)
     snap = _snapshot()
-    first = _outcome("c1",)
+    first = _outcome(
+        "c1",
+    )
     out = live._recover_outcome(snap, first, budget_s=3.0)
     assert out is not first
     assert seen == [first.solution]  # warm-started from the incumbent

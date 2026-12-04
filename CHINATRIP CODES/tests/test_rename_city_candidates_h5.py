@@ -26,13 +26,13 @@ def _source() -> str:
 
 def test_rename_panel_opens_with_city_candidate_pool():
     src = _source()
-    assert 'const listCity = () => {' in src
-    assert '/api/pois/candidates?city=' in src
+    assert "const listCity = () => {" in src
+    assert "/api/pois/candidates?city=" in src
     assert "listCity(); // 打开即列出该城候选池" in src
     # 关键字检索路径仍在（用户打字后照旧按名字搜）
-    assert 'const search = () => {' in src
-    assert '/api/pois/search?q=' in src
-    assert 'setTimeout(search, 250)' in src
+    assert "const search = () => {" in src
+    assert "/api/pois/search?q=" in src
+    assert "setTimeout(search, 250)" in src
 
 
 def test_city_candidate_chip_has_bilingual_label():
