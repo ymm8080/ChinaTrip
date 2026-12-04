@@ -196,6 +196,9 @@ async def save_plan(
     store (owner = device; a Bearer account claims it) and freezes one
     immutable snapshot — quota denial answers 402 with the paywall
     trigger, while the working copy stays persisted."""
+    # 2026-10-29 产品规则：保存行程必须登录（规划/打印游客可用）——匿名一律 401
+    if account is None:
+        raise HTTPException(status_code=401, detail="login_required")
     if not x_device_id:
         raise HTTPException(status_code=400, detail="missing_device_id")
     session = store.get(session_id, device_id=x_device_id)

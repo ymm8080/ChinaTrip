@@ -101,7 +101,9 @@ def _make_harness():
     app.dependency_overrides[get_store] = lambda: itins
     app.dependency_overrides[get_entitlement_service] = lambda: entitlement
     app.dependency_overrides[get_itinerary_service] = lambda: ItineraryService(itins)
-    app.dependency_overrides[_account_from_auth] = lambda: None
+    # 保存需登录（2026-10-29）：闸门测试只关心去重/落库，固定一个已登录账号
+    # 绕过 401，不注册真账号。
+    app.dependency_overrides[_account_from_auth] = lambda: "tester"
     app.include_router(plan_router)
     app.include_router(itineraries_router)
     return TestClient(app), store, itins, entitlement

@@ -12,8 +12,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.api.auth import router as auth_router
 from app.api.itineraries import (
     _account_from_auth,
+    get_account_service,
     get_entitlement_service,
     get_store,
 )
@@ -27,6 +29,7 @@ from app.api.plan import (
 )
 from app.api.plan import router as plan_router
 from app.config import Settings, get_settings
+from app.services.accounts import AccountService
 from app.services.agent.plan import (
     PlanningAgent,
     PlanSessionStore,
@@ -39,6 +42,7 @@ from app.services.itinerary import VisitItem
 from app.services.itinerary_store import InMemoryItineraryStore
 from app.services.llm.base import ChatResult
 from app.services.llm.zhipu import LLMError
+from app.services.state_persist import SqliteStateBackend
 
 DEVICE_HEADERS = {"X-Device-ID": "device-1"}
 
@@ -119,8 +123,13 @@ def make_app(agent: PlanningAgent) -> FastAPI:
 
     _task_store = TaskStore(":memory:")
     app.dependency_overrides[get_task_store] = lambda: _task_store
+    # 保存需登录（2026-10-29）：save 用例走真注册/登录链路，账号库用进程内
+    # SQLite（单连接）——每个 app 一份实例（lambda 每请求新建会丢会话），互不串号。
+    _accounts = AccountService(SqliteStateBackend(":memory:"), itineraries)
+    app.dependency_overrides[get_account_service] = lambda: _accounts
     app.include_router(plan_router)
     app.include_router(itineraries_router)
+    app.include_router(auth_router)
     return app
 
 
@@ -473,6 +482,31 @@ def test_sites_confirm_endpoint_writes_only_picked():
 # --- POST /plan/{id}/save：显式落库（2026-10-20 产品规则） -------------------
 
 
+def auth_headers(client: TestClient, username: str = "tester") -> dict:
+    """注册即登录：带 Bearer token 的设备头（保存必须登录，2026-10-29）。"""
+    resp = client.post(
+        "/api/v1/auth/register",
+        json={"username": username, "password": "secret6"},
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 201, resp.text
+    return {**DEVICE_HEADERS, "Authorization": f"Bearer {resp.json()['token']}"}
+
+
+def test_save_requires_login_401():
+    # 匿名（带设备号）点保存：一律 401，H5 弹登录/注册后自动续存
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    client = client_for(agent)
+    body = start(
+        client, {"cities": ["上海"], "days": 1, "preferences": "地标美食"}
+    ).json()
+    resp = client.post(
+        f"/api/v1/plan/{body['session_id']}/save", json={}, headers=DEVICE_HEADERS
+    )
+    assert resp.status_code == 401
+    assert resp.json()["detail"] == "login_required"
+
+
 def test_save_upserts_record_and_freezes_snapshot():
     agent = PlanningAgent(StubAdapter([V0_JSON]))
     client = client_for(agent)
@@ -482,7 +516,9 @@ def test_save_upserts_record_and_freezes_snapshot():
     sid = body["session_id"]
     iid = body["plan"]["itinerary_id"]
     resp = client.post(
-        f"/api/v1/plan/{sid}/save", json={"name": "江浙两日"}, headers=DEVICE_HEADERS
+        f"/api/v1/plan/{sid}/save",
+        json={"name": "江浙两日"},
+        headers=auth_headers(client),
     )
     assert resp.status_code == 201
     meta = resp.json()
@@ -506,7 +542,7 @@ def test_save_persists_start_date_for_old_itineraries():
     resp = client.post(
         f"/api/v1/plan/{sid}/save",
         json={"name": "自愈", "start_date": "2026-11-01"},
-        headers=DEVICE_HEADERS,
+        headers=auth_headers(client),
     )
     assert resp.status_code == 201
     reopened = client.post(
@@ -523,7 +559,9 @@ def test_save_before_any_plan_returns_400():
     assert resp.status_code == 200
     assert resp.json()["state"] == "clarify"
     sid = resp.json()["session_id"]
-    resp = client.post(f"/api/v1/plan/{sid}/save", json={}, headers=DEVICE_HEADERS)
+    resp = client.post(
+        f"/api/v1/plan/{sid}/save", json={}, headers=auth_headers(client)
+    )
     assert resp.status_code == 400
     assert resp.json()["detail"] == "nothing_to_save"
 
@@ -532,16 +570,14 @@ def test_save_unknown_or_foreign_session_404():
     agent = PlanningAgent(StubAdapter([V0_JSON]))
     client = client_for(agent)
     sid = start(client, {"cities": ["上海"], "days": 1}).json()["session_id"]
+    hdrs = auth_headers(client)
+    foreign = {**hdrs, "X-Device-ID": "device-2"}
     assert (
-        client.post(
-            f"/api/v1/plan/{sid}/save", json={}, headers={"X-Device-ID": "device-2"}
-        ).status_code
+        client.post(f"/api/v1/plan/{sid}/save", json={}, headers=foreign).status_code
         == 404
     )
     assert (
-        client.post(
-            "/api/v1/plan/snap_unknown/save", json={}, headers=DEVICE_HEADERS
-        ).status_code
+        client.post("/api/v1/plan/snap_unknown/save", json={}, headers=hdrs).status_code
         == 404
     )
 
@@ -556,7 +592,9 @@ def test_save_quota_denied_returns_402_with_trigger():
     sid = start(
         client, {"cities": ["上海"], "days": 1, "preferences": "地标美食"}
     ).json()["session_id"]
-    resp = client.post(f"/api/v1/plan/{sid}/save", json={}, headers=DEVICE_HEADERS)
+    resp = client.post(
+        f"/api/v1/plan/{sid}/save", json={}, headers=auth_headers(client)
+    )
     assert resp.status_code == 402
     assert resp.json()["detail"]["paywall_trigger"] == "snapshot_limit_hit"
 
@@ -602,12 +640,13 @@ def test_from_itinerary_opens_ready_session_and_round_trips_save():
         },
     ).json()
     iid = saved["plan"]["itinerary_id"]
+    hdrs = auth_headers(client)
     assert saved["plan"]["start_date"] == "2026-10-25"
     assert (
         client.post(
             f"/api/v1/plan/{saved['session_id']}/save",
             json={},
-            headers=DEVICE_HEADERS,
+            headers=hdrs,
         ).status_code
         == 201
     )
@@ -630,7 +669,7 @@ def test_from_itinerary_opens_ready_session_and_round_trips_save():
         client.post(
             f"/api/v1/plan/{body['session_id']}/save",
             json={},
-            headers=DEVICE_HEADERS,
+            headers=hdrs,
         ).status_code
         == 201
     )
@@ -653,7 +692,7 @@ def test_from_itinerary_unknown_or_foreign_id_404():
     client.post(
         f"/api/v1/plan/{saved['session_id']}/save",
         json={},
-        headers=DEVICE_HEADERS,
+        headers=auth_headers(client),
     )
     foreign = {"X-Device-ID": "device-2"}
     assert (

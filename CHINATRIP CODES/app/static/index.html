@@ -1130,6 +1130,7 @@ async function authSubmit() {
       authRender();
       toast(I18N.tf("auth.ok.loggedIn", "已登录：{u}{claimed}").replace("{u}", AUTH.user).replace("{claimed}", r.claimed ? I18N.tf("auth.ok.claimed", "（本设备的行程已并入账号）") : ""));
       itinSavedLoad(); // 带 token 重拉：返回账号名下全部行程（跨设备）
+      planSaveResume(); // 待存行程：登录成功自动续存（2026-10-29 保存需登录）
     } catch (err) { authErr(authErrMsg(err)); }
     return;
   }
@@ -1146,6 +1147,7 @@ async function authSubmit() {
       authRender();
     toast(I18N.tf("auth.ok.registered", "注册成功，已登录：{u}{claimed}").replace("{u}", AUTH.user).replace("{claimed}", r.claimed ? I18N.tf("auth.ok.claimed", "（本设备的行程已并入账号）") : ""));
       itinSavedLoad();
+      planSaveResume(); // 注册即登录：待存行程自动续存
     } catch (err) { authErr(authErrMsg(err)); }
     return;
   }
@@ -1166,6 +1168,7 @@ async function authLogout() {
   try { await api("/api/v1/auth/logout", undefined, "POST"); } catch (err) { /* 服务端失败也继续本地退出 */ }
   localStorage.removeItem("chinatrip_token");
   AUTH.user = null;
+  PENDING_SAVE.plan = null; // 退出登录即弃待存：下次保存重新走登录门
   authRender();
   toast(I18N.tf("auth.ok.loggedOut", "已退出登录：行程恢复按本设备 ID 显示"));
   itinSavedLoad();
@@ -1597,12 +1600,45 @@ function enrichBrief(info, city, name) {
 }
 
 // 满意了点保存才落库（2026-10-20：规划不再自动写行程库）：写库 + 冻结一个不可变快照
+// 保存必须登录（2026-10-29 产品规则：规划/打印游客可用，保存要账号）：
+// 未登录点保存 → 记下待存行程 + 弹登录/注册；authSubmit 成功后 planSaveResume() 自动续存。
+const PENDING_SAVE = { plan: null };
+function planSaveGate(plan) {
+  PENDING_SAVE.plan = plan;
+  toast(I18N.tf("plan.save.needLogin", "保存行程需要账号：请登录或注册，成功后自动继续保存"));
+  authOpen("login");
+}
+function planSaveResume() {
+  if (!PENDING_SAVE.plan || !AUTH.user) return;
+  PENDING_SAVE.plan = null;
+  const btn = document.querySelector('[data-role="plan-save"]');
+  if (btn) btn.click(); // 原保存键还在（弹层只是覆盖）：模拟点击走原保存链路
+  else toast(I18N.tf("plan.save.resumeManual", "已登录——请再点一次「💾 保存行程」完成保存"));
+}
+// 🖨 打印（2026-10-29 游客可打印）：不落库、不登录，直接打印当前规划消息流（iframe 沙箱打印，同 exportPrint 模式）
+function planPrint(plan) {
+  const src = document.getElementById("flow-plan");
+  if (!src || !src.children.length) { toast(I18N.tf("plan.print.empty", "暂无可打印的规划内容")); return; }
+  const title = (plan.cities || []).map(c => I18N.city(c)).join(" → ");
+  const frame = document.createElement("iframe");
+  frame.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden";
+  frame.sandbox = "allow-same-origin allow-modals";
+  frame.onload = () => {
+    try { frame.contentWindow.print(); }
+    finally { setTimeout(() => frame.remove(), 60000); }
+  };
+  frame.srcdoc = '<!doctype html><html lang="' + (I18N.locale() === "en" ? "en" : "zh") + '"><head><meta charset="utf-8"><title>' + esc(title) +
+    '</title><style>body{font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;max-width:760px;margin:0 auto;padding:16px;color:#111;font-size:14px;line-height:1.5}h1{font-size:20px;margin:0 0 12px}.muted{color:#666}img{max-width:100%}button,.btn{display:none}</style></head><body><h1>' +
+    esc(title || I18N.tf("plan.print.title", "我的行程规划")) + "</h1>" + src.innerHTML + "</body></html>";
+  document.body.appendChild(frame);
+}
 function planSaveBar(plan) {
   const bar = el('<div class="dirbar"></div>');
-  const btn = el('<button class="btn">' + I18N.tf("plan.save","💾 保存行程") + "</button>");
+  const btn = el('<button class="btn" data-role="plan-save">' + I18N.tf("plan.save","💾 保存行程") + "</button>");
   btn.onclick = () => busy(btn, async () => {
     const name = (plan.cities || []).join("→") + (planDateIso(1) ? " " + planDateIso(1) : "") + I18N.tf("plan.save.suf"," 保存");
     if (!planSession || !planSession.session_id) { toast(I18N.tf("plan.save.noSession","会话已失效：请重新规划后再保存")); return; }
+    if (!AUTH.user) { planSaveGate(plan); return; } // 2026-10-29：保存要账号——弹登录/注册，成功自动续存
     try {
       const s = await api("/api/v1/plan/" + planSession.session_id + "/save", { name, start_date: PLAN.startDate || undefined });
       btn.remove(); // 只撤保存键，导出/分享/重新规划留在原行（2026-10-24 修复：整行清空会连三键一起抹掉）
@@ -1620,7 +1656,8 @@ function planSaveBar(plan) {
       bar.after(el('<div class="card">' + I18N.tf("plan.saved.pre","✅ 已保存 · 行程编号 ") + "<code>" + esc(plan.itinerary_id) + "</code>" + I18N.tf("plan.saved.snap"," · 快照 v") + s.sync_version + I18N.tf("plan.saved.qOpen","「") + esc(s.name) + I18N.tf("plan.saved.tail","」——「行程」页可查看与恢复") + "</div>"));
       toast(I18N.tf("plan.saved.toast","行程已保存：") + plan.itinerary_id);
     } catch (err) {
-      if (err.status === 402) toast(I18N.tf("plan.saved.quota","免费快照额度（3 个）已用完——行程已存入「行程」页（本次未冻结快照）"));
+      if (err.status === 401) planSaveGate(plan); // 令牌失效等：弹登录，成功后续存
+      else if (err.status === 402) toast(I18N.tf("plan.saved.quota","免费快照额度（3 个）已用完——行程已存入「行程」页（本次未冻结快照）"));
       else failToast(err);
     }
   });
@@ -1666,6 +1703,10 @@ function planSaveBar(plan) {
     bar.appendChild(sh);
     bar.appendChild(re); // 重新规划紧跟分享右边（2026-10-24，不钉最右）
   }
+  // 🖨 打印：游客/登录都可用（2026-10-29），直接打印当前规划，不依赖行程号
+  const pr = el('<button class="btn" data-role="plan-print">' + I18N.tf("plan.print","🖨️ 打印") + "</button>");
+  pr.onclick = () => planPrint(plan);
+  bar.appendChild(pr);
   return bar;
 }
 function violationsNode(vs, title) {

@@ -14,7 +14,9 @@ from datetime import time
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.api.auth import router as auth_router
 from app.api.itineraries import (
+    get_account_service,
     get_entitlement_service,
     get_store,
 )
@@ -22,6 +24,7 @@ from app.api.itineraries import router as itineraries_router
 from app.api.plan import get_plan_sessions, get_planning_agent
 from app.api.plan import router as plan_router
 from app.config import Settings, get_settings
+from app.services.accounts import AccountService
 from app.services.agent.plan import (
     PlanningAgent,
     PlanSessionStore,
@@ -38,6 +41,7 @@ from app.services.itinerary import (
 )
 from app.services.itinerary_store import InMemoryItineraryStore
 from app.services.llm.base import ChatResult
+from app.services.state_persist import SqliteStateBackend
 
 DEVICE_HEADERS = {"X-Device-ID": "device-tsi"}
 
@@ -243,9 +247,25 @@ def make_app(agent):
     app.dependency_overrides[get_entitlement_service] = lambda: EntitlementService(
         InMemoryQuotaStore(), rules=[]
     )
+    # 保存需登录（2026-10-29）：save 用例走真注册/登录链路；单实例（lambda
+    # 每请求新建会丢会话）。
+    _accounts = AccountService(SqliteStateBackend(":memory:"), itineraries)
+    app.dependency_overrides[get_account_service] = lambda: _accounts
     app.include_router(plan_router)
     app.include_router(itineraries_router)
+    app.include_router(auth_router)
     return app
+
+
+def auth_headers(client: TestClient, username: str = "tester") -> dict:
+    """注册即登录：带 Bearer token 的设备头（保存必须登录，2026-10-29）。"""
+    resp = client.post(
+        "/api/v1/auth/register",
+        json={"username": username, "password": "secret6"},
+        headers=DEVICE_HEADERS,
+    )
+    assert resp.status_code == 201, resp.text
+    return {**DEVICE_HEADERS, "Authorization": f"Bearer {resp.json()['token']}"}
 
 
 def test_plan_start_does_not_autopersist_and_save_persists():
@@ -269,7 +289,9 @@ def test_plan_start_does_not_autopersist_and_save_persists():
     assert listed.json() == []
 
     # Explicit save creates the record + first snapshot.
-    saved = client.post(f"/api/v1/plan/{sid}/save", json={}, headers=DEVICE_HEADERS)
+    saved = client.post(
+        f"/api/v1/plan/{sid}/save", json={}, headers=auth_headers(client)
+    )
     assert saved.status_code == 201
     meta = saved.json()
     assert meta["sync_version"] == 1
@@ -313,7 +335,8 @@ def test_plan_message_then_save_freezes_latest_plan():
         == 404
     )
 
-    saved = client.post(f"/api/v1/plan/{sid}/save", json={}, headers=DEVICE_HEADERS)
+    hdrs = auth_headers(client)
+    saved = client.post(f"/api/v1/plan/{sid}/save", json={}, headers=hdrs)
     assert saved.status_code == 201
     got = client.get(f"/api/v1/itineraries/{iid}", headers=DEVICE_HEADERS)
     assert got.status_code == 200
@@ -325,6 +348,6 @@ def test_plan_message_then_save_freezes_latest_plan():
     assert body["snapshots"]  # one immutable snapshot frozen
 
     # Second save: upsert bumps the working copy, freezes another snapshot.
-    second = client.post(f"/api/v1/plan/{sid}/save", json={}, headers=DEVICE_HEADERS)
+    second = client.post(f"/api/v1/plan/{sid}/save", json={}, headers=hdrs)
     assert second.status_code == 201
     assert second.json()["sync_version"] == 2
