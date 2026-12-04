@@ -108,7 +108,39 @@ def _clean_plan() -> ItineraryPlan:
     )
 
 
-def _harness(plan: ItineraryPlan):
+def _no_service_plan() -> ItineraryPlan:
+    """窗内无班实景：成都→重庆 mock 只有 07:30/12:20/17:40，8-12 窗空。
+
+    生产 ts-20261203225021285855 的 d6 就是这条——占位卡是诚实结论，但旧
+    披露还写着「自动选定 train G2445」，卡面与披露各说各话。
+    """
+    xfer = TransferItem(
+        item_id="xfer-d2",
+        day=2,
+        seq=0,
+        from_city="成都",
+        to_city="重庆",
+        mode="train",
+        start_time=dtime(8, 30),
+        end_time=dtime(10, 30),
+        duration_minutes=120,
+    )
+    return ItineraryPlan(
+        itinerary_id="it-r86b-nosvc",
+        cities=["成都", "重庆"],
+        start_date="2026-12-07",
+        days=[
+            DayPlan(day=1, base_city="成都", items=[_sight("v1", "宽窄巷子", 1, "成都")]),
+            DayPlan(
+                day=2,
+                base_city="重庆",
+                items=[xfer, _sight("v2", "洪崖洞", 2, "重庆")],
+            ),
+        ],
+    )
+
+
+def _harness(plan: ItineraryPlan, stale_notes: tuple[str, ...] = ()):
     app = FastAPI()
     store = PlanSessionStore()
     itins = InMemoryItineraryStore()
@@ -129,7 +161,7 @@ def _harness(plan: ItineraryPlan):
         days=len(plan.days),
         state="ready",
         plan=plan,
-        assumptions=[],
+        assumptions=list(stale_notes),
         history=[],
         start_date="2026-12-07",
     )
@@ -152,7 +184,7 @@ def test_get_heals_unfilled_structural_leg_and_persists():
     # 腿窗 (08:00,12:00) 内最早班 = G3 09:00（R84b 窗口语义）
     assert xfer.train_no == "G3"
     assert (xfer.start_time, xfer.end_time) == (dtime(9, 0), dtime(13, 36))
-    assert any("自动选定" in a and "G3" in a for a in saved.plan.assumptions)
+    assert any("自动选定" in a and "G3" in a for a in saved.assumptions)
     # 响应体也必须带上补好的号（卡面口径）
     body = resp.json()
     leg = next(
@@ -184,7 +216,7 @@ def test_get_respects_user_filled_number_and_skips_io(monkeypatch):
     assert xfer.train_no == "G99"
     assert (xfer.start_time, xfer.end_time) == (dtime(8, 30), dtime(10, 30))
     assert calls == []
-    assert not any("自动选定" in a for a in saved.plan.assumptions)
+    assert not any("自动选定" in a for a in saved.assumptions)
 
 
 def test_get_fast_path_queries_no_timetable_when_nothing_to_fill(monkeypatch):
@@ -228,7 +260,37 @@ def test_get_heal_is_idempotent_across_refreshes():
         assert resp.status_code == 200
     saved = store.get(sid, device_id="device-1")
     assert _xfer(saved.plan).train_no == "G3"
-    assert sum(1 for a in saved.plan.assumptions if "自动选定" in a) == 1
+    assert sum(1 for a in saved.assumptions if "自动选定" in a) == 1
+
+
+def test_get_heal_replaces_stale_auto_disclosure():
+    """受损盘实景：回填后旧「自动选定 MU1001/G2445」行必须撤掉。
+
+    生产会话 ts-20261203225021285855 的现场是「卡面无号 + 披露写着上一轮
+    选定的班次」；只回填不撤旧行会变成「3 旧 + 3 新」6 行，卡面与披露照旧
+    各说各话。
+    """
+    stale = ("第2天 北京→上海 自动选定train G2445（按当日时刻表）",)
+    client, store, sid = _harness(_damaged_plan(), stale_notes=stale)
+    resp = client.get(f"/api/v1/plan/{sid}", headers=DEVICE_HEADERS)
+    assert resp.status_code == 200
+    saved = store.get(sid, device_id="device-1")
+    auto = [a for a in saved.assumptions if "自动选定" in a]
+    assert len(auto) == 1
+    assert "G3" in auto[0]
+    assert not any("G2445" in a for a in saved.assumptions)
+
+
+def test_get_drops_stale_claim_when_window_has_no_service():
+    """窗内确实无班：占位卡保留，但旧「已选定」是假声称，必须撤掉。"""
+    stale = ("第2天 成都→重庆 自动选定train G2445（按当日时刻表）",)
+    client, store, sid = _harness(_no_service_plan(), stale_notes=stale)
+    resp = client.get(f"/api/v1/plan/{sid}", headers=DEVICE_HEADERS)
+    assert resp.status_code == 200
+    saved = store.get(sid, device_id="device-1")
+    leg = _xfer(saved.plan)
+    assert leg.train_no is None or leg.train_no == ""
+    assert not any("自动选定" in a for a in saved.assumptions)
 
 
 def test_get_route_source_gate():

@@ -1412,9 +1412,10 @@ async def get_plan_session(
                 start_date=getattr(session, "start_date", None),
                 trains=getattr(agent, "_trains", None),
                 flights=getattr(agent, "_flights", None),
+                assumptions=session.assumptions,
             )
             if _heal_leg_notes:
-                session.plan.assumptions.extend(_heal_leg_notes)
+                session.assumptions.extend(_heal_leg_notes)
                 logger.info(
                     "plan/get %s leg heal: %d note(s)",
                     session_id,
@@ -2008,6 +2009,7 @@ async def start_plan(
                         start_date=trip_session.start_date,
                         trains=getattr(agent, "_trains", None),
                         flights=getattr(agent, "_flights", None),
+                        assumptions=trip_session.assumptions,
                     )
                     if _leg_notes:
                         trip_session.assumptions.extend(_leg_notes)
@@ -2434,6 +2436,7 @@ async def message_plan(
                             start_date=trip_session.start_date,
                             trains=getattr(agent, "_trains", None),
                             flights=getattr(agent, "_flights", None),
+                            assumptions=trip_session.assumptions,
                         )
                         if _leg_notes:
                             trip_session.assumptions.extend(_leg_notes)

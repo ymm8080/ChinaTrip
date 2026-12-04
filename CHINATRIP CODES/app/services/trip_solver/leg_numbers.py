@@ -20,9 +20,54 @@ from __future__ import annotations
 
 import datetime as _dt
 import logging
+import re
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+# 「第3天 北京→成都 自动选定flight MU1001（按当日时刻表）」——本模块自己
+# 生成的披露行。重解/重填后旧行会与新班次并存（卡面已经换号、披露还写着
+# 上一个号），所以要能认出来并撤掉。
+_AUTO_NOTE_RE = re.compile(
+    r"^第(\d+)天 (.+?)→(.+?) 自动选定\w+ (\S+)（按当日时刻表）$"
+)
+
+
+def _drop_superseded_auto_notes(plan, decided: set, extra=None) -> int:
+    """撤掉本次「已重新定班」的腿在旧轮次留下的「自动选定」披露行（R86c）。
+
+    只认自己生成的那一种行（正则全匹配 + (天, 出发城, 到达城) 命中本次重新
+    定过的腿）——不做模糊匹配、不碰用户语境的既有披露。
+
+    `decided` 含两类腿：①本次回填成功的（随后会追加新行，旧行由新行唯一
+    代表）；②窗口内**确实无班**、按既有口径保留占位卡的（此刻旧行是假声称，
+    卡面没有号、披露却写着上一轮选定的班次——正是用户报的「各说各话」）。
+    查询异常（时刻表挂了）不计入 decided：那是没结论，不能拿它删披露。
+
+    `extra` 是调用方真正 append 的那张表：会话级 assumptions 与
+    plan.assumptions 是两张表（2026-12-04 实测：只清 plan 那张，卡面换了号、
+    会话级旧行仍留在下发报文里）。返回撤掉的行数。
+    """
+    owners = []
+    for cand in (getattr(plan, "assumptions", None), extra):
+        if cand and all(cand is not seen for seen in owners):
+            owners.append(cand)
+    if not owners or not decided:
+        return 0
+    dropped = 0
+    for notes in owners:
+        kept: list[Any] = []
+        for note in notes:
+            m = _AUTO_NOTE_RE.match(str(note))
+            if m:
+                key = (int(m.group(1)), m.group(2), m.group(3))
+                if key in decided:
+                    dropped += 1
+                    continue
+            kept.append(note)
+        if len(kept) != len(notes):
+            notes[:] = kept
+    return dropped
 
 
 def _leg_date_iso(start_date: Optional[str], day: int) -> str:
@@ -41,6 +86,7 @@ async def fill_structural_leg_numbers(
     start_date: Optional[str],
     trains=None,
     flights=None,
+    assumptions=None,
 ) -> list[str]:
     """回填引擎结构腿的真实班次；返回用户可见披露列表（空=无变更）。
 
@@ -75,10 +121,12 @@ async def fill_structural_leg_numbers(
         return []
 
     changed: list[str] = []
+    decided: set[tuple] = set()
     for dp, item in structural:
         iso = _leg_date_iso(start_date, dp.day)
         if not iso:
             continue
+        key = (dp.day, item.from_city, item.to_city)
         try:
             # R84b（2026-12-04）：选班尊重腿自身窗口——装配层（R84）
             # 给腿的占位时刻就是窗口语义（上午腿 <12:00，R76 仅出发城
@@ -106,6 +154,7 @@ async def fill_structural_leg_numbers(
                     preferred_window=window,
                 )
                 if opt is None:
+                    decided.add(key)  # 窗内确实无班：占位卡即结论
                     continue
                 item.train_no = opt.train_no
                 item.flight_no = None
@@ -136,6 +185,7 @@ async def fill_structural_leg_numbers(
                         preferred_window=(_dt.time(12, 0), _dt.time(21, 0)),
                     )
                 if opt is None:
+                    decided.add(key)  # 窗内确实无班：占位卡即结论
                     continue
                 item.flight_no = opt.flight_no
                 item.train_no = None
@@ -151,6 +201,8 @@ async def fill_structural_leg_numbers(
             else:
                 continue
             no = item.train_no or item.flight_no
+            if no:
+                decided.add(key)
             changed.append(
                 f"第{dp.day}天 {item.from_city}→{item.to_city} "
                 f"自动选定{item.mode} {no}（按当日时刻表）"
@@ -162,6 +214,16 @@ async def fill_structural_leg_numbers(
                 item.to_city,
                 dp.day,
             )
+
+    # R86c（2026-12-04）：卡面换了号（或确认窗内无班只剩占位），披露却还
+    # 留着上一轮「自动选定 X」——编辑重解/读闸自愈都是「重新定班」，旧行
+    # 必然作废。撤掉本次定过班的腿的旧行：填上的由新追加行唯一代表；窗内
+    # 无班的直接撤（卡面没有号，披露不该还声称选定过），避免「3 旧 + 3 新」
+    # 各说各话。这一步必须在 `if not changed` 之前——只有撤行、没有填号
+    # 的那一类（占位卡）否则永远轮不到。
+    _dropped = _drop_superseded_auto_notes(plan, decided, extra=assumptions)
+    if _dropped:
+        logger.info("leg_numbers: dropped %d superseded auto note(s)", _dropped)
 
     if not changed:
         return []

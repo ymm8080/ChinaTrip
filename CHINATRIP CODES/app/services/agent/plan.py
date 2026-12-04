@@ -23176,6 +23176,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                         start_date=session.start_date,
                         trains=self._trains,
                         flights=self._flights,
+                        assumptions=session.assumptions,
                     )
                     if _leg_notes:
                         session.assumptions.extend(_leg_notes)
@@ -37527,6 +37528,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                         start_date=session.start_date,
                         trains=self._trains,
                         flights=self._flights,
+                        assumptions=session.assumptions,
                     )
                     if _leg_notes:
                         session.assumptions.extend(_leg_notes)

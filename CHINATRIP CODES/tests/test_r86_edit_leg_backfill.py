@@ -88,7 +88,7 @@ def _edited_plan(with_user_number: bool = False) -> ItineraryPlan:
     )
 
 
-def _run_edit(monkeypatch, edited_plan):
+def _run_edit(monkeypatch, edited_plan, stale_notes=()):
     from app.services.trip_solver import live as _live
 
     monkeypatch.setattr(
@@ -96,6 +96,7 @@ def _run_edit(monkeypatch, edited_plan):
     )
     agent = PlanningAgent(StubAdapter([]))
     session = _session_with_plan()
+    session.assumptions.extend(stale_notes)
     diffs = [DiffOp(op="move", item_id="v1", new_day=2)]
     plan, _change, _notes = asyncio.run(
         agent._apply_with_repair(session, diffs, "把故宫挪到第二天")
@@ -134,6 +135,16 @@ def test_edit_seam_backfill_failure_still_delivers(monkeypatch):
     xfer = next(it for d in plan.days for it in d.items if isinstance(it, TransferItem))
     assert xfer.train_no is None
     assert (xfer.start_time, xfer.end_time) == (dtime(8, 30), dtime(10, 30))
+
+
+def test_edit_seam_drops_superseded_auto_disclosure(monkeypatch):
+    """编辑重解换班后，旧「自动选定」行必须撤掉（R86c：卡面与披露同口径）。"""
+    stale = ("第2天 北京→上海 自动选定train G2445（按当日时刻表）",)
+    _plan, session = _run_edit(monkeypatch, _edited_plan(), stale_notes=stale)
+    auto = [a for a in session.assumptions if "自动选定" in a]
+    assert len(auto) == 1
+    assert "G3" in auto[0]
+    assert not any("G2445" in a for a in session.assumptions)
 
 
 def test_edit_seam_source_gate():
