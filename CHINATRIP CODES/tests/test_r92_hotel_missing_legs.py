@@ -18,8 +18,6 @@ THE SAME」——酒店卡没验证（无真坐标）时：
 
 from datetime import time
 
-import pytest
-
 from app.services.itinerary.legs import annotate_legs
 from app.services.itinerary.models import DayPlan, GeoPoint, ItineraryPlan, VisitItem
 

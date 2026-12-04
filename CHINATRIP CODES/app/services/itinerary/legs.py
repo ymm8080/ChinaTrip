@@ -1233,7 +1233,9 @@ def _return_hint_source(detail: dict) -> dict:
     说两遍（与回城卡页脚腿行三处同屏）。班车回程（service_name 在）的
     taxi_minutes 是「落点 → 下一站」真尾段，保留。"""
     if not (detail.get("service_name") or "").strip():
-        return {k: v for k, v in detail.items() if k not in ("taxi_minutes", "next_stop")}
+        return {
+            k: v for k, v in detail.items() if k not in ("taxi_minutes", "next_stop")
+        }
     return detail
 
 
@@ -1478,8 +1480,7 @@ def reconcile_return_projection(plan: ItineraryPlan) -> None:
                     (
                         i
                         for i in day.items
-                        if str(i.item_id or "")
-                        == f"{RETURN_CARD_PREFIX}{item.item_id}"
+                        if str(i.item_id or "") == f"{RETURN_CARD_PREFIX}{item.item_id}"
                     ),
                     None,
                 )
@@ -1784,9 +1785,8 @@ def _attach_hotel_gap_legs(plan: ItineraryPlan) -> None:
         # ② 回酒店腿：夜卡无真坐标（或夜卡缺坐标）→ 当天最后一张停靠卡挂上限腿。
         night = None
         for item in day.items:
-            if (
-                isinstance(item, VisitItem)
-                and str(item.item_id or "").startswith("hotel-night")
+            if isinstance(item, VisitItem) and str(item.item_id or "").startswith(
+                "hotel-night"
             ):
                 night = item
                 break

@@ -274,9 +274,7 @@ class StartNluMixin:
                 if self.open_site_list_preconfirm(session):
                     return session
             except Exception:
-                logger.warning(
-                    "plan: preconfirm site list open failed", exc_info=True
-                )
+                logger.warning("plan: preconfirm site list open failed", exc_info=True)
         session = await self._generate_v0(session)
         # R11（intake 双重应用守卫，2026-11-19）：引擎服务的会话不再跑
         # legacy 落位——引擎快照已含到达/离开时刻与日序，

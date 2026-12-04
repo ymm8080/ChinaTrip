@@ -126,7 +126,7 @@ def _render_card_owner_id(item_id: str | None) -> str | None:
     iid = str(item_id or "")
     for prefix in _RENDER_CARD_PREFIXES:
         if iid.startswith(prefix) and len(iid) > len(prefix):
-            return iid[len(prefix):]
+            return iid[len(prefix) :]
     return None
 
 
@@ -155,9 +155,7 @@ def drop_orphan_render_cards(plan: ItineraryPlan) -> int:
     只清渲染件不动真站点；返回移除张数。"""
     if plan is None:
         return 0
-    site_ids = {
-        i.item_id for d in plan.days for i in d.items if i.item_id
-    }
+    site_ids = {i.item_id for d in plan.days for i in d.items if i.item_id}
     dropped = 0
     for day in plan.days:
         keep = []

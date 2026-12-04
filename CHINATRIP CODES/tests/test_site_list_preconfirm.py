@@ -81,7 +81,9 @@ def test_preconfirm_confirm_runs_generation_once_with_picks():
     agent._generate_v0 = fake_generate  # type: ignore[method-assign]
 
     session, reply, _change = asyncio.run(
-        agent.confirm_sites(session, ["上海博物馆", "城隍庙"], extra={"上海": ["城隍庙"]})
+        agent.confirm_sites(
+            session, ["上海博物馆", "城隍庙"], extra={"上海": ["城隍庙"]}
+        )
     )
     # 确认名单整份进必去（手填补点同权），未勾的预选点记排除
     assert calls, "generation must run exactly once at confirm time"

@@ -20,7 +20,7 @@ from app.api.plan import _measured_leg_snapshot, _restore_measured_legs
 from app.services.agent.plan import PlanningAgent
 from app.services.amap_client import AmapClient
 from app.services.baidu_client import BaiduClient
-from app.services.itinerary.fares import TAXI_DETOUR_FACTOR, estimate_taxi_fare
+from app.services.itinerary.fares import estimate_taxi_fare
 from app.services.itinerary.legs import annotate_legs
 from app.services.itinerary.models import DayPlan, GeoPoint, ItineraryPlan, VisitItem
 from app.services.itinerary.rules import TAXI_HAIL_MINUTES, taxi_leg_min
