@@ -49,6 +49,30 @@ def _reset_plan_lane_singletons(monkeypatch):
     monkeypatch.setattr(_plan_api, "_fast_lane_singleton", None)
 
 
+# 2026-12-04 R86d：会话库隔离——用真 app 的用例（如
+# tests/test_plan_api.py::test_restart_seam_no_stale_intake_carry）没有
+# override get_plan_sessions，就落到 get_plan_sessions() 的进程级单例，
+# 而该单例按 settings.state_db_url=sqlite:///data/h5_state.db 建库——也就是
+# **生产会话库**。实测：单跑那一条用例，生产库多 2 行（start 一行、换局一行）；
+# 生产库 2859 行里 2252 行是 d-r13k / probe-* 这类测试探针设备。
+# 这里把单例预置成临时库：未自行 override 的用例全部自动隔离，行为不变。
+@pytest.fixture(autouse=True, scope="session")
+def _isolate_plan_session_store(tmp_path_factory):
+    import app.api.plan as _plan_api
+    from app.services.state_persist import (
+        PersistentPlanSessionStore,
+        SqliteStateBackend,
+    )
+
+    tmp_db = tmp_path_factory.mktemp("plan_state") / "test_h5_state.db"
+    prev = _plan_api._sessions_singleton
+    _plan_api._sessions_singleton = PersistentPlanSessionStore(
+        SqliteStateBackend(str(tmp_db))
+    )
+    yield tmp_db
+    _plan_api._sessions_singleton = prev
+
+
 @pytest.fixture(autouse=True)
 def _default_engine_legacy_for_tests(monkeypatch):
     """R29（2026-11-24 用户令「ALWAYS USE CP-SAT」）：产品缺省引擎改为 CP-SAT；
