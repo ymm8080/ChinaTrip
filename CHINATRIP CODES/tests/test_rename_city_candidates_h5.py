@@ -52,14 +52,15 @@ def test_sw_bumped_for_city_candidate_shell():
     m = re.search(r"const VERSION = 'v(\d+)';", sw)
     assert m
     assert int(m.group(1)) >= 183
-    # 当前版本自己那一条日志必须写清本功能（不是「扫到任意一条」——旧版本
-    # v182 的日志也含「景点清单确认」，按整文件首条命中会永远指到旧行）
-    line = next(
-        (
-            ln
-            for ln in sw.splitlines()
-            if ln.startswith(f"// v{m.group(1)} ") and "景点清单确认" in ln
-        ),
-        "",
-    )
-    assert line, f"当前版本 v{m.group(1)} 缺本功能的变更日志"
+    # 本功能的日志条目必须**被当前 VERSION 覆盖**（2026-12-04：原先要求
+    # 「当前版本那一条」写成等式，并行会话随后把壳顺延到 v185（IME 组字
+    # 回车修复）就永远红——v184 的条目被 v185 覆盖本来就是覆盖关系）。
+    # 反过来（日志写着 vN 但壳还停在 vN-1）才是漏 bump，那才是要抓的。
+    ours = [
+        ln
+        for ln in sw.splitlines()
+        if ln.startswith("// v") and "景点清单确认" in ln
+    ]
+    assert ours, "sw.js 头部缺本功能的变更日志"
+    versions = [int(re.match(r"// v(\d+)", ln).group(1)) for ln in ours]
+    assert int(m.group(1)) >= max(versions), (m.group(1), versions)
