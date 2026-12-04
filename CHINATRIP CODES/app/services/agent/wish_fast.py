@@ -44,6 +44,9 @@ logger = logging.getLogger(__name__)
 _MAX_TEXT_CHARS = 32
 #: 让位上限（同一天最多挤掉几张低档卡）
 _MAX_EVICT = 3
+#: 整日量级件（远郊专线/班车）的让位上限：它要腾的是一整天（含往返接驳
+#: 常超 7 小时），3 张按市内景点拍的额度不够，但也不能把一天清空。
+_MAX_EVICT_FULL_DAY = 5
 
 #: 句子里出现这些词就不是「单点加心愿」——其它动作/条件交 LLM 主车道
 _BLOCKERS = (
@@ -299,6 +302,34 @@ def _insert_position(day, location: GeoPoint | None) -> int:
         if isinstance(item, VisitItem) and (item.category or "") == "hotel":
             return index
     return len(items)
+
+
+def _round_trip_access_minutes(item: VisitItem) -> int:
+    """该点往返接驳的净占用分钟（单程车上+末段+候车，往返各一份）。
+
+    只认 train/shuttle/ferry 三种有班次的接驳；市内点返回 0，继续走打车
+    模型（与 poi_access.attach_access 的挂载面一致）。候车按档案里的实测
+    值算一份——去程和回程各等一次，这是保守下界，不含等不到车的兜底。
+    """
+    if (item.access_mode or "") not in ("train", "shuttle", "ferry"):
+        return 0
+    service = item.access_service_minutes or 0
+    last = item.access_last_mile_minutes or 0
+    wait = item.access_wait_minutes or 0
+    if service <= 0:
+        return 0
+    return 2 * (service + last + wait)
+
+
+def _max_evict_for(item: VisitItem) -> int:
+    """让位额度按「这个件要占多久」给：整日量级件给整日额度。
+
+    判据用接驳往返 ≥4 小时（240 分钟）——慕田峪这类单程 90 分钟专线+末段
+    8 分钟，往返约 200 分钟已属整日；市内件恒为 0，额度仍是 _MAX_EVICT。
+    """
+    if _round_trip_access_minutes(item) >= 240:
+        return _MAX_EVICT_FULL_DAY
+    return _MAX_EVICT
 
 
 def _is_removable(item: VisitItem) -> bool:
@@ -568,8 +599,20 @@ def _attempt_on_day(
             continue
         other.start_time = None
         other.end_time = None
+    # 接驳档案挂载（R88c）：班次类远郊件必须先挂上专线链，后面的顺排与
+    # 让位才看得见「往返接驳也是占用」。档案源由 PlanningAgent 显式注入
+    # （plan.py 的 configure_profiles）；未注入时 city_profiles 返回 {}，
+    # 行为与本改动前完全一致（测试/离线不被 DB 口径污染）。
+    try:
+        from app.services import poi_access
+
+        poi_access.attach_access(candidate, poi_access.city_profiles(city))
+    except Exception:  # noqa: BLE001 — 档案不可用一律回退打车模型，不阻断快路径
+        logger.warning("plan: access attach failed for %s in %s", name, city)
     plan_mod._fallback_sequence_times(candidate, keep_list_order=True)
-    removed = _evict_until_clean(candidate, day, item, location)
+    removed = _evict_until_clean(
+        candidate, day, item, location, max_evict=_max_evict_for(item)
+    )
     if removed is None:
         logger.info("plan: fast wish no slot for %s on day %s", name, day_no)
         return None
@@ -599,15 +642,25 @@ def _attempt_on_day(
 
 
 def _evict_until_clean(
-    plan: ItineraryPlan, day, new_item: VisitItem, location: GeoPoint | None
+    plan: ItineraryPlan,
+    day,
+    new_item: VisitItem,
+    location: GeoPoint | None,
+    *,
+    max_evict: int | None = None,
 ) -> list[VisitItem] | None:
     """把当天排不上时刻的弱件按「档号大=弱、远者先走」逐张让出，直到当天
     全部有时刻；让位件记入 plan.unplaced（H5 可替换 chips）。
-    返回 None = 让位到顶仍有未排件（整日真装不下，交回主车道）。"""
+    返回 None = 让位到顶仍有未排件（整日真装不下，交回主车道）。
+
+    max_evict：本次让位额度。整日量级的班次件（远郊专线）要腾的是整天，
+    额度由 `_max_evict_for` 给出；缺省沿用 _MAX_EVICT。
+    """
     from app.services.agent import plan as plan_mod
 
+    cap = _MAX_EVICT if max_evict is None else max_evict
     removed: list[VisitItem] = []
-    while len(removed) < _MAX_EVICT:
+    while len(removed) < cap:
         untimed = [
             other
             for other in day.items
