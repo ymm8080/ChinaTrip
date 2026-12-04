@@ -493,7 +493,7 @@ out.legacy = { posted, msgs: msgs.slice() };
 // 每城补充输入框：只回传仍勾着的（点掉的手填点不发）
 msgs.length = 0; posted = null; planSession.state = "site_confirm";
 await planConfirmSites(
-  await planConfirmSites(kept.concat(["M50创意园", "武康路"]), new Set([...kept, "M50创意园"]),
+  kept.concat(["M50创意园", "武康路"]), new Set([...kept, "M50创意园"]),
   null, { planRound: true, kept: kept, extra: { "上海": ["M50创意园", "武康路"] } });
 out.extra = { posted, msgs: msgs.slice() };
 console.log(JSON.stringify(out));
