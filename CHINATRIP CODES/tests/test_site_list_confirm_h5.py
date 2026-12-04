@@ -160,8 +160,7 @@ def test_site_list_card_wiring_and_i18n_keys():
     assert 'I18N.tf("plan.sites.confirmPlan", "✅ 确认，按此规划")' in html
     assert (
         "planConfirmSites(all, must, null, { planRound: true, "
-        "kept: kept, extra: extraByCity })"
-        in html
+        "kept: kept, extra: extraByCity })" in html
     )
     for key in _NEW_KEYS:
         # 行序驱动的四条（extraTitle/wishTitle/plannedTitle/notIncluded）中文
