@@ -310,20 +310,31 @@ def test_block_budget_keeps_total_within_two_single_raises():
 def test_chunked_escalation_real_path_fills_empty_days(monkeypatch):
     # Real enrich/solve/assemble on a small synthetic pool: the merged plan
     # stays well-formed. Tiers are lowered only to keep the suite fast.
-    # 2026-12-04 去抖：0.5 dtime/5s 对 4 天块是边际预算——8 线程组合搜索
-    # 在高负载机器上时而搜不到可行点（块 1 全空、断言 [0,0,0,0,4,4] 红，
-    # 双会话门禁同撞）；断言不变，只把「为套件速度调低」的旋钮抬回
-    # 4× 头部空间（探针实证 2.0/20s 满负载下 [4,4,4,4,4,4] 稳定绿）。
-    monkeypatch.setattr(chunked, "CHUNK_TIER_DET", 2.0)
-    monkeypatch.setattr(chunked, "CHUNK_TIER2_DET", 2.0)
-    monkeypatch.setattr(chunked, "CHUNK_BUDGET_S", 20.0)
-    monkeypatch.setattr(chunked, "CHUNK_MIN_BUDGET_S", 20.0)
+    # 2026-12-04 去抖（二修）：抖源是墙帽，不是 dtime 太小。
+    # 上一版把两个旋钮同比放大 4×（0.5/5s → 2.0/20s），墙钟与搜索量的
+    # 比值没动，于是照样贴在刀锋上（探针实测两块 max_time=20s 全被打满、
+    # Solution.wall_capped=True、单块 20.1s、整测 47s）；搜索走到第几步
+    # 由机器速度决定 → 高负载下块 1 停在可行点之前 → [0,0,0,0,4,4] 红。
+    # 正解是把两个旋钮拆开：dtime 决定搜多少（num_workers=1 + 固定 seed，
+    # 机器无关），墙帽退成纯安全网、不再参与决定结果。
+    # 探针实证 det=0.5 / wall=90s：两块 7.8s、wall_capped=False、
+    # [4,4,4,4,4,4]；整测 18.5s，比旧口径还快一半。
+    monkeypatch.setattr(chunked, "CHUNK_TIER_DET", 0.5)
+    monkeypatch.setattr(chunked, "CHUNK_TIER2_DET", 0.5)
+    monkeypatch.setattr(chunked, "CHUNK_BUDGET_S", 90.0)
+    monkeypatch.setattr(chunked, "CHUNK_MIN_BUDGET_S", 90.0)
     # must be a well-formed engine plan and strictly fuller than the old one.
     # 30 sights: the first chunk must not starve the second one.
     snap = _snapshot(days=6, candidates=[_cand(i) for i in range(30)])
     old = _outcome(_plan([0, 0, 0, 0, 0, 0]))
     out = chunked.try_chunked_escalation(snap, old, 3.0)
     assert out is not None and out.engine == "cpsat"
+    # 墙帽一响，这条用例测的就不是引擎，而是机器负载（chunked 已经把
+    # 任一块的 wall_capped 透传到合并解）。先在这里挂，下一次红的时候
+    # 直接读出「预算被打满」，不必从空块倒推求解器为什么没搜到点。
+    assert not out.solution.wall_capped, (
+        "墙帽截断：本次运行被机器负载污染，结果不可复现"
+    )
     assert [d.day for d in out.plan.days] == [1, 2, 3, 4, 5, 6]
     sights = [
         sum(
