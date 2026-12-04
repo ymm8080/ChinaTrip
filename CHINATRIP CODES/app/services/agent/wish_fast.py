@@ -447,6 +447,86 @@ def _rank_days(days, location: GeoPoint | None) -> list[int]:
     return [day for _km, day in scored]
 
 
+#: 顺排日窗（plan.py:13191 的 9:00…21:30）——只用来给「加一天装不装得下」
+#: 一个保守判断，不参与实际排期，也不改变求解口径。
+_DAY_WINDOW_MIN = 750
+
+
+def _effective_occupancy_minutes(poi: dict, city: str) -> int:
+    """这个心愿真正要占多少分钟：游览时长 + 往返接驳（班次件）。
+
+    与 _round_trip_access_minutes 同一口径；此处从 poi dict 直接算（落位
+    失败时还没有 VisitItem）。档案源未注入时只算游览时长，行为与旧版一致。
+    """
+    try:
+        base = int(
+            poi.get("suggested_duration_min") or poi.get("duration_min") or 0
+        )
+    except (TypeError, ValueError):
+        base = 0
+    if base <= 0:
+        base = 90
+    try:
+        from app.services import poi_access
+
+        prof = poi_access.profile_for(city, str(poi.get("name") or "")) or {}
+    except Exception:  # noqa: BLE001 — 档案读失败一律按纯游览时长算
+        prof = {}
+    if (prof.get("access_mode") or "") not in ("train", "shuttle", "ferry"):
+        return base
+    try:
+        service = int(prof.get("access_service_minutes") or 0)
+        wait = int(prof.get("access_wait_minutes") or 0)
+        last = int(prof.get("access_last_mile_minutes") or 0)
+    except (TypeError, ValueError):
+        return base
+    if service <= 0:
+        return base
+    return base + 2 * (service + wait + last)
+
+
+def _unplaced_options(plan: ItineraryPlan, *, city: str, poi: dict) -> dict:
+    """排不下时算出「哪天最空 / 加一天能否装下 / 撤哪几张能腾位」。
+
+    纯读盘、零修改：只是给用户的可操作选项，不承诺这样改一定能排进去。
+    """
+    days = [d for d in plan.days if _city_eq(d.base_city, city)] or list(plan.days)
+    rows: list[dict] = []
+    for day in days:
+        visits = [
+            it
+            for it in day.items
+            if isinstance(it, VisitItem)
+            and (it.category or "") not in ("food", "hotel")
+        ]
+        minutes = sum(int(it.duration_minutes or 0) for it in visits)
+        weak = sorted(
+            (it for it in visits if _is_removable(it)),
+            key=lambda it: _victim_key(it, None),
+            reverse=True,
+        )[:3]
+        rows.append(
+            {
+                "day": day.day,
+                "visits": len(visits),
+                "minutes": minutes,
+                "weak": [it.name for it in weak],
+            }
+        )
+    least = (
+        min(rows, key=lambda r: (r["visits"], r["minutes"], r["day"])) if rows else None
+    )
+    needed = _effective_occupancy_minutes(poi, city)
+    return {
+        "least_day": least["day"] if least else None,
+        "least_visits": least["visits"] if least else 0,
+        "least_hours": round(least["minutes"] / 60.0, 1) if least else 0.0,
+        "weak": least["weak"] if least else [],
+        "effective_hours": round(needed / 60.0, 1),
+        "add_day_fits": 0 < needed <= _DAY_WINDOW_MIN,
+    }
+
+
 def _insert_positions(day, location: GeoPoint | None) -> list[int]:
     """插位候选：最近邻之后 → 最近邻之前 → 队尾（先试不让位的）。"""
     items = day.items
@@ -1193,6 +1273,9 @@ async def try_fast_wish(agent, session, text: str, diag: dict | None = None):
                 "city": city or "",
                 "duration_min": poi.get("suggested_duration_min")
                 or poi.get("duration_min"),
+                # R88d：附言不能再只给方向——把「哪天最空/加一天能否装下/
+                # 撤哪几张」算好带出去。纯读盘，不改变 fast path 的返回语义。
+                "options": _unplaced_options(plan, city=city or "", poi=poi),
             }
         return None
     if _hard_messages(placement.plan) - before:

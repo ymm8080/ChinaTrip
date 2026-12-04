@@ -49,6 +49,49 @@ def _unplaced_wish_note(diag: dict) -> str:
         text_h = f"{hours:g}"
         hours_zh = f"建议停留约 {text_h} 小时，"
         hours_en = f"it needs about {text_h}h and "
+
+    # R88d：诊断里带了快路径算好的选项时，给具体答案而不是方向。
+    # 没带（旧调用方/既有测试）时保持原措辞，附言仍是纯确定性文本。
+    opts = info.get("options") or {}
+    if opts:
+        eff = opts.get("effective_hours")
+        day = opts.get("least_day")
+        weak = [str(n) for n in (opts.get("weak") or []) if str(n).strip()]
+        if day:
+            where_zh = f"{city}第 {day} 天" if city else f"第 {day} 天"
+            where_en = f"day {day} in {city}" if city else f"day {day}"
+        else:
+            where_zh = f"{city}的天数" if city else "现有天数"
+            where_en = f"the {city} days" if city else "the current days"
+
+        zh = f"另外，「{name}」这趟暂时排不下："
+        en = f"Also, {name} doesn't fit this trip yet: "
+        if isinstance(eff, (int, float)) and eff > 0:
+            zh += f"游览加往返接驳按约 {eff:g} 小时算，实际是一整天；"
+            en += (
+                f"visiting plus round-trip access takes about {eff:g}h "
+                "— effectively a whole day; "
+            )
+        else:
+            zh += hours_zh
+            en += hours_en
+        if day is not None:
+            visits = opts.get("least_visits", 0)
+            load = opts.get("least_hours", 0.0)
+            zh += f"{where_zh}最空（现有 {visits} 个景点、约 {load:g} 小时）；"
+            en += f"{where_en} is the emptiest ({visits} sights, about {load:g}h); "
+        if opts.get("add_day_fits"):
+            zh += "加一天装得下，"
+            en += "adding one day would fit, "
+        else:
+            zh += "即使加一天也偏紧，"
+            en += "even adding a day would be tight, "
+        if weak:
+            zh += f"或说「换掉 {'、'.join(weak[:2])}」腾位；"
+            en += f"or say \"swap out {', '.join(weak[:2])}\" to free the day; "
+        zh += "也可以指定哪天去。"
+        en += "or tell me which day to use."
+        return L(zh, en)
     where_zh = f"{city}的天数" if city else "现有天数"
     where_en = f"the {city} days" if city else "the current days"
     return L(
