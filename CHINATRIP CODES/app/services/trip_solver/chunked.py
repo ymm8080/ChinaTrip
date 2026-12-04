@@ -20,10 +20,29 @@ from .types import FactSnapshot, Solution, validate_snapshot
 logger = logging.getLogger(__name__)
 
 CHUNK_MAX_DAYS = 4
+# R83 墙帽悬崖（2026-12-04 实测）：每块的墙钟是 max_time_in_seconds，而搜索量
+# 由 dtime 定档；块预算 45s/块（2 块）对 4.0 dtime 只有 ~2–3× 余量，机器一忙
+# 墙帽就先于 dtime 触发，同一快照在空载/满载下解出不同行程。要彻底消掉这个
+# 悬崖只有两条路，且都有代价——抬墙帽（最坏延迟翻倍）或降 dtime（少搜一点、
+# 排得更松）。此处暂不动数字：先把「被墙帽啃掉一半的块」拦在承接之外
+# （见 _solve_prepared），让负载只影响「能不能拿到增益」，不影响「拿到的增益
+# 是不是残缺」。若线上 wall-capped 占比不可忽略，再按代价最低的那条调。
 CHUNK_BUDGET_S = 45.0  # same ceiling as the single-solve escalation
 CHUNK_MIN_BUDGET_S = 20.0
 CHUNK_TIER_DET = 4.0
 CHUNK_TIER2_DET = 4.0
+
+#: 与 live._empty_plan_days 同口径：这些类别的行不算「当天有内容」。
+_NON_PLACEMENT_CATEGORIES = ("food", "hotel", "transport", "transfer")
+
+
+def _placement_count(solution) -> int:
+    """一天/一块里真正落下去的景点数（食宿行不计）。"""
+    return sum(
+        1
+        for item in (getattr(solution, "items", None) or ())
+        if (getattr(item, "category", "") or "") not in _NON_PLACEMENT_CATEGORIES
+    )
 
 
 @dataclass(frozen=True)
@@ -281,6 +300,28 @@ def _solve_prepared(prepared, budget_s):
         )
         if solution.status not in ("OPTIMAL", "FEASIBLE"):
             return None
+        if getattr(solution, "wall_capped", False):
+            # 墙帽截断出来的 FEASIBLE 不是「引擎确定解」：可能整块只剩食宿行、
+            # 一个落点都没排上。合并后它仍然「严格更优」于全空的原盘，于是
+            # 用户会拿到一句「分 N 段重解」加几天连内容都没有的行程——这比
+            # 不被升级更糟。增益路径只接完整块，不接被机器负载啃掉一半的块。
+            if not _placement_count(solution):
+                logger.warning(
+                    "trip_solver: chunked block wall-capped with no placement; "
+                    "abandon chunked block=%s days=%d-%d wall_ms=%r",
+                    block.city,
+                    block.start,
+                    block.end,
+                    getattr(solution, "wall_ms", None),
+                )
+                return None
+            logger.info(
+                "trip_solver: chunked block wall-capped but partly placed; "
+                "serving partial block=%s days=%d-%d",
+                block.city,
+                block.start,
+                block.end,
+            )
         for item in solution.items:
             cand = next((c for c in sub.candidates if c.cid == item.cid), None)
             if cand is not None and cand.kind == "fill":
