@@ -24,6 +24,44 @@ FILL_REWARD = 100
 # venue_strand 拆簇 −60（近簇跨日无伴）→ 同日共处 +60；
 # no_entertainment −40/程（2026-11-03 拍板）→ 娱乐在场 +40
 NEAR_PAIR_COLOCATE_REWARD = 100  # R4r2: 压过 −60 拆簇罚的携带成本
+
+#: R87：近距对建式上限——剪枝后存活对按距离升序封顶，防超大请求集把
+#: tier② 撑爆（替代旧 R5「候选 >20 整体关停」：长行程/分块求解单块候选
+#: 轻松 >20，聚簇奖励曾因此整体缺席——实盘 外滩 day9 / 黄浦江游览 day10）。
+MAX_NEAR_COLOCATE_PAIRS = 500
+
+
+def _near_colocate_pairs(snapshot) -> list:
+    """R1 拆簇镜像选对面（R3a 剪枝同源口径）：requested 参与 + 同城 +
+    直线 ≤NEAR_SAMEDAY_KM + 双坐标在场。
+
+    先剪枝后建式——CP 成本钉在存活对数上，与候选总数无关。返回
+    [(a, b, km)]，按距离升序、封顶 MAX_NEAR_COLOCATE_PAIRS。
+    """
+    from app.services.itinerary.solver import NEAR_SAMEDAY_KM as _near_km
+
+    from ..inputs.travel import haversine_km as _hk
+
+    cands = list(snapshot.candidates)
+    pairs = []
+    for i, a in enumerate(cands):
+        for b in cands[i + 1 :]:
+            # requested-involved pruning (R3a): fill×fill colocate is
+            # secondary — keeps the pair count provable at trip scale
+            if not (a.rid or b.rid):
+                continue
+            if a.lon is None or a.lat is None or b.lon is None or b.lat is None:
+                continue
+            if a.city and b.city and a.city != b.city:
+                continue  # C-07 已禁跨城同日，不必奖励
+            km = _hk(a.lon, a.lat, b.lon, b.lat)
+            if km > _near_km:
+                continue
+            pairs.append((a, b, km))
+    pairs.sort(key=lambda p: p[2])
+    return pairs[:MAX_NEAR_COLOCATE_PAIRS]
+
+
 # R4r2: C-12c 上午单点闸的伴随激励——没有它求解器会整体避开上午
 # （0 个上午点不违反 ≤1 闸）导致 blank_morning −80/天
 MORNING_OCCUPIED_REWARD = 40
@@ -389,44 +427,36 @@ def _preference(
                     model.Add(start < _threshold).OnlyEnforceIf([lit, late.Not()])
                     positive.append(_weight * late)
 
-    # R1 拆簇镜像：近距对（打分器 _near_mate_km 同源口径，取
-    # solver.NEAR_SAMEDAY_KM）同日共处奖励——O(对数) 公式：dayVar
-    # 相等 ⇔ 同日（双方都已排），不按 天×对 展开防爆项
-    from app.services.itinerary.solver import NEAR_SAMEDAY_KM as _near_km
-
-    from ..inputs.travel import haversine_km as _hk
-
-    cands = list(snapshot.candidates)
-    if len(cands) > 20:
-        cands = []  # R5: trip 规模跳过 colocate（dayVar 对是 tier② 主成本）
-    for i, a in enumerate(cands):
-        for b in cands[i + 1 :]:
-            # requested-involved pruning (R3a): fill×fill colocate is
-            # secondary — keeps the pair count provable at trip scale
-            # (g11 tier② timed out at 0.4 dtime with all-pairs)
-            if not (a.rid or b.rid):
-                continue
-            if a.lon is None or a.lat is None or b.lon is None or b.lat is None:
-                continue
-            if a.city and b.city and a.city != b.city:
-                continue  # C-07 已禁跨城同日，不必奖励
-            if _hk(a.lon, a.lat, b.lon, b.lat) > _near_km:
-                continue
-            day_a = sum(day * bundle.presence[(a.cid, day)] for day in bundle.days)
-            day_b = sum(day * bundle.presence[(b.cid, day)] for day in bundle.days)
-            bp = model.NewBoolVar("obj_bp_%s_%s" % (a.cid, b.cid))
-            pa = model.NewBoolVar("obj_pa_%s" % a.cid)
-            pb = model.NewBoolVar("obj_pb_%s" % b.cid)
-            model.AddMaxEquality(pa, [bundle.presence[(a.cid, d)] for d in bundle.days])
-            model.AddMaxEquality(pb, [bundle.presence[(b.cid, d)] for d in bundle.days])
-            model.AddBoolAnd([pa, pb]).OnlyEnforceIf(bp)
-            model.AddBoolOr([pa.Not(), pb.Not()]).OnlyEnforceIf(bp.Not())
-            rb = model.NewBoolVar("obj_near_%s_%s" % (a.cid, b.cid))
-            # 只锁等向+双排守卫：最大化驱动 rb=1（等日且双排）；
-            # 双未排（0==0）拿不到——bp=0 挡住。无 ≠ 分支（会双未排矛盾）
-            model.Add(day_a == day_b).OnlyEnforceIf(rb)
-            model.AddImplication(rb, bp)
-            positive.append(NEAR_PAIR_COLOCATE_REWARD * rb)
+    # R1 拆簇镜像：近距对同日共处奖励——O(对数) 公式：dayVar 相等 ⇔
+    # 同日（双方都已排），不按 天×对 展开防爆项。R87：选对面抽成
+    # _near_colocate_pairs（先剪枝后建式，成本钉在存活对数上），撤除
+    # R5「>20 候选整体关停」——聚簇奖励在任意行程规模都在场；dayVar/
+    # 双排 lit 按候选缓存，不再按对重复建式。
+    day_expr: dict = {}
+    placed_lit: dict = {}
+    for a, b, _pair_km in _near_colocate_pairs(snapshot):
+        for _c in (a, b):
+            if _c.cid not in day_expr:
+                day_expr[_c.cid] = sum(
+                    day * bundle.presence[(_c.cid, day)] for day in bundle.days
+                )
+                _pl = model.NewBoolVar("obj_pa_%s" % _c.cid)
+                model.AddMaxEquality(
+                    _pl, [bundle.presence[(_c.cid, d)] for d in bundle.days]
+                )
+                placed_lit[_c.cid] = _pl
+        day_a = day_expr[a.cid]
+        day_b = day_expr[b.cid]
+        bp = model.NewBoolVar("obj_bp_%s_%s" % (a.cid, b.cid))
+        pa = placed_lit[a.cid]
+        pb = placed_lit[b.cid]
+        model.AddBoolAnd([pa, pb]).OnlyEnforceIf(bp)
+        model.AddBoolOr([pa.Not(), pb.Not()]).OnlyEnforceIf(bp.Not())
+        rb = model.NewBoolVar("obj_near_%s_%s" % (a.cid, b.cid))
+        # 只锁等向+双排守卫：最大化驱动 rb=1（等日且双排）；无 ≠ 分支
+        model.Add(day_a == day_b).OnlyEnforceIf(rb)
+        model.AddImplication(rb, bp)
+        positive.append(NEAR_PAIR_COLOCATE_REWARD * rb)
 
     # R1 娱乐镜像：全程 ≥1 娱乐/演出类在场
     ent_lits = [

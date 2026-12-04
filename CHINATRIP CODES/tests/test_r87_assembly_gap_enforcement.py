@@ -1,0 +1,337 @@
+"""R87 装配出口铁律 4/7 收口测试（2026-12-04）。
+
+病根（生产会话 ts-20261203225021285855 实锤 + 离线复现 11 错）：
+* push_after_intercity 首卡地板 30（铁律 4 要 90）、连续推卡 0 分钟贴排
+  （铁律 7）、酒店晨卡被推过腿、窗内钉卡原样交付；
+* attach_meal_cards 把真餐厅餐卡贴缝插进景点之间（gap 0 双侧）；
+* 编辑链（edit_session_via_trip_solver）只 materialize+compact，无 push。
+
+修复：reseat_cards_inside_transfer_window（腿窗让位，装配+GET 读闸共用）
++ push_after_intercity 三修 + enforce_travel_gaps（装配出口铁律 7 收口，
+与 rules.travel_gap_violations 同一腿公式）。
+"""
+
+from __future__ import annotations
+
+from datetime import time
+
+from app.services.itinerary.models import (
+    DayPlan,
+    GeoPoint,
+    ItineraryPlan,
+    TransferItem,
+    VisitItem,
+)
+from app.services.itinerary.rules import travel_gap_needed, validate_plan
+from app.services.trip_solver.assembly.materialize import (
+    enforce_travel_gaps,
+    push_after_intercity,
+    reseat_cards_inside_transfer_window,
+)
+
+# 北京两点 ~12.9km（圆明园/颐和园原型）；上海两点 ~2.3km
+LOC_A = GeoPoint(lon=116.3136, lat=40.0021)
+LOC_B = GeoPoint(lon=116.2749, lat=39.9987)
+LOC_C = GeoPoint(lon=116.4947, lat=39.9841)
+
+
+def _visit(
+    item_id,
+    name,
+    day,
+    start,
+    end,
+    *,
+    loc=None,
+    category="park",
+    pinned=False,
+    must=False,
+    city="北京",
+):
+    return VisitItem(
+        item_id=item_id,
+        name=name,
+        city=city,
+        day=day,
+        category=category,
+        location=loc,
+        start_time=start,
+        end_time=end,
+        duration_minutes=(end.hour * 60 + end.minute)
+        - (start.hour * 60 + start.minute),
+        pinned=pinned,
+        must=must,
+    )
+
+
+def _xfer(day, start, end, *, from_city="北京", to_city="成都"):
+    return TransferItem(
+        item_id=f"xfer-d{day}",
+        day=day,
+        seq=1,
+        from_city=from_city,
+        to_city=to_city,
+        mode="train",
+        start_time=start,
+        end_time=end,
+        duration_minutes=(end.hour * 60 + end.minute)
+        - (start.hour * 60 + start.minute),
+    )
+
+
+def _plan(days_items):
+    return ItineraryPlan(
+        itinerary_id="it-r87",
+        cities=["北京", "成都"],
+        days=[DayPlan(day=d, base_city=c, items=items) for d, c, items in days_items],
+    )
+
+
+def _gap_violations(plan):
+    rep = validate_plan(plan, poi_hours=[])
+    return [
+        v
+        for v in rep.violations
+        if v.rule_id in (4, 7) and str(v.severity).endswith("error")
+    ]
+
+
+# --- push_after_intercity -------------------------------------------------
+
+
+def test_push_first_card_gets_intercity_buffer_not_30():
+    """首卡地板=90（铁律 4）：腿 08:30-11:00，11:30 的卡必须推到 ≥12:30。"""
+    sight = _visit(
+        "v1", "宽窄巷子", 3, time(11, 30), time(13, 0), loc=LOC_A, city="成都"
+    )
+    plan = _plan([(3, "成都", [_xfer(3, time(8, 30), time(11, 0)), sight])])
+    push_after_intercity(plan)
+    assert (sight.start_time.hour, sight.start_time.minute) == (12, 30)
+    assert not _gap_violations(plan)
+
+
+def test_push_consecutive_cards_keep_travel_gap():
+    """连续被推的两张卡之间必须保腿（旧游标打包=0 分钟贴排）。"""
+    a = _visit("v1", "圆明园", 3, time(9, 0), time(10, 30), loc=LOC_A, city="成都")
+    b = _visit("v2", "颐和园", 3, time(10, 30), time(12, 30), loc=LOC_B, city="成都")
+    plan = _plan([(3, "成都", [_xfer(3, time(8, 30), time(11, 0)), a, b])])
+    push_after_intercity(plan)
+    need = travel_gap_needed(a, b)
+    assert need
+    gap = (b.start_time.hour * 60 + b.start_time.minute) - (
+        a.end_time.hour * 60 + a.end_time.minute
+    )
+    assert gap >= need
+    assert not _gap_violations(plan)
+
+
+def test_morning_card_clamped_before_leg():
+    """酒店晨卡钳回腿前（腿始−90 收工），不再被推过腿。"""
+    morning = _visit(
+        "hotel-morning-d3",
+        "🏨 从酒店出发",
+        3,
+        time(8, 30),
+        time(9, 0),
+        category="hotel",
+        city="成都",
+    )
+    sight = _visit(
+        "v1", "宽窄巷子", 3, time(9, 30), time(11, 0), loc=LOC_A, city="成都"
+    )
+    plan = _plan([(3, "成都", [morning, _xfer(3, time(8, 30), time(11, 0)), sight])])
+    push_after_intercity(plan)
+    assert (morning.end_time.hour, morning.end_time.minute) == (7, 0)
+    assert not _gap_violations(plan)
+
+
+def test_pinned_card_inside_window_reseated_with_note():
+    """窗内钉卡（人还在腿上）落地重排+披露；腿后钉卡不动。"""
+    pinned_in = _visit(
+        "v1",
+        "长江索道",
+        6,
+        time(9, 0),
+        time(9, 30),
+        loc=LOC_A,
+        pinned=True,
+        city="成都",
+    )
+    pinned_after = _visit(
+        "v2",
+        "洪崖洞",
+        6,
+        time(15, 0),
+        time(17, 0),
+        loc=LOC_B,
+        pinned=True,
+        city="成都",
+    )
+    plan = _plan(
+        [(6, "成都", [_xfer(6, time(8, 30), time(10, 30)), pinned_in, pinned_after])]
+    )
+    push_after_intercity(plan)
+    assert (pinned_in.start_time.hour, pinned_in.start_time.minute) == (12, 0)
+    assert (pinned_after.start_time.hour, pinned_after.start_time.minute) == (15, 0)
+    assert any("长江索道" in n and "落地后" in n for n in plan.assumptions)
+    assert not _gap_violations(plan)
+
+
+def test_reseat_skips_evening_return_leg():
+    """傍晚返程腿不处理（离城侧归 C-05 顶盖）。"""
+    sight = _visit("v1", "天坛", 4, time(16, 0), time(17, 30), loc=LOC_A)
+    plan = _plan([(4, "北京", [sight, _xfer(4, time(17, 0), time(19, 30))])])
+    assert reseat_cards_inside_transfer_window(plan) == []
+    assert (sight.start_time.hour, sight.start_time.minute) == (16, 0)
+
+
+def test_reseat_idempotent():
+    morning = _visit(
+        "hotel-morning-d3",
+        "🏨 从酒店出发",
+        3,
+        time(8, 30),
+        time(9, 0),
+        category="hotel",
+        city="成都",
+    )
+    plan = _plan([(3, "成都", [morning, _xfer(3, time(8, 30), time(11, 0))])])
+    assert reseat_cards_inside_transfer_window(plan)
+    assert reseat_cards_inside_transfer_window(plan) == []
+
+
+# --- enforce_travel_gaps --------------------------------------------------
+
+
+def test_enforce_meal_wedged_between_sights_gets_legs():
+    """真餐厅餐卡贴缝（双侧 gap 0）→ 餐卡与后卡顺移出腿（复现盘 day3 原型）。"""
+    a = _visit("v1", "杜甫草堂", 3, time(12, 0), time(14, 15), loc=LOC_A, city="成都")
+    meal = _visit(
+        "meal-lunch-3",
+        "蜀九香火锅",
+        3,
+        time(14, 15),
+        time(15, 15),
+        loc=LOC_B,
+        category="food",
+        city="成都",
+    )
+    b = _visit("v2", "环球中心", 3, time(15, 15), time(19, 15), loc=LOC_C, city="成都")
+    plan = _plan([(3, "成都", [a, meal, b])])
+    assert _gap_violations(plan)  # 修复前确有违规
+    notes = enforce_travel_gaps(plan)
+    assert notes
+    need1 = travel_gap_needed(a, meal)
+    need2 = travel_gap_needed(meal, b)
+    assert (meal.start_time.hour * 60 + meal.start_time.minute) >= (
+        a.end_time.hour * 60 + a.end_time.minute
+    ) + (need1 or 0)
+    assert (b.start_time.hour * 60 + b.start_time.minute) >= (
+        meal.end_time.hour * 60 + meal.end_time.minute
+    ) + (need2 or 0)
+    assert not _gap_violations(plan)
+
+
+def test_enforce_placeholder_meal_breaks_chain_like_validator():
+    """无坐标餐占位=断链（校验器同口径）：贴排不违规、不挪。"""
+    a = _visit("v1", "故宫", 2, time(9, 0), time(13, 0), loc=LOC_A)
+    lunch = _visit("meal-lunch-2", "午餐", 2, time(13, 0), time(14, 0), category="food")
+    b = _visit("v2", "天坛", 2, time(14, 0), time(16, 0), loc=LOC_B)
+    plan = _plan([(2, "北京", [a, lunch, b])])
+    assert enforce_travel_gaps(plan) == []
+    assert (b.start_time.hour, b.start_time.minute) == (14, 0)
+
+
+def test_enforce_unmovable_pin_reverts_day():
+    """钉卡挡路挪不动 → 整日回滚原时刻（诚实交校验点名，不造更差盘面）。"""
+    a = _visit("v1", "圆明园", 1, time(9, 0), time(10, 30), loc=LOC_A)
+    pinned = _visit(
+        "v2", "颐和园", 1, time(10, 30), time(12, 30), loc=LOC_B, pinned=True
+    )
+    plan = _plan([(1, "北京", [a, pinned])])
+    assert enforce_travel_gaps(plan) == []
+    assert (pinned.start_time.hour, pinned.start_time.minute) == (10, 30)
+
+
+def test_enforce_overflow_drops_optional_card():
+    """顺延把可选晚卡顶过 21:30 → 让位留痕；保护卡不动。"""
+    a = _visit("v1", "大足石刻", 7, time(14, 0), time(19, 0), loc=LOC_A, must=True)
+    b = _visit("v2", "洪崖洞", 7, time(19, 0), time(21, 0), loc=LOC_B)
+    opt = _visit(
+        "v3", "马戏城", 7, time(21, 0), time(22, 30), loc=LOC_C, category="show"
+    )
+    plan = _plan([(7, "重庆", [a, b, opt])])
+    notes = enforce_travel_gaps(plan)
+    names = [i.name for d in plan.days for i in d.items]
+    assert "马戏城" not in names
+    assert any("让位" in n for n in notes)
+    assert not _gap_violations(plan)
+
+
+def test_enforce_idempotent():
+    a = _visit("v1", "杜甫草堂", 3, time(12, 0), time(14, 15), loc=LOC_A, city="成都")
+    meal = _visit(
+        "meal-lunch-3",
+        "蜀九香火锅",
+        3,
+        time(14, 15),
+        time(15, 15),
+        loc=LOC_B,
+        category="food",
+        city="成都",
+    )
+    plan = _plan([(3, "成都", [a, meal])])
+    enforce_travel_gaps(plan)
+    snapshot = [
+        (i.item_id, i.start_time, i.end_time) for d in plan.days for i in d.items
+    ]
+    assert enforce_travel_gaps(plan) == []
+    assert [
+        (i.item_id, i.start_time, i.end_time) for d in plan.days for i in d.items
+    ] == snapshot
+
+
+def test_night_card_reanchored_after_enforce():
+    a = _visit("v1", "杜甫草堂", 3, time(12, 0), time(14, 15), loc=LOC_A, city="成都")
+    b = _visit("v2", "环球中心", 3, time(14, 15), time(18, 15), loc=LOC_B, city="成都")
+    night = _visit(
+        "hotel-night-d3",
+        "🏨 回酒店·夜间休息",
+        3,
+        time(21, 0),
+        time(21, 30),
+        category="hotel",
+        city="成都",
+    )
+    plan = _plan([(3, "成都", [a, b, night])])
+    enforce_travel_gaps(plan)
+    last_end = max(
+        i.end_time.hour * 60 + i.end_time.minute
+        for d in plan.days
+        for i in d.items
+        if not i.item_id.startswith("hotel-night")
+    )
+    assert night.start_time.hour * 60 + night.start_time.minute == last_end + 30
+
+
+# --- 接线源码门 -------------------------------------------------------------
+
+
+def test_assembly_and_edit_chain_and_leg_numbers_wired():
+    """assemble / 编辑链两处 / 班次回填尾 / GET 读闸 全部接同一对函数。"""
+    import inspect
+
+    from app.api import plan as api_plan
+    from app.services.trip_solver import leg_numbers, live
+    from app.services.trip_solver.assembly import materialize
+
+    assert "enforce_travel_gaps(plan)" in inspect.getsource(materialize.assemble)
+    edit_src = inspect.getsource(live.edit_session_via_trip_solver)
+    assert edit_src.count("push_after_intercity(") == 2
+    assert edit_src.count("enforce_travel_gaps(") == 2
+    assert "enforce_travel_gaps(plan)" in inspect.getsource(
+        leg_numbers.fill_structural_leg_numbers
+    )
+    get_src = inspect.getsource(api_plan.get_plan_session)
+    assert "reseat_cards_inside_transfer_window(session.plan)" in get_src
+    assert "enforce_travel_gaps(session.plan)" in get_src

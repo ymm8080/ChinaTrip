@@ -190,6 +190,10 @@ class FactSnapshot:
     weather: tuple[tuple[str, str, str], ...] = ()  # (poi_id, day_iso, condition)
     library_version: str = "fixture"
     source: str = "fixture"
+    # R84（2026-12-04）：per-leg 手动改乘权威（frozen dataclass 的可哈希
+    # 编码：(("北京>上海", (("mode","flight"),("number","CA123"))), ...)）
+    # ——装配层建腿时应用；缺省空 = 零行为变化（golden 零漂移）。
+    leg_overrides: tuple = ()
 
 
 @dataclass

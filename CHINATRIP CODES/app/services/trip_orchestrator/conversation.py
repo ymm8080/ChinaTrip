@@ -25,6 +25,41 @@ from app.services.trip_orchestrator.session import PlanSession
 from app.services.web_reader import LinkDigest, find_urls, format_digest_block
 
 
+def _unplaced_wish_note(diag: dict) -> str:
+    """快路径已解析出专名、但排不下/城市不符（LLM 道又失败）时的确定性
+    附言（2026-12-03「ADD 慕田峪长城」案）——把原因与可操作建议照实说，
+    不再只丢一句「请再发一次」。"""
+    info = (diag or {}).get("unplaced") or {}
+    name = str(info.get("name") or "").strip()
+    if not name:
+        return ""
+    city = str(info.get("city") or "").strip()
+    if info.get("off_trip"):
+        return L(
+            f"另外，「{name}」在{city}，不在本趟行程的城市里——"
+            "要加它需要先调整行程城市。",
+            f"Also, {name} is in {city}, which is not one of this trip's "
+            "cities — the trip cities would need to change first.",
+        )
+    minutes = info.get("duration_min")
+    hours_zh = ""
+    hours_en = ""
+    if isinstance(minutes, (int, float)) and minutes > 0:
+        hours = minutes / 60.0
+        text_h = f"{hours:g}"
+        hours_zh = f"建议停留约 {text_h} 小时，"
+        hours_en = f"it needs about {text_h}h and "
+    where_zh = f"{city}的天数" if city else "现有天数"
+    where_en = f"the {city} days" if city else "the current days"
+    return L(
+        f"另外，「{name}」这趟暂时排不下：{hours_zh}{where_zh}已经排满——"
+        "可以指定哪天去、加一天，或说换掉哪个景点。",
+        f"Also, {name} doesn't fit this trip yet: {hours_en}{where_en} are "
+        "full — tell me which day to put it on, add a day, or swap "
+        "something out.",
+    )
+
+
 class ConversationMixin:
     async def message(
         self, session: PlanSession, text: str
@@ -170,11 +205,12 @@ class ConversationMixin:
             _requested_day_count,
             logger,
         )
-        from app.services.agent.wish_fast import try_fast_wish
+        from app.services.agent.wish_fast import mark_fast_turn, try_fast_wish
 
         # 一句话加心愿（2026-11-13 用户拍板）：单点专名心愿走确定性落位
         # （查库→归簇择日→插位→按优先级/距离让位），不再 LLM + CP 全量重解。
-        fast = await try_fast_wish(self, session, text)
+        wish_diag: dict = {}
+        fast = await try_fast_wish(self, session, text, diag=wish_diag)
         if fast is not None:
             return fast
         assert session.plan is not None
@@ -245,6 +281,10 @@ class ConversationMixin:
                     type(exc).__name__,
                     exc,
                 )
+                if isinstance(exc, LLMQuotaError):
+                    # 配额死（2026-12-03）：窗口内再试一次同样 429，直接出
+                    # 诚实回复，省一整轮无效调用。
+                    break
                 continue
             try:
                 data = parse_json_content(result.content)
@@ -305,7 +345,13 @@ class ConversationMixin:
                     "The model's last reply couldn't be parsed and the retry "
                     "failed too — please send again.",
                 )
+            note = _unplaced_wish_note(wish_diag)
+            if note:
+                reply = f"{reply} {note}"
             session.history.append(ChatMessage(role="assistant", content=reply))
+            # 盘面零变化：端点跳过 refresh_legs/备选池扫描，失败回复立回
+            # （2026-12-03 案：配额死回合被实测腿+备选装配拖到 93s）。
+            mark_fast_turn(session)
             return session, reply, None
         if not diffs:
             # 改总天数（2026-11-17「I WANT TWO DAYS TRIP」案）：纯天数诉求

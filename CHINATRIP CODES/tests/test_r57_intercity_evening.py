@@ -21,7 +21,11 @@ from app.api.plan import (
     _heal_intercity_evening_stubs,
     _reseat_arrival_hotel_after_intercity,
 )
-from app.services.agent.plan import PlanningAgent, PlanSession
+from app.services.agent.plan import (
+    PlanningAgent,
+    PlanSession,
+    heal_arrival_light,
+)
 from app.services.flights import MockFlightService
 from app.services.itinerary import TransferItem, VisitItem
 from app.services.itinerary.models import DayPlan, ItineraryPlan
@@ -162,15 +166,184 @@ def test_move_transfer_within_day_after_visit():
 def test_move_transfer_validation_errors():
     agent = _agent()
     session = _stub_session()
-    for day, after, code in (
-        (9, None, "day_not_found"),
-        (2, "nope", "after_not_found"),
-    ):
-        try:
-            agent.move_item(session, "t89", new_day=day, after_item_id=after)
-            raise AssertionError(f"expected ValueError {code}")
-        except ValueError as exc:
-            assert str(exc) == code
+    try:
+        agent.move_item(session, "t89", new_day=9, after_item_id=None)
+        raise AssertionError("expected ValueError day_not_found")
+    except ValueError as exc:
+        assert str(exc) == "day_not_found"
+
+
+def test_move_transfer_to_previous_day_with_render_only_anchor():
+    """2026-12-03 用户实报「城际腿挪不到前一天」根因回归：落点前一格是
+    响应副本渲染件（桥卡 leg-bridge-* / 打车卡 taxi-board-* / 回城卡
+    access-return-*），其 id 盘面上不存在——旧口径 422 after_not_found
+    把整手拖拽打断。现在按腿自身时刻找位落进去，且同城景点不被静默吞掉
+    （2026-12-04 二拍：腿按落点退到 12:30 后，上午的卡本来就不用动）。"""
+    agent = _agent()
+    session = _stub_session()
+    _report, summary, notes = agent.move_item(
+        session, "t89", new_day=1, after_item_id="leg-bridge-v1-v2"
+    )
+    assert any("移到" in str(x) for x in summary.change_summary)
+    d1 = session.plan.days[0]
+    assert any(i.item_id == "t89" for i in d1.items)
+    assert next(i for i in d1.items if i.item_id == "t89").day == 1
+    # 当天景点「点 v1」留在第 1 天且保留原时刻（腿已退到它之后）
+    kept = next((i for i in d1.items if i.item_id == "v1"), None)
+    assert kept is not None, "拖腿不该吞掉当天景点"
+    assert kept.start_time == time(9, 0)
+    leg = next(i for i in d1.items if i.item_id == "t89")
+    assert kept.end_time <= leg.start_time
+
+
+def test_move_transfer_drop_at_day_end_lands_evening():
+    """2026-12-04 用户实报「拖到前一天晚上失败」：落点在当天最末＝那天玩完
+    再走。旧行为腿保留 09:00，被 fallback 按时刻顶回日首（落点被无视），
+    前一天下午的卡还会被离城闸清时刻。现在腿退到末卡收尾+90 分钟出发，
+    夜卡顺到腿后，次日醒来城改成到达城。"""
+    agent = _agent()
+    session = _stub_session()
+    d1 = session.plan.days[0]
+    d1.items = [
+        _visit("v1", 1, "上海", "am"),
+        VisitItem(
+            item_id="v1c",
+            name="点 v1c",
+            day=1,
+            city="上海",
+            start_time=time(16, 30),
+            end_time=time(18, 0),
+            duration_minutes=90,
+        ),
+        VisitItem(
+            item_id="hotel-night-d1",
+            name="回酒店",
+            day=1,
+            city="上海",
+            category="hotel",
+            start_time=time(21, 0),
+            end_time=time(23, 0),
+            duration_minutes=120,
+        ),
+    ]
+    _report, summary, notes = agent.move_item(
+        session, "t89", new_day=1, after_item_id="hotel-night-d1"
+    )
+    d1 = session.plan.days[0]
+    ids = [i.item_id for i in d1.items]
+    leg = next(i for i in d1.items if i.item_id == "t89")
+    # 腿落在夜卡之前、末卡之后（19:30 = 18:00 + 90 衔接缓冲）
+    assert ids.index("t89") < ids.index("hotel-night-d1")
+    assert leg.start_time == time(19, 30)
+    assert leg.end_time == time(22, 30)
+    # 上午/下午的卡原时刻不动，夜卡顺到腿后
+    v1 = next(i for i in d1.items if i.item_id == "v1")
+    assert v1.start_time == time(9, 0)
+    night = next(i for i in d1.items if i.item_id == "hotel-night-d1")
+    assert night.start_time >= leg.end_time
+    # 次日醒来城=到达城（旧盘面会留在出发城 → 「基准城跳变却无跨城交通」）
+    assert session.plan.days[1].base_city == "成都"
+    assert any("19:30" in str(x) for x in summary.change_summary)
+    assert any("成都" in str(n) for n in notes)
+
+
+def test_move_transfer_drop_at_day_head_keeps_morning():
+    """落在日首＝上午出发：腿自带时刻权威，不被落点重排。"""
+    agent = _agent()
+    session = _stub_session()
+    agent.move_item(session, "t89", new_day=1, after_item_id=None)
+    leg = next(
+        i for d in session.plan.days for i in d.items if isinstance(i, TransferItem)
+    )
+    assert leg.day == 1
+    assert leg.start_time == time(9, 0)
+    assert leg.end_time == time(12, 0)
+
+
+def test_move_transfer_later_restores_departure_city():
+    """腿推后：原到达日退回出发城（城序跟腿走，不是单向提前）；腿当天
+    按到达城算（与生成端 D3 北京→成都 base=成都 同口径）。"""
+    agent = _agent()
+    session = _stub_session()
+    agent.move_item(session, "t89", new_day=4, after_item_id=None)
+    assert session.plan.days[1].base_city == "上海"
+    assert session.plan.days[2].base_city == "上海"  # 第3天已没有腿
+    assert session.plan.days[3].base_city == "成都"  # 腿在第4天
+
+
+def test_move_transfer_accepts_other_leg_as_anchor():
+    """腿行之间也能互为落点锚（同日两条腿换序）。"""
+    agent = _agent()
+    session = _stub_session()
+    d2 = session.plan.days[1]
+    d2.items.append(
+        TransferItem(
+            item_id="t91",
+            day=2,
+            seq=2,
+            from_city="成都",
+            to_city="上海",
+            mode="flight",
+            start_time=time(19, 0),
+            end_time=time(22, 0),
+            duration_minutes=180,
+        )
+    )
+    agent.move_item(session, "t91", new_day=2, after_item_id="t89")
+    ids = [i.item_id for i in session.plan.days[1].items]
+    assert ids.index("t91") > ids.index("t89")
+
+
+def test_move_transfer_to_prev_evening_reseats_meals_and_night():
+    """2026-12-04 用户实报「城际腿拖到前一天晚上」第二层问题：腿落到 17:00-
+    19:00 后，读路径补的晚饭卡被「让位」分支塞回 19:00（让得动景点、让不动
+    腿窗），夜卡又贴在腿尾 19:30——三卡压叠 + 铁律 4 缓冲不足。现在晚饭落到
+    落地 +150 之后、夜卡顺到末件之后；上午还在出发城，午饭卡城市不跟着
+    base_city（到达城）跑。"""
+    agent = _agent()
+    session = _stub_session()
+    d1 = session.plan.days[0]
+    d1.items = [
+        _visit("v1", 1, "上海", "am"),  # 09:00-11:00
+        VisitItem(
+            item_id="v1c",
+            name="点 v1c",
+            day=1,
+            city="上海",
+            start_time=time(14, 0),
+            end_time=time(15, 30),
+            duration_minutes=90,
+        ),
+        VisitItem(
+            item_id="hotel-night-d1",
+            name="回酒店",
+            day=1,
+            city="上海",
+            category="hotel",
+            start_time=time(21, 0),
+            end_time=time(23, 0),
+            duration_minutes=120,
+        ),
+    ]
+    agent.move_item(session, "t89", new_day=1, after_item_id="hotel-night-d1")
+    # 读路径在出站前会补午/晚饭卡（heal_arrival_light → _ensure_meal_cards）
+    heal_arrival_light(session.plan)
+    d1 = session.plan.days[0]
+    leg = next(i for i in d1.items if isinstance(i, TransferItem))
+    assert leg.start_time == time(17, 0)  # 15:30 + 90 衔接缓冲
+    lunch = next((i for i in d1.items if i.item_id.startswith("food-lunch-ph-")), None)
+    dinner = next(
+        (i for i in d1.items if i.item_id.startswith("food-dinner-ph-")), None
+    )
+    night = next(i for i in d1.items if i.item_id == "hotel-night-d1")
+    # 上午人在出发城：午饭卡不能标成到达城
+    if lunch is not None:
+        assert lunch.city == "上海"
+    # 晚饭/夜卡都不得压进城际腿的在途窗，且夜卡在末件之后
+    if dinner is not None:
+        assert dinner.start_time >= leg.end_time
+        assert night.start_time >= dinner.end_time
+    assert night.start_time >= leg.end_time
 
 
 def _evening_session_with_early_checkin():

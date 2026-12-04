@@ -143,6 +143,13 @@ def _mark_fast_turn(session) -> None:
     _FAST_TURNS.add(sid)
 
 
+def mark_fast_turn(session) -> None:
+    """公开版回合标记（2026-12-03）：LLM 失败等「盘面零变化」回合同样
+    复用——端点据此跳过 refresh_legs 与备选池整池扫描（失败回复不再
+    被 30s+ 的实测/装配拖住）。"""
+    _mark_fast_turn(session)
+
+
 def consume_fast_turn(session_id: str | None) -> bool:
     """端点侧消费一次快路径标记（True = 本回合跳过实测腿刷新）。"""
     sid = session_id or ""
@@ -1040,8 +1047,13 @@ def _find_existing(plan, name: str, kind: str | None, poi: dict | None):
     return None
 
 
-async def try_fast_wish(agent, session, text: str):
-    """单点加心愿的确定性回合；返回 (session, reply, None) 或 None（交主车道）。"""
+async def try_fast_wish(agent, session, text: str, diag: dict | None = None):
+    """单点加心愿的确定性回合；返回 (session, reply, None) 或 None（交主车道）。
+
+    diag（可选出参，2026-12-03「ADD 慕田峪长城」案）：专名已解析成功但
+    落位失败/城市不符时写入 diag["unplaced"]，供 LLM 道也失败时拼出
+    确定性原因与可操作建议——不再只回「请再发一次」。
+    """
     plan = getattr(session, "plan", None)
     if plan is None or getattr(session, "state", "") != "ready":
         return None
@@ -1071,6 +1083,12 @@ async def try_fast_wish(agent, session, text: str):
             plan, existing.item_id, city=(existing.city or "").strip()
         )
         if placement is None:
+            if diag is not None:
+                diag["unplaced"] = {
+                    "name": existing.name,
+                    "city": (existing.city or "").strip(),
+                    "duration_min": None,
+                }
             return None
         if _hard_messages(placement.plan) - _hard_messages(plan):
             logger.info("plan: fast wish reschedule validation regressed for %s", name)
@@ -1090,6 +1108,8 @@ async def try_fast_wish(agent, session, text: str):
     trip_cities = [c for c in (session.cities or []) if (c or "").strip()]
     if city and trip_cities and not any(_city_eq(city, c) for c in trip_cities):
         logger.info("plan: fast wish off-trip city %s for %s", city, name)
+        if diag is not None:
+            diag["unplaced"] = {"name": name, "city": city, "off_trip": True}
         return None
     if not city and trip_cities:
         city = trip_cities[0]
@@ -1114,6 +1134,13 @@ async def try_fast_wish(agent, session, text: str):
             item_id=agent.alloc_item_id(plan),
         )
     if placement is None:
+        if diag is not None:
+            diag["unplaced"] = {
+                "name": name,
+                "city": city or "",
+                "duration_min": poi.get("suggested_duration_min")
+                or poi.get("duration_min"),
+            }
         return None
     if _hard_messages(placement.plan) - before:
         logger.info("plan: fast wish validation regressed for %s", name)

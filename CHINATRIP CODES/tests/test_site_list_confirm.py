@@ -136,7 +136,7 @@ def _seam_plan():
     )
 
 
-def _seam_client(monkeypatch, *, llm=None, plan=None):
+def _seam_client(monkeypatch, *, llm=None, plan=None, trip_items=None):
     """生产默认路径：api 引擎缝（引擎本体换成桩，直接给一份已排好的行程）。"""
     monkeypatch.setenv("TRIP_SOLVER", "cpsat")
     from app.services.trip_solver import live as live_mod
@@ -159,7 +159,11 @@ def _seam_client(monkeypatch, *, llm=None, plan=None):
 
     monkeypatch.setattr(live_mod, "generate_session_via_trip_solver", _spy)
     monkeypatch.setattr("app.api.plan.get_poi_detail_store", lambda: pool)
-    agent = PlanningAgent(llm if llm is not None else StubAdapter([]), poi_details=pool)
+    agent = PlanningAgent(
+        llm if llm is not None else StubAdapter([]),
+        poi_details=pool,
+        trip_items=trip_items,
+    )
     return client_for(agent), made, agent
 
 
@@ -218,14 +222,26 @@ def test_engine_start_with_flag_opens_site_list_round(monkeypatch):
     assert body["sites_source"] == "plan"
     assert body["sites"] == _SITES
     assert body["site_groups"] == [
-        # 备选＝候选池同源的头部景点优先、不足按池序补齐（每城至多 4 个）
+        # 备选＝候选池同源的头部景点优先、不足按池序补齐（每城至多 12 个）；
+        # 心愿面（2026-12-03）无行程外心愿行时为空表；wants（用户点名的
+        # 已排景点，2026-12-04）无必去/自建时为空表
         {
             "city": "上海",
+            "wants": [],
             "sites": ["外滩", "豫园"],
+            "wishes": [],
             "alts": ["上海博物馆", "南京路步行街"],
         },
-        {"city": "北京", "sites": ["故宫博物院", "天坛"], "alts": ["八达岭长城"]},
+        {
+            "city": "北京",
+            "wants": [],
+            "sites": ["故宫博物院", "天坛"],
+            "wishes": [],
+            "alts": ["八达岭长城"],
+        },
     ]
+    # 每城容量=城基准天数×4（cp-sat 同口径），卡上给「还能加几个」
+    assert body["site_capacity"] == {"上海": 4, "北京": 4}
     assert "plan" not in body
     assert "先按你的天数排了一版行程" in body["reply"]
     assert body["site_cities"]["八达岭长城"] == "北京"
@@ -639,8 +655,8 @@ def test_plan_site_names_by_city_skips_non_site_cards():
 
 
 def test_site_list_alts_prefers_headliners_and_skips_blocked(monkeypatch):
-    """备选：头部景点排前；已在行程/必去/排除的不列；行程里没有该城景点
-    就不列；每城至多 4 个；库不可用为空。"""
+    """备选：头部景点排前；已在行程/必去/排除/心愿面的不列；行程里没有该城
+    景点就不列；每城至多 12 个（候选量与引擎候选数对齐）；库不可用为空。"""
     agent = PlanningAgent(StubAdapter([]), poi_details=_PoolStore())
     session = PlanSession(
         session_id="s-alts",
@@ -678,7 +694,13 @@ def test_site_list_alts_prefers_headliners_and_skips_blocked(monkeypatch):
         PlanSession(session_id="s", device_id="d", cities=["上海"], days=1),
         {"上海": ["外滩"]},
     )
-    assert alts == {"上海": ["头部景点", "景点0", "景点1", "景点2"]}
+    assert alts == {"上海": ["头部景点", *[f"景点{i}" for i in range(6)]]}
+    # 心愿面的点不与备选重复（extra_blocked）
+    assert many._site_list_alts(
+        PlanSession(session_id="s", device_id="d", cities=["上海"], days=1),
+        {"上海": ["外滩"]},
+        extra_blocked=["景点0"],
+    ) == {"上海": ["头部景点", "景点1", "景点2", "景点3", "景点4", "景点5"]}
 
     monkeypatch.setattr(agent, "_poi_details", None)
     assert agent._site_list_alts(session, {"上海": ["外滩"]}) == {}
@@ -692,17 +714,20 @@ def test_new_fields_survive_session_json_round_trip():
         confirm_sites=True,
         sites_confirmed=True,
         pending_site_alts={"北京": ["八达岭长城"]},
+        pending_site_wishes={"北京": ["恭王府"]},
     )
     back = PlanSession.model_validate_json(s.model_dump_json())
     assert back.confirm_sites is True
     assert back.sites_confirmed is True
     assert back.pending_site_alts == {"北京": ["八达岭长城"]}
+    assert back.pending_site_wishes == {"北京": ["恭王府"]}
     old = PlanSession.model_validate_json(
         json.dumps({"session_id": "s", "device_id": "d"})
     )
     assert old.confirm_sites is False
     assert old.sites_confirmed is False
     assert old.pending_site_alts == {}
+    assert old.pending_site_wishes == {}
 
 
 def test_image_sent_during_plan_round_does_not_hijack_it(monkeypatch):
@@ -856,7 +881,7 @@ def test_plan_site_names_by_city_merges_shi_suffix_cities():
 
 
 def test_site_groups_payload_merges_mixed_city_forms_and_alts_keys():
-    """出站分组按规范城市键合并；备选键带「市」尾（存量会话）也对得上。"""
+    """出站分组按规范城市键合并；备选/心愿键带「市」尾（存量会话）也对得上。"""
     from app.api.plan import _site_groups_payload
 
     session = PlanSession(
@@ -867,11 +892,14 @@ def test_site_groups_payload_merges_mixed_city_forms_and_alts_keys():
         pending_sites=["秦始皇兵马俑博物馆", "大雁塔"],
         site_cities={"秦始皇兵马俑博物馆": "西安市", "大雁塔": "西安"},
         pending_site_alts={"西安市": ["华清宫"]},
+        pending_site_wishes={"西安市": ["大唐不夜城"]},
     )
     assert _site_groups_payload(session) == [
         {
             "city": "西安",
+            "wants": [],
             "sites": ["秦始皇兵马俑博物馆", "大雁塔"],
+            "wishes": ["大唐不夜城"],
             "alts": ["华清宫"],
         }
     ]
@@ -941,3 +969,222 @@ def test_confirm_card_payload_canonicalizes_mixed_card_cities(monkeypatch):
     assert [g["city"] for g in body["site_groups"]] == ["西安"]
     assert body["site_groups"][0]["sites"] == ["秦始皇兵马俑博物馆", "大雁塔"]
     assert set(body["site_cities"].values()) == {"西安"}
+
+
+# --- 2026-12-03 四改：心愿单面 / 候选量 / 每城补充输入 / 容量扣减 -------------
+
+
+def test_card_reads_wishlist_rows_of_trip_cities(monkeypatch):
+    """①读心愿单：本行程城市里没排上的心愿行上卡（默认预选），行程外城市
+    的心愿不列；已在清单里的不重复列。"""
+    svc = TripItemService()
+    svc.create("田子坊", source="chat", city="上海", owner_device_id="device-1")
+    svc.create("宽窄巷子", source="chat", city="成都", owner_device_id="device-1")
+    client, _made, _agent = _seam_client(monkeypatch, trip_items=svc)
+    body = start(
+        client, {"cities": ["上海", "北京"], "days": 2, "confirm_sites": True}
+    ).json()
+    assert body["state"] == "site_confirm", body
+    groups = {g["city"]: g for g in body["site_groups"]}
+    assert groups["上海"]["wishes"] == ["田子坊"]
+    assert groups["北京"]["wishes"] == []
+    # 心愿面的点同样带城市/类别映射（chips 悬停简介与加入时按城择日）
+    assert body["site_cities"]["田子坊"] == "上海"
+    assert body["site_kinds"]["田子坊"] == "sight"
+    # 备选与心愿面互斥：未纳入里不再重复出现田子坊
+    assert "田子坊" not in groups["上海"]["alts"]
+
+
+def test_wish_row_already_on_plan_is_not_double_listed(monkeypatch):
+    """心愿行已排进行程：只出现在「已排」面（若它被吸收成必去则进 wants 面），
+    心愿面为空——不重复计数。"""
+    svc = TripItemService()
+    svc.create("外滩", source="chat", city="上海", owner_device_id="device-1")
+    client, _made, _agent = _seam_client(monkeypatch, trip_items=svc)
+    body = start(
+        client, {"cities": ["上海", "北京"], "days": 2, "confirm_sites": True}
+    ).json()
+    groups = {g["city"]: g for g in body["site_groups"]}
+    assert groups["上海"]["wishes"] == []
+    on_card = [*groups["上海"]["wants"], *groups["上海"]["sites"]]
+    assert "外滩" in on_card
+    assert on_card.count("外滩") == 1
+
+
+def test_confirm_wish_names_ride_as_added_musts(monkeypatch):
+    """心愿面默认预选：确认时按必去加入（心愿=用户自己的意图）。"""
+    svc = TripItemService()
+    svc.create("田子坊", source="chat", city="上海", owner_device_id="device-1")
+    client, _made, agent = _seam_client(monkeypatch, trip_items=svc)
+    body = start(
+        client, {"cities": ["上海", "北京"], "days": 2, "confirm_sites": True}
+    ).json()
+    calls: list = []
+
+    async def _fake_add(session, names, **kw):
+        calls.append(list(names))
+        session.state = "ready"
+        return session, None, ""
+
+    monkeypatch.setattr(agent, "_add_must_visits", _fake_add)
+    _confirm(client, body["session_id"], [*body["sites"], "田子坊"]).json()
+    assert calls == [["田子坊"]]
+    assert "田子坊" in _session_of(client, body["session_id"]).must_visits
+
+
+def test_confirm_extra_city_names_join_the_pick(monkeypatch):
+    """③每城补充输入框：填的名字按城市回传，落城市映射后当必去加入——
+    不再被「不在这次清单里」丢掉。"""
+    client, body, agent = _open_round(monkeypatch)
+    calls: list = []
+
+    async def _fake_add(session, names, **kw):
+        calls.append(list(names))
+        session.state = "ready"
+        return session, None, ""
+
+    monkeypatch.setattr(agent, "_add_must_visits", _fake_add)
+    r = client.post(
+        f"/api/v1/plan/{body['session_id']}/sites/confirm",
+        json={
+            "mandatory": [*body["sites"], "M50创意园"],
+            "extra": {"上海": ["M50创意园"]},
+        },
+        headers=DEVICE_HEADERS,
+    )
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert calls == [["M50创意园"]]
+    s = _session_of(client, body["session_id"])
+    assert s.site_cities["M50创意园"] == "上海"
+    assert "加入 M50创意园" in out["reply"]
+    assert "不在这次清单里" not in out["reply"]
+
+
+def test_manual_extras_outrank_scheduled_and_displace_them(monkeypatch):
+    """优先级（2026-12-04 用户令）：手填/对话输入 > 心愿单 > 已排 > 备选。
+    上海 1 天×4 个、已排 2 个、手填 3 个 → 手填全进，挤掉一个已排景点；
+    让位的只删卡、不记「不想去」（用户没拒绝它，只是这次排不下）。"""
+    client, body, agent = _open_round(monkeypatch)
+    assert body["site_capacity"]["上海"] == 4
+    calls: list = []
+
+    async def _fake_add(session, names, **kw):
+        calls.append(list(names))
+        session.state = "ready"
+        return session, None, ""
+
+    monkeypatch.setattr(agent, "_add_must_visits", _fake_add)
+    extras = ["M50创意园", "武康路", "思南公馆"]
+    r = client.post(
+        f"/api/v1/plan/{body['session_id']}/sites/confirm",
+        json={
+            "mandatory": [*body["sites"], *extras],
+            "extra": {"上海": extras},
+        },
+        headers=DEVICE_HEADERS,
+    )
+    assert r.status_code == 200, r.text
+    out = r.json()
+    # 手填 3 个全保，已排只剩第一个，第二个让位
+    assert calls == [extras]
+    assert "安排容量不够" in out["reply"]
+    assert "上海 本次可排 4 个" in out["reply"]
+    assert "按优先级保留（手填/对话输入 > 心愿单 > 已排 > 备选）" in out["reply"]
+    assert "已排景点让位——豫园" in out["reply"]
+    assert "这次多勾的" not in out["reply"]
+    names = _visit_names(out["plan"])
+    assert "外滩" in names and "豫园" not in names
+    s = _session_of(client, body["session_id"])
+    assert "豫园" not in s.must_visits
+    # 让位 ≠ 不想去：不能进排除项，否则下次重排永远排不回来
+    assert "豫园" not in (s.avoid_sites or [])
+
+
+def test_dialog_named_must_outranks_wishlist_and_scheduled(monkeypatch):
+    """对话框点名的点（must_visits）虽已排，仍属最高档：上海 cap 4、已排 2
+    （外滩是点名要的）+ 心愿 3 → 保留 外滩 + 3 个心愿，让位的是普通已排
+    （豫园），不是点名要的外滩。"""
+    client, body, agent = _open_round(monkeypatch)
+    store = client.app.dependency_overrides[get_plan_sessions]()
+    s = store.get(body["session_id"], device_id=DEVICE_HEADERS["X-Device-ID"])
+    s.must_visits = ["外滩"]
+    s.pending_site_wishes = {"上海": ["田子坊", "武康路", "M50创意园"]}
+    for n, city in (("田子坊", "上海"), ("武康路", "上海"), ("M50创意园", "上海")):
+        s.site_cities.setdefault(n, city)
+        s.site_kinds.setdefault(n, "sight")
+    store.save(s)
+    calls: list = []
+
+    async def _fake_add(session, names, **kw):
+        calls.append(list(names))
+        session.state = "ready"
+        return session, None, ""
+
+    monkeypatch.setattr(agent, "_add_must_visits", _fake_add)
+    r = client.post(
+        f"/api/v1/plan/{body['session_id']}/sites/confirm",
+        json={"mandatory": [*body["sites"], "田子坊", "武康路", "M50创意园"]},
+        headers=DEVICE_HEADERS,
+    )
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert calls == [["田子坊", "武康路", "M50创意园"]]
+    # 点名要的外滩保住，普通已排的豫园让位
+    assert "已排景点让位——豫园" in out["reply"]
+    names = _visit_names(out["plan"])
+    assert "外滩" in names and "豫园" not in names
+
+
+def test_over_capacity_backups_are_deducted_before_scheduled(monkeypatch):
+    """备选优先级最低：上海 已排 2 + 手填 2 + 勾选备选 2 → 容量 4，手填与
+    已排全保，勾选的备选整批扣掉并在回复里点名。"""
+    client, body, agent = _open_round(monkeypatch)
+    alts = body["site_groups"][0]["alts"][:2]
+    assert len(alts) == 2, body["site_groups"][0]
+    calls: list = []
+
+    async def _fake_add(session, names, **kw):
+        calls.append(list(names))
+        session.state = "ready"
+        return session, None, ""
+
+    monkeypatch.setattr(agent, "_add_must_visits", _fake_add)
+    extras = ["M50创意园", "武康路"]
+    r = client.post(
+        f"/api/v1/plan/{body['session_id']}/sites/confirm",
+        json={
+            "mandatory": [*body["sites"], *alts, *extras],
+            "extra": {"上海": extras},
+        },
+        headers=DEVICE_HEADERS,
+    )
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert calls == [extras]
+    assert "这次多勾的 2 个先移出——" + "、".join(alts) in out["reply"]
+    assert "让位" not in out["reply"]
+    names = _visit_names(out["plan"])
+    assert "外滩" in names and "豫园" in names
+    assert "加上 " + alts[0] in out["reply"]
+
+
+def test_capacity_counts_only_city_days():
+    """容量=城基准天数×4：2 天同城 8 个，拆城各 4 个。"""
+    agent = PlanningAgent(StubAdapter([]))
+
+    def _plan(cities_per_day):
+        return ItineraryPlan(
+            itinerary_id="it-cap",
+            cities=sorted(set(cities_per_day)),
+            days=[
+                DayPlan(day=i + 1, base_city=c, items=[])
+                for i, c in enumerate(cities_per_day)
+            ],
+        )
+
+    s = PlanSession(session_id="s", device_id="d", cities=["上海"], days=2)
+    s.plan = _plan(["上海", "上海"])
+    assert agent._site_capacity_by_city(s) == {"上海": 8}
+    s.plan = _plan(["上海", "北京"])
+    assert agent._site_capacity_by_city(s) == {"上海": 4, "北京": 4}

@@ -537,6 +537,7 @@ def snapshot_from_request(
     departure_day: Optional[int] = None,
     pool_limit: int = POOL_LIMIT_PER_CITY,
     food_rows: Optional[list[dict]] = None,
+    leg_overrides: Optional[dict] = None,
 ) -> FactSnapshot:
     """Build a schema-v2 FactSnapshot from request fields + live stores."""
     # R71b: destination strings canonicalized at intake ("西安市"→"西安") —
@@ -1269,6 +1270,19 @@ def snapshot_from_request(
 
     return FactSnapshot(
         schema_version=2,
+        # R84：dict → 可哈希元组编码（键排序保确定性）。
+        leg_overrides=tuple(
+            sorted(
+                (
+                    str(_k),
+                    tuple(
+                        sorted((str(_ik), str(_iv)) for _ik, _iv in (_v or {}).items())
+                    ),
+                )
+                for _k, _v in (leg_overrides or {}).items()
+                if _k and _v
+            )
+        ),
         request=TripRequest(
             days=max(1, days),
             cities=tuple(cities),
@@ -2720,6 +2734,8 @@ def _session_snapshot(
             int(getattr(session, "days", 1) or 1),
         ),
         food_rows=food_rows,
+        # R84：per-leg 手动改乘权威随重解缝透传——物化建腿时应用。
+        leg_overrides=dict(getattr(session, "leg_overrides", None) or {}),
     )
 
     # R19: chosen-shuttle overlay before validation; a no-chosen
@@ -2958,7 +2974,12 @@ def edit_session_via_trip_solver(
             solution2 = getattr(outcome2, "solution", None)
 
             if solution2 is not None and getattr(outcome2, "ops_applied", None):
-                from .assembly.materialize import compact_days, materialize_plan
+                from .assembly.materialize import (
+                    compact_days,
+                    enforce_travel_gaps,
+                    materialize_plan,
+                    push_after_intercity,
+                )
 
                 plan2 = materialize_plan(solution2, snapshot)
 
@@ -2971,6 +2992,18 @@ def edit_session_via_trip_solver(
                 # 时刻（时刻本就自由重解），压缩不越 keep 语义。
 
                 plan2 = compact_days(plan2, snapshot)
+
+                # R87：编辑链补齐生成链同款收口——城际腿右推（90 缓冲
+                # +保腿）与铁律 7 间隔顺延；此前编辑链只 compact，
+                # 腿窗冲突/0 分钟贴排直接落库（铁律 4/7 硬伤产地）。
+                plan2 = push_after_intercity(plan2)
+
+                _gap_notes2 = enforce_travel_gaps(plan2)
+
+                if _gap_notes2:
+                    plan2.assumptions = (
+                        list(getattr(plan2, "assumptions", []) or []) + _gap_notes2
+                    )
 
                 if not _degenerate_plan(plan2):
                     placed2 = {i.cid for i in solution2.items}
@@ -3003,7 +3036,12 @@ def edit_session_via_trip_solver(
     if solution is None or not getattr(outcome, "ops_applied", None):
         return None, _disclosed_fallback()
 
-    from .assembly.materialize import compact_days, materialize_plan
+    from .assembly.materialize import (
+        compact_days,
+        enforce_travel_gaps,
+        materialize_plan,
+        push_after_intercity,
+    )
 
     plan = materialize_plan(solution, snapshot)
 
@@ -3014,6 +3052,14 @@ def edit_session_via_trip_solver(
     # 漏接正是「天安门 08:46 收旗 → 故宫 10:58」洞的落库点。
 
     plan = compact_days(plan, snapshot)
+
+    # R87：同上一处——编辑链补齐 push + 铁律 7 收口。
+    plan = push_after_intercity(plan)
+
+    _gap_notes = enforce_travel_gaps(plan)
+
+    if _gap_notes:
+        plan.assumptions = list(getattr(plan, "assumptions", []) or []) + _gap_notes
 
     if _degenerate_plan(plan):
         return None, _disclosed_fallback()
@@ -3161,7 +3207,7 @@ def _plan_day_signature(plan) -> tuple:
 def _escalate_degenerate(snapshot, outcome, budget_s):
     """R80：退化盘（有整天空白）一次确定性升级重解——回落 legacy 前最后的
 
-    引擎翻盘。只对 ≤LIVE_ESCALATION_MAX_DAYS 天的行程尝试（更长需分解求解）；
+    引擎翻盘。≤LIVE_ESCALATION_MAX_DAYS 天单次升级，更长走分块重解；
 
     升级解的空白天数必须严格少于原解才采纳，否则原 outcome 原样返回（回落
 
@@ -3173,10 +3219,16 @@ def _escalate_degenerate(snapshot, outcome, budget_s):
 
     days = int(getattr(getattr(snapshot, "request", None), "days", 0) or 0)
 
-    if days <= 0 or days > LIVE_ESCALATION_MAX_DAYS:
+    if days <= 0:
         return None
 
     plan = getattr(outcome, "plan", None)
+
+    if days > LIVE_ESCALATION_MAX_DAYS:
+        # R83：长行程改走路线日窗分块重解；失败仍原样回落。
+        from .chunked import try_chunked_escalation
+
+        return try_chunked_escalation(snapshot, outcome, budget_s)
 
     empty = _empty_plan_days(plan)
 

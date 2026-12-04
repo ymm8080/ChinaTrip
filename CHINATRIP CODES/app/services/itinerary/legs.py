@@ -19,6 +19,8 @@ from datetime import time as dt_time
 from pathlib import Path
 
 from app.services.itinerary.fares import (
+    LONG_HAUL_NOTE_KM,
+    TAXI_DETOUR_FACTOR,
     access_fare_estimate,
     estimate_taxi_fare,
 )
@@ -500,6 +502,62 @@ def _heal_return_card_details(plan: ItineraryPlan) -> None:
             item.next_leg_detail = card_detail
 
 
+def _engine_outbound_owned_sites(plan: ItineraryPlan) -> set[int]:
+    """R85 去程接驳链单例闸的站点集合（按对象身份键控）。
+
+    当日存在引擎去程卡（``access-out-<景区卡id>``，R13-#3）且景区卡带
+    班次档案（与 :func:`_attach_engine_outbound_legs` 的挂链闸同口径）
+    时，该站的去程链明细由去程卡独家持有——晨卡/前站不得再挂第二份
+    （2026-12-03 用户实报「慕田峪去程连续两个 SHUTTLE BUS ARRANGEMENT，
+    一个 8:30 一个 9:30」：晨卡链按最早可乘班 8:30、去程卡按求解器
+    选定班 9:30，两块两时刻同屏）。legacy 盘无去程卡=集合为空=零影响。
+    """
+    owned: set[int] = set()
+    for day in plan.days:
+        by_id = {
+            str(getattr(i, "item_id", "") or ""): i
+            for i in day.items
+            if isinstance(i, VisitItem) and i.item_id
+        }
+        for item in day.items:
+            iid = str(getattr(item, "item_id", "") or "")
+            if not iid.startswith(OUTBOUND_CARD_PREFIX):
+                continue
+            site = by_id.get(iid[len(OUTBOUND_CARD_PREFIX) :])
+            if site is None or site is item:
+                continue
+            if (getattr(site, "access_mode", None) or "") not in (
+                SCHEDULED_ACCESS_MODES
+            ):
+                continue  # 无档案/非班次点：去程卡挂不了链，前站链仍是唯一块
+            owned.add(id(site))
+    return owned
+
+
+def measured_walk_unwalkable(route_km: float) -> bool:
+    """R87（2026-12-04 用户实报「上海中心大厦 步行 1.2公里 19分钟 到黄浦江
+    IT IS WRONG」）：实测步行里程超出步行域——直线 ≤TAXI_WALK_MAX_KM 但
+    路网绕行（跨江/绕桥）远超步行半径——该腿不应按步行展示。阈值与
+    annotate 选路同源。"""
+    return route_km > TAXI_WALK_MAX_KM
+
+
+def flip_leg_to_taxi_estimate(a: VisitItem, b: VisitItem, route_km: float) -> None:
+    """R87：实测步行不可达 → 腿改判打车（估算口径，单一权威）。
+
+    分钟/费用与 annotate 打车分支同式，但计价里程用实测路线里程（已是
+    路网距离，不再乘 TAXI_DETOUR_FACTOR）；后续 enrich/replay 的驾车实测
+    缓存链（R58）会用真值覆盖。next_walk_minutes 不动——诚实保留
+    「走过去要多久」的实测记录。
+    """
+    a.next_leg_mode = "taxi"
+    a.distance_to_next_km = round(route_km, 2)
+    need = travel_gap_needed(a, b)
+    a.next_leg_minutes = int(need) if need is not None else taxi_leg_min(route_km)
+    a.next_leg_cost_cny = estimate_taxi_fare(a.city or b.city or "", route_km)
+    a.next_leg_cost_note = None
+
+
 def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> ItineraryPlan:
     """Fill/clear the leg fields of every day in ``plan`` (in place).
 
@@ -514,6 +572,7 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
     # 空餐卡先贴前一站（地址 + 锚点），腿链才能算出「餐 → 下一站」
     resolve_meal_anchors(plan)
     _heal_return_card_details(plan)  # R70b：库存裸回城卡补明细（幂等）
+    outbound_owned = _engine_outbound_owned_sites(plan)  # R85 单例闸
     for day in plan.days:
         for item in day.items:
             if not isinstance(item, TransferItem):
@@ -555,11 +614,18 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
             a.next_leg_cost_note = L(
                 "含接驳票价估算", "includes an estimated shuttle fare"
             )
-            a.next_leg_detail = (
-                _access_return_detail(a, b, br)
-                if br.get("direction") == "return"
-                else _access_detail(a, b, br)
-            )
+            if br.get("direction") == "return":
+                a.next_leg_detail = _access_return_detail(a, b, br)
+            elif id(b) in outbound_owned:
+                # R85（2026-12-03 用户实报「慕田峪去程连续两个 SHUTTLE BUS
+                # ARRANGEMENT，一个 8:30 一个 9:30」）：引擎去程卡是该站去程
+                # 接驳链的唯一权威——晨卡/前站不再挂第二份去程链明细（双链
+                # 各选一班：晨卡链=最早可乘班、去程卡=求解器选定班，同屏两
+                # 块两时刻）。腿字段（mode/分钟/费用）照常保留，页脚统一腿
+                # 行不受影响；legacy 盘无去程卡=owned 空集=零影响。
+                pass
+            else:
+                a.next_leg_detail = _access_detail(a, b, br)
         elif km <= TAXI_WALK_MAX_KM:
             a.next_leg_mode = "walk"
             a.next_leg_minutes = max(1, round(km * TRAVEL_MIN_PER_KM))
@@ -568,7 +634,15 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
             a.next_leg_mode = "taxi"
             need = travel_gap_needed(a, b)
             a.next_leg_minutes = int(need) if need is not None else taxi_leg_min(km)
-            a.next_leg_cost_cny = estimate_taxi_fare(city, km)
+            # R84：直线 km × 车行绕行系数 = 计价里程（fares 文档口径）；
+            # 远途档在估价函数内生效，长途腿附议价/专线提示。
+            _bill_km = km * TAXI_DETOUR_FACTOR
+            a.next_leg_cost_cny = estimate_taxi_fare(city, _bill_km)
+            if _bill_km > LONG_HAUL_NOTE_KM:
+                a.next_leg_cost_note = L(
+                    "远郊/跨城长途，建议议价或专线",
+                    "long-haul trip — consider a shuttle or negotiated fare",
+                )
     _lift_return_over_placeholders(plan)
     _attach_leg_returns(plan)
     _attach_engine_outbound_legs(plan)  # R13m: 引擎去程卡班次显示链
@@ -848,8 +922,19 @@ def _attach_plain_tail_return(day: DayPlan, timed: list[VisitItem]) -> None:
     last.leg_source = "estimate"
     last.next_leg_mode = "taxi"
     last.next_leg_minutes = int(minutes)
-    last.next_leg_cost_cny = estimate_taxi_fare(last.city or day.base_city, km)
-    last.next_leg_cost_note = None
+    # R84：直线 km × 车行绕行系数计价；长途回城附议价/专线提示。
+    _tail_bill_km = km * TAXI_DETOUR_FACTOR
+    last.next_leg_cost_cny = estimate_taxi_fare(
+        last.city or day.base_city, _tail_bill_km
+    )
+    last.next_leg_cost_note = (
+        L(
+            "远郊/跨城长途，建议议价或专线",
+            "long-haul trip — consider a shuttle or negotiated fare",
+        )
+        if _tail_bill_km > LONG_HAUL_NOTE_KM
+        else None
+    )
     # R49：纯打车回城不伪造接驳空槽——统一 schema 曾把 gateway/alight/
     # service_name/operator/departures/returns/fare_text 写成空串/空表、
     # access_cost 写成 0，线上无法区分「没有接驳段」和「有一段 ¥0 接驳」，
@@ -882,7 +967,9 @@ def _attach_plain_tail_return(day: DayPlan, timed: list[VisitItem]) -> None:
         "arrive_time": (
             _clock(start_min + int(minutes)) if start_min is not None else None
         ),
-        "taxi_cost": estimate_taxi_fare(last.city or day.base_city, km),
+        "taxi_cost": estimate_taxi_fare(
+            last.city or day.base_city, km * TAXI_DETOUR_FACTOR
+        ),
         "access_cost": None,
         "booking_url": None,
         "official_url": None,

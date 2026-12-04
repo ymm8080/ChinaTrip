@@ -24,6 +24,12 @@ class StubStore:
             raise self.exc
         return self.hits[:limit]
 
+    def top_pois_in_city(self, city, limit=30, *, exclude_food=True):
+        self.calls.append(("candidates", city, limit))
+        if self.exc is not None:
+            raise self.exc
+        return self.hits[:limit]
+
 
 def make_app(store) -> TestClient:
     app = FastAPI()
@@ -91,6 +97,30 @@ def test_search_missing_q_422():
 def test_search_store_failure_503():
     resp = make_app(StubStore(exc=RuntimeError("db down"))).get(
         "/api/pois/search", params={"q": "塔"}
+    )
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "poi store unavailable"}
+
+
+def test_city_candidates_uses_engine_pool_and_same_hit_shape():
+    """换景点面板打开即列该城候选——同源 top_pois_in_city，投影同检索。"""
+    store = StubStore([HIT])
+    resp = make_app(store).get(
+        "/api/pois/candidates", params={"city": "西安", "limit": 12}
+    )
+    assert resp.status_code == 200
+    assert store.calls == [("candidates", "西安", 12)]
+    row = resp.json()[0]
+    assert row["name"] == HIT["name"]
+    assert row["poi_id"] == HIT["source_poi_id"]
+    assert row["rating"] == 4.9
+    assert row["located"] is True
+
+
+def test_city_candidates_missing_city_422_and_store_failure_503():
+    assert make_app(StubStore()).get("/api/pois/candidates").status_code == 422
+    resp = make_app(StubStore(exc=RuntimeError("db down"))).get(
+        "/api/pois/candidates", params={"city": "西安"}
     )
     assert resp.status_code == 503
     assert resp.json() == {"detail": "poi store unavailable"}
