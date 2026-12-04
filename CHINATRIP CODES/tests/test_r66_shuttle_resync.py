@@ -19,7 +19,11 @@ from datetime import time as dtime
 
 from fastapi.testclient import TestClient
 
-from app.api.plan import _resync_engine_shuttle_timetable, _save_session, get_plan_sessions
+from app.api.plan import (
+    _resync_engine_shuttle_timetable,
+    _save_session,
+    get_plan_sessions,
+)
 from app.services.itinerary import VisitItem
 from tests.test_plan_api import (
     DEVICE_HEADERS,

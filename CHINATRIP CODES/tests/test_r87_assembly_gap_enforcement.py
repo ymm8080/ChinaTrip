@@ -253,6 +253,78 @@ def test_enforce_unmovable_pin_reverts_day():
     assert (pinned.start_time.hour, pinned.start_time.minute) == (10, 30)
 
 
+def test_enforce_session_anchored_show_not_moved_off_real_session():
+    """演出场次锚（it-d5ce80e6bc4d《秦俑情》11/14/17 实录 16:24 案）：
+
+    车程顺延不得把带真场次的演出顶到非场次时刻——改吸附到 >=required 的
+    下一个真场次；场次信息在场（opening_hours「约11:00/14:00/17:00」）即
+    场次锚，与 fixed_sessions 同权；无可行场次则整日回滚保留原场次点。
+    """
+    from app.services.itinerary.solver import effective_show_sessions, show_session_starts
+
+    qyq_hours = "多场（约11:00/14:00/17:00，以当日公告为准）"
+    sessions = show_session_starts(qyq_hours)
+    assert sessions == [11 * 60, 14 * 60, 17 * 60]
+    assert effective_show_sessions("show", qyq_hours) == sessions
+
+    # 前一卡收尾 + 车程 > 14:00 场次 → 车程需求落 16:xx 非场次时刻
+    a = VisitItem(
+        item_id="v1",
+        name="西安钟楼",
+        city="西安",
+        day=1,
+        category="park",
+        location=GeoPoint(lon=108.9415, lat=34.2622),
+        start_time=time(9, 0),
+        end_time=time(15, 30),
+        duration_minutes=390,
+    )
+    show = VisitItem(
+        item_id="qyq",
+        name="《秦俑情》",
+        city="西安",
+        day=1,
+        category="entertainment",
+        best_visit_time="show",
+        opening_hours=qyq_hours,
+        location=GeoPoint(lon=109.2809, lat=34.3804),
+        start_time=time(14, 0),
+        end_time=time(15, 20),
+        duration_minutes=80,
+    )
+    plan = _plan([(1, "西安", [a, show])])
+    assert _gap_violations(plan)  # 修复前确有车程违规
+    notes = enforce_travel_gaps(plan)
+    s = show.start_time.hour * 60 + show.start_time.minute
+    # 演出仍在真场次点；不得落到非场次的「顺延」时刻
+    assert s in sessions, (show.start_time, sessions, notes)
+    # 吸附后车程不再违规
+    assert not _gap_violations(plan)
+
+
+def test_enforce_session_anchored_show_rolls_back_when_no_session_fits():
+    """无可行真场次（车程需求越过末场）→ 整日回滚保留原场次点，不造非场次盘面。"""
+    qyq_hours = "多场（约11:00/14:00/17:00，以当日公告为准）"
+    a = _visit("v1", "西安钟楼", 1, time(9, 0), time(23, 0), loc=GeoPoint(lon=108.9415, lat=34.2622), city="西安")
+    show = VisitItem(
+        item_id="qyq",
+        name="《秦俑情》",
+        city="西安",
+        day=1,
+        category="entertainment",
+        best_visit_time="show",
+        opening_hours=qyq_hours,
+        location=GeoPoint(lon=109.2809, lat=34.3804),
+        start_time=time(17, 0),
+        end_time=time(18, 20),
+        duration_minutes=80,
+    )
+    plan = _plan([(1, "西安", [a, show])])
+    enforce_travel_gaps(plan)
+    s = show.start_time.hour * 60 + show.start_time.minute
+    assert s == 17 * 60  # 原 17:00 场次点保留
+
+
 def test_enforce_overflow_drops_optional_card():
     """顺延把可选晚卡顶过 21:30 → 让位留痕；保护卡不动。"""
     a = _visit("v1", "大足石刻", 7, time(14, 0), time(19, 0), loc=LOC_A, must=True)

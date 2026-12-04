@@ -265,15 +265,12 @@ _TIGHT_CLUSTER_KM = TIGHT_CLUSTER_KM
 # 34km）；回填天序既有 15km 圈（远郊园林 13km 也算「近」实录）同口径
 # 收编为常量，两处共用一个真相。
 _DISTRICT_DAY_KM = 15.0
-# 簇优先选日原子族半径（2026-11-08 深夜二拍；2026-12 放宽到 5km，与
-# _UMBRELLA_BUNDLE_KM/_NEAR_SAMEDAY_KM 同口径）：只管
-# _assign_cluster_first_days 这条通道；原子族按同一地理簇（≤5km 同片区
-# 伴）入族，同一天落位；>5km 的跨片区件不入族，维持原语义。1.5-2km
-# 链式弱边（城心簇锚↔联票挂牌行 1.96km）不得把原子族撑爆 4/日帽、
-# 逼减员肢解核心组（城心簇锚组案）。
+# 簇优先选日原子族半径（2026-11-08 深夜二拍）：只管
+# _assign_cluster_first_days 这条通道；1.5-2km 链式弱边（城心簇锚↔联票挂牌行
+# 1.96km）不得把原子族撑爆 4/日帽、逼减员肢解核心组（城心簇锚组案）。
 # _TIGHT_CLUSTER_KM=2.0 的归位/纯度/楔子口径不动——2km 内零散件仍受
 # tight_kin 软偏好可自然贴族日。
-_FAMILY_ATOMIC_KM = 5.0
+_FAMILY_ATOMIC_KM = 1.0
 # 返程日市区圈（2026-11-08 拍板「回城当天有多余时间也只排市区内小点
 # 或 CityWalk——远郊园林 27km/远郊王牌 35km 这类重要或远郊的点不上最后
 # 一天」）：返程日候选须落在市区锚（_urban_medoid 主导簇代理）该圈
@@ -4900,6 +4897,26 @@ def _combo_day_interiors(day: DayPlan) -> list[tuple[int, int]]:
     return out
 
 
+def _geo_near_sameday(a: dict, b: dict) -> bool:
+    """地理近邻同日兜底：同城、双方都有坐标、直线距离 ≤_NEAR_SAMEDAY_KM（5km）。
+    不做名字匹配——纯地理兜底，用于名字带部委/机构前缀导致伞名判据漏判
+    而被拆到不同天的同站对（如「文化和旅游部恭王府博物馆」与
+    「西城区恭王府景区」同一地址、~41m，原被名字前缀导致伞名判据
+    返回 False 而不被 _bundle_umbrella_spec_days 拉回同日）。"""
+
+
+    if str(a.get("city") or "").removesuffix("市") != str(b.get("city") or "").removesuffix("市"):
+        return False
+    axy = _cand_xy(a)
+    bxy = _cand_xy(b)
+    if axy is None or bxy is None:
+        return False
+    return haversine_km(
+        GeoPoint(lon=axy[0], lat=axy[1]),
+        GeoPoint(lon=bxy[0], lat=bxy[1]),
+    ) <= _NEAR_SAMEDAY_KM
+
+
 def _bundle_umbrella_spec_days(
     picked: list[dict], cand_by_name: dict[str, dict]
 ) -> list[str]:
@@ -4927,7 +4944,7 @@ def _bundle_umbrella_spec_days(
         a = spec_by_name[a_name]
         for b_name in names[i + 1 :]:
             b = spec_by_name[b_name]
-            if not _umbrella_specs_bundle(a, b):
+            if not _umbrella_specs_bundle(a, b) and not _geo_near_sameday(a, b):
                 continue
             if int(a["day"]) == int(b["day"]):
                 continue

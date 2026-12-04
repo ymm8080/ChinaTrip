@@ -733,6 +733,10 @@ def materialize_plan(
                 city=cand.city or _base_city(snapshot, day_no),
                 location=_location(cand),
                 opening_hours=cand.opening_hours,
+                # R28：地址/双语地址随候选——card 此前全缺，前端
+                # `it.address ? "📍 " + ...` 判空直接不画地址行。
+                address=getattr(cand, "address", None),
+                address_en=getattr(cand, "address_en", None),
                 day=day_no,
                 start_time=_hhmm(sol_item.start_min),
                 end_time=_hhmm(sol_item.end_min),
