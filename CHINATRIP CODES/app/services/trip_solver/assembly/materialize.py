@@ -514,7 +514,9 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                 last_real = None
             # 当前卡是酒店信息缺失的晨卡 → 为后续首个真落点挂上 1h 上限腿
             _pm = morning_hotel_missing_gap(day.items, cur)
-            pending_morning_missing = (cur, _pm) if _pm is not None else pending_morning_missing
+            pending_morning_missing = (
+                (cur, _pm) if _pm is not None else pending_morning_missing
+            )
             any_prev_end = max(any_prev_end, end)
         if aborted:
             _revert()

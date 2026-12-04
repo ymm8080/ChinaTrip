@@ -689,17 +689,13 @@ async def get_itinerary_detail(
     with factory() as session:
         days = (
             session.query(ItineraryDay)
-            .filter(
-                ItineraryDay.itinerary_id == uid
-            )
+            .filter(ItineraryDay.itinerary_id == uid)
             .order_by(ItineraryDay.day)
             .all()
         )
         items = (
             session.query(ItineraryItem)
-            .filter(
-                ItineraryItem.itinerary_id == uid
-            )
+            .filter(ItineraryItem.itinerary_id == uid)
             .order_by(ItineraryItem.day, ItineraryItem.position)
             .all()
         )
