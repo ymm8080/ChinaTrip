@@ -47,7 +47,7 @@ def _visit(name, *, day=1, must=False, pinned=False, created=False, curated=Fals
 
 def _plan(items, *, cities=("上海", "苏州")):
     return ItineraryPlan(
-        itinerary_id="it-r89",
+        itinerary_id="it-r90",
         cities=list(cities),
         days=[DayPlan(day=1, base_city=cities[0], items=items)],
     )

@@ -573,6 +573,19 @@ async def save_plan(
         plan.assumptions.extend(drop_notes)
         session.plan = plan
         store.save(session)
+    # R-1（2026-12-04 拍板必去统一出口）：save 路径与 GET 路径出口必须一致——
+    # drop 闸现对必去灰卡暂留（不删），这里紧接把它降级到 unplaced + 披露，
+    # 不让无时刻必去灰卡冻进行程库快照。与 GET 的 demote 幂等：二次为空。
+    # 点名序：save 路径用 session.must_visits，与 GET 同源。
+    save_demote_notes = demote_untimed_musts(
+        plan, must_order=getattr(session, "must_visits", None) or []
+    )
+    if save_demote_notes:
+        for note in save_demote_notes:
+            logger.warning("plan/save %s must-demote: %s", session_id, note)
+        plan.assumptions.extend(save_demote_notes)
+        session.plan = plan
+        store.save(session)
     # 雨日调换终闸（2026-11-11 拍板「打开行程自动更新天气，同时根据雨
     # 天走调换逻辑」）：冻结前现查天气库——雨日不耐雨组合与干日耐雨组
     # 合对调，钉/场次/餐酒店不动，披露进 assumptions。
