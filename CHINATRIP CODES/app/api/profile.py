@@ -22,6 +22,7 @@ from app.services.profile_store import (
     ProfileStore,
     ProfileValidationError,
 )
+from app.services.trip_items import TripItemService
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +95,15 @@ class DistillRequest(BaseModel):
 class LinkCreate(BaseModel):
     url: str = Field(min_length=1, max_length=2048)
     source: str = Field(min_length=1, max_length=32)
+    origin: str | None = Field(default=None, max_length=32)
+    itinerary_id: str | None = Field(default=None, max_length=64)
+
+
+class LinkBatchCreate(BaseModel):
+    """§5.2 批量收藏导入（圆周旅迹主打卖点）：一次粘贴 ≤30 条。"""
+
+    urls: list[str] = Field(min_length=1, max_length=30)
+    source: str = Field(default="user_paste", min_length=1, max_length=32)
     origin: str | None = Field(default=None, max_length=32)
     itinerary_id: str | None = Field(default=None, max_length=64)
 
@@ -176,6 +186,32 @@ async def create_link(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@links_router.post("/batch")
+async def create_links_batch(
+    request: LinkBatchCreate,
+    x_device_id: str | None = Header(default=None, alias="X-Device-ID"),
+    store: LinkStore = Depends(get_link_store),
+) -> dict:
+    """逐条入库（坏链接逐条拒绝不拖垮整批），H5 再把 accepted 逐条送规划。"""
+    device = _require_device(x_device_id)
+    accepted: list[dict] = []
+    rejected: list[dict] = []
+    for url in request.urls:
+        try:
+            accepted.append(
+                store.add_link(
+                    device,
+                    url.strip(),
+                    request.source,
+                    origin=request.origin,
+                    itinerary_id=request.itinerary_id,
+                )
+            )
+        except LinkValidationError as exc:
+            rejected.append({"url": url, "reason": str(exc)})
+    return {"accepted": accepted, "rejected": rejected}
+
+
 @links_router.get("")
 async def list_links(
     x_device_id: str | None = Header(default=None, alias="X-Device-ID"),
@@ -209,13 +245,16 @@ async def promote_link_to_wishlist(
     request: WishlistPromote,
     x_device_id: str | None = Header(default=None, alias="X-Device-ID"),
     store: LinkStore = Depends(get_link_store),
+    trip_items: TripItemService = Depends(get_trip_item_service),
 ) -> dict:
-    """个人主页「链接 → 心愿单」：跨模块胶水，写同一张 trip_items（铁律 0 同源）。"""
+    """个人主页「链接 → 心愿单」：跨模块胶水，写同一张 trip_items（铁律 0 同源）。
+    trip_items 走 Depends（2026-10-28）：与其它依赖同款可被测试覆写，进程内
+    仍是 get_trip_item_service 的同一单例。"""
     device = _require_device(x_device_id)
     link = store.get_link(device, link_id)
     if link is None:
         raise HTTPException(status_code=404, detail="link_not_found")
-    item = get_trip_item_service().create(
+    item = trip_items.create(
         request.name or link["url"],
         source="paste",
         itinerary_id=link.get("itinerary_id"),

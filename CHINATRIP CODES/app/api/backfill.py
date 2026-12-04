@@ -14,6 +14,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from app.api.itineraries import _account_from_auth
 from app.services.backfill import (
     AllianceFeedItem,
     HandoffNotFoundError,
@@ -26,8 +27,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/backfill", tags=["backfill"])
 
-_ACTION_TYPE_PATTERN = "^(train|flight|hotel)$"
-_CHANNEL_PATTERN = "^(12306|qunar|ctrip|meituan)$"
+_ACTION_TYPE_PATTERN = "^(train|flight|hotel|site_ticket)$"
+_CHANNEL_PATTERN = "^(12306|qunar|ctrip|meituan|klook|other)$"
 _STATUS_PATTERN = "^(opened|user_confirmed|alliance_verified|settled|returned)$"
 
 
@@ -58,10 +59,17 @@ _store_singleton: HandoffStore | None = None
 
 
 def get_handoff_store() -> HandoffStore:
-    """进程级懒单例：回填状态必须跨请求存活（translate 短语缓存同款理由）。"""
+    """进程级懒单例：回填状态必须跨请求存活（translate 短语缓存同款理由）。
+
+    挂 persist_handoff 写穿钩子：状态推进同步落 PG action_handoffs
+    （重启不丢账）；DB 缺席时钩子内部留日志降级，不影响内存态。
+    """
     global _store_singleton
     if _store_singleton is None:
+        from app.services.backfill import persist_handoff
+
         _store_singleton = HandoffStore()
+        _store_singleton.attach_persistence(persist_handoff)
     return _store_singleton
 
 
@@ -72,12 +80,15 @@ def get_handoff_store() -> HandoffStore:
 async def create_handoff(
     request: CreateHandoffRequest,
     store: HandoffStore = Depends(get_handoff_store),
+    account: str | None = Depends(_account_from_auth),
 ) -> HandoffRecord:
     return store.create(
         action_type=request.action_type,
         channel=request.channel,
         url=request.url,
         refund_summary=request.refund_summary,
+        # 2026-11-14（用户拍板「预订埋点按 USER ID 落库」）
+        owner_account_id=account,
     )
 
 
@@ -138,6 +149,19 @@ async def list_handoffs(
     store: HandoffStore = Depends(get_handoff_store),
 ) -> list[HandoffRecord]:
     return store.list_records(status)
+
+
+@router.get("/handoffs/{record_id}")
+async def get_handoff(
+    record_id: str,
+    store: HandoffStore = Depends(get_handoff_store),
+) -> dict:
+    """单条跳转记录（2026-11-07）：🍴 餐位美团预订跟踪器的轮询数据源——
+    H5 每 2 分钟拉一次，状态离开 opened（粘贴回填/手动标记确认）即停。"""
+    record = store.get(record_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="handoff_not_found")
+    return {"record": record}
 
 
 @router.post("/alliance-sync")

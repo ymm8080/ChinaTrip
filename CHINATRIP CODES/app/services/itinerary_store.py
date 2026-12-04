@@ -66,6 +66,24 @@ class ItineraryRecord(BaseModel):
     working_sync_version: int = 1
     snapshots: list[Snapshot] = Field(default_factory=list)
     active_snapshot_id: str | None = None
+    # set when claimed by / created for a logged-in account
+    owner_account_id: str | None = None
+    # 行程生成时间（2026-10-20 产品规则：列表/详情显示生成时间，端侧
+    # 本地时区渲染）：UTC；存量旧记录为 None（列表接口回退最早快照时间）。
+    created_at: datetime | None = None
+    # 最近一次保存/变更/恢复时间（2026-10-20 用户拍板：改完再存，
+    # 时间要跟着走）；created_at 保留为首存/创建时间。
+    updated_at: datetime | None = None
+    # 公开分享（2026-10-23）：share_enabled 打开后 /s/{share_token} 可只读
+    # 查看。token 与 itinerary_id 相互独立——链接可关可换，真实 id 不外泄。
+    share_enabled: bool = False
+    share_token: str | None = None
+    # 导入溯源（2026-10-31 行程导入）：行程页 📥 上传文件生成——file_id 在
+    # preview 时生成（imp_<hex>，每次导入全新，同一文件重复导入不共用）、
+    # confirm 落库时连同源文件名钉在行程上；存量/常规规划的行程为 None。
+    # 随 model_dump 进 pg itineraries.plan JSONB，零迁移自动持久化。
+    import_file_id: str | None = None
+    import_file_name: str | None = None
 
 
 class ItineraryStore(Protocol):
@@ -85,6 +103,12 @@ class ItineraryStore(Protocol):
 
     def delete(self, itinerary_id: str) -> bool: ...
     def list_by_owner(self, owner_device_id: str) -> list[ItineraryRecord]: ...
+    def list_by_account(self, username: str) -> list[ItineraryRecord]: ...
+    def find_by_share_token(self, token: str) -> ItineraryRecord | None: ...
+
+    def list_all(self) -> list[ItineraryRecord]:
+        """All records regardless of owner — weather.store_cities walks the
+        whole domain for city discovery (默认天气抓取范围)."""
 
 
 class InMemoryItineraryStore:
@@ -119,6 +143,23 @@ class InMemoryItineraryStore:
             r for r in self._records.values() if r.owner_device_id == owner_device_id
         ]
 
+    def list_by_account(self, username: str) -> list[ItineraryRecord]:
+        return [r for r in self._records.values() if r.owner_account_id == username]
+
+    def find_by_share_token(self, token: str) -> ItineraryRecord | None:
+        """Linear scan is fine at MVP scale (dict, no index needed)."""
+        return next(
+            (
+                r
+                for r in self._records.values()
+                if r.share_token == token and r.share_enabled
+            ),
+            None,
+        )
+
+    def list_all(self) -> list[ItineraryRecord]:
+        return list(self._records.values())
+
 
 class ItineraryService:
     """Business rules over the store: version bumps (§5.4), snapshot quota
@@ -144,6 +185,8 @@ class ItineraryService:
         record = ItineraryRecord(
             itinerary_id=itinerary_id,
             owner_device_id=owner_device_id,
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
             plan=ItineraryPlan(
                 itinerary_id=itinerary_id, cities=list(cities), days=days
             ),
@@ -176,6 +219,7 @@ class ItineraryService:
         if report.ok:
             record.plan = new_plan
             record.working_sync_version += 1
+            record.updated_at = datetime.now(timezone.utc)
             self._store.put(record)
         return record, report, summary
 
@@ -231,5 +275,6 @@ class ItineraryService:
         record.plan = snapshot.plan.model_copy(deep=True)
         record.working_sync_version += 1
         record.active_snapshot_id = snapshot.snapshot_id
+        record.updated_at = datetime.now(timezone.utc)
         self._store.put(record)
         return record
