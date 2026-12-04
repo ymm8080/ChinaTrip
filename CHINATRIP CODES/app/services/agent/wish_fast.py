@@ -459,9 +459,7 @@ def _effective_occupancy_minutes(poi: dict, city: str) -> int:
     失败时还没有 VisitItem）。档案源未注入时只算游览时长，行为与旧版一致。
     """
     try:
-        base = int(
-            poi.get("suggested_duration_min") or poi.get("duration_min") or 0
-        )
+        base = int(poi.get("suggested_duration_min") or poi.get("duration_min") or 0)
     except (TypeError, ValueError):
         base = 0
     if base <= 0:
@@ -504,8 +502,7 @@ def _unplaced_options(plan: ItineraryPlan, *, city: str, poi: dict) -> dict:
         fixed = sum(
             int(it.duration_minutes or 0)
             for it in day.items
-            if isinstance(it, VisitItem)
-            and (it.category or "") in ("food", "hotel")
+            if isinstance(it, VisitItem) and (it.category or "") in ("food", "hotel")
         )
         weak = sorted(
             (it for it in visits if _is_removable(it)),

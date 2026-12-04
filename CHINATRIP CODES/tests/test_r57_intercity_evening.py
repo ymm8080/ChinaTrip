@@ -253,10 +253,7 @@ def test_move_transfer_drop_at_day_head_keeps_morning():
     session = _stub_session()
     agent.move_item(session, "t89", new_day=1, after_item_id=None)
     leg = next(
-        i
-        for d in session.plan.days
-        for i in d.items
-        if isinstance(i, TransferItem)
+        i for d in session.plan.days for i in d.items if isinstance(i, TransferItem)
     )
     assert leg.day == 1
     assert leg.start_time == time(9, 0)

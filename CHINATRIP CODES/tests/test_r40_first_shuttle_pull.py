@@ -19,7 +19,11 @@ from app.services.trip_solver import live
 from app.services.trip_solver.entry import ENGINE_CPSAT
 from app.services.trip_solver.model.c05_c08 import DEFAULT_FIRST_SHUTTLE_MIN
 from app.services.trip_solver.types import (
-    AccessProfile, CandidateItem, FactSnapshot, RequestedItem, TripRequest,
+    AccessProfile,
+    CandidateItem,
+    FactSnapshot,
+    RequestedItem,
+    TripRequest,
 )
 
 
@@ -49,22 +53,32 @@ def _plan(items):
 
 def _cand(cid, rid, poi_id=None, chosen_depart=None, category="attraction"):
     return CandidateItem(
-        cid=cid, name=cid, rid=rid, poi_id=poi_id,
-        chosen_depart=chosen_depart, category=category,
+        cid=cid,
+        name=cid,
+        rid=rid,
+        poi_id=poi_id,
+        chosen_depart=chosen_depart,
+        category=category,
     )
 
 
 def _profile(to_poi, departures):
     return AccessProfile(
-        gateway="前门", to_poi=to_poi, ride_minutes=90, wait_minutes=0,
-        last_mile_minutes=8, departures=tuple(departures),
+        gateway="前门",
+        to_poi=to_poi,
+        ride_minutes=90,
+        wait_minutes=0,
+        last_mile_minutes=8,
+        departures=tuple(departures),
         returns=("14:30", "15:30", "16:30"),
     )
 
 
 def _outcome(items, cids, *, start_mins=None):
     start_mins = start_mins or {}
-    sol_items = [SimpleNamespace(cid=c, day=3, start_min=start_mins.get(c, 600)) for c in cids]
+    sol_items = [
+        SimpleNamespace(cid=c, day=3, start_min=start_mins.get(c, 600)) for c in cids
+    ]
     return SimpleNamespace(
         engine=ENGINE_CPSAT,
         plan=_plan(items),
@@ -77,7 +91,8 @@ def _snap(cands, rids, profiles=()):
     return FactSnapshot(
         schema_version=2,
         request=TripRequest(
-            days=4, cities=("北京",),
+            days=4,
+            cities=("北京",),
             musts=tuple(RequestedItem(rid=r, name=r) for r in rids),
         ),
         candidates=tuple(cands),
@@ -86,6 +101,7 @@ def _snap(cands, rids, profiles=()):
 
 
 # ---- _latest_must_start -------------------------------------------------
+
 
 def test_latest_must_start_finds_late_tail():
     nest, _ = _sight("nest", start=time(20, 45))
@@ -97,8 +113,9 @@ def test_latest_must_start_finds_late_tail():
 def test_latest_must_start_ignores_structural_cards():
     dinner, _ = _sight("dinner", start=time(20, 30), category="food")
     nest, _ = _sight("nest", start=time(17, 23))
-    o = _outcome([dinner, nest], ["dinner", "nest"],
-                 start_mins={"dinner": 1230, "nest": 1043})
+    o = _outcome(
+        [dinner, nest], ["dinner", "nest"], start_mins={"dinner": 1230, "nest": 1043}
+    )
     snap = _snap(
         [_cand("dinner", "r-d", category="food"), _cand("nest", "r-nest")],
         ["r-d", "r-nest"],
@@ -109,13 +126,15 @@ def test_latest_must_start_ignores_structural_cards():
 
 # ---- _earliest_shuttle_snapshot ----------------------------------------
 
+
 def test_earliest_shuttle_snapshot_picks_0830_not_0730():
     mty = _cand("mty", "r-mty", poi_id="p-mty")
     # the remote card itself must be on the plan (matched by poi_id)
     remote_card, _ = _sight("mty-card", poi_id="p-mty")
     plan = _plan([remote_card])
     snap = _snap(
-        [mty], ["r-mty"],
+        [mty],
+        ["r-mty"],
         [_profile("p-mty", ["07:30", "08:30", "09:30", "10:30"])],
     )
     early = live._earliest_shuttle_snapshot(snap, 3, plan)
@@ -127,7 +146,8 @@ def test_earliest_shuttle_snapshot_respects_user_pick():
     mty = _cand("mty", "r-mty", poi_id="p-mty", chosen_depart="09:00")
     nest, _ = _sight("nest", poi_id="p-mty-nest")
     snap = _snap(
-        [mty], ["r-mty"],
+        [mty],
+        ["r-mty"],
         [_profile("p-mty", ["07:30", "08:30", "09:30"])],
     )
     early = live._earliest_shuttle_snapshot(snap, 3, _plan([nest]))
@@ -147,6 +167,7 @@ def test_default_floor_is_0830():
 
 
 # ---- tail threshold -----------------------------------------------------
+
 
 def test_tail_threshold_is_2000():
     assert live.TAIL_LATE_START_MINUTES == 20 * 60

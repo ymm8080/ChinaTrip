@@ -26,13 +26,13 @@ def _source() -> str:
 
 def test_rename_panel_opens_with_city_candidate_pool():
     src = _source()
-    assert 'const listCity = () => {' in src
-    assert '/api/pois/candidates?city=' in src
+    assert "const listCity = () => {" in src
+    assert "/api/pois/candidates?city=" in src
     assert "listCity(); // 打开即列出该城候选池" in src
     # 关键字检索路径仍在（用户打字后照旧按名字搜）
-    assert 'const search = () => {' in src
-    assert '/api/pois/search?q=' in src
-    assert 'setTimeout(search, 250)' in src
+    assert "const search = () => {" in src
+    assert "/api/pois/search?q=" in src
+    assert "setTimeout(search, 250)" in src
 
 
 def test_city_candidate_chip_has_bilingual_label():
@@ -57,9 +57,7 @@ def test_sw_bumped_for_city_candidate_shell():
     # 回车修复）就永远红——v184 的条目被 v185 覆盖本来就是覆盖关系）。
     # 反过来（日志写着 vN 但壳还停在 vN-1）才是漏 bump，那才是要抓的。
     ours = [
-        ln
-        for ln in sw.splitlines()
-        if ln.startswith("// v") and "景点清单确认" in ln
+        ln for ln in sw.splitlines() if ln.startswith("// v") and "景点清单确认" in ln
     ]
     assert ours, "sw.js 头部缺本功能的变更日志"
     versions = [int(re.match(r"// v(\d+)", ln).group(1)) for ln in ours]

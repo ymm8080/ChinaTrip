@@ -88,7 +88,11 @@ def _session(pin_at, *, mode="flight", cities=("上海", "成都")):
                 items=[_visit("v1", 1, origin, "上午点", time(9, 0), 120, pinned=True)],
             ),
             DayPlan(day=2, base_city=origin, items=[xfer, pin]),
-            DayPlan(day=3, base_city=dest, items=[_visit("v3", 3, dest, "末日点", time(9, 0), 180)]),
+            DayPlan(
+                day=3,
+                base_city=dest,
+                items=[_visit("v3", 3, dest, "末日点", time(9, 0), 180)],
+            ),
         ],
         assumptions=[],
     )

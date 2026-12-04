@@ -70,12 +70,16 @@ def _plan() -> ItineraryPlan:
         itinerary_id="it-unplaced-options",
         cities=["北京"],
         days=[
-            DayPlan(day=1, base_city="北京", items=[
-                _visit("故宫", 1, 180, tier=2),
-                _visit("景山", 1, 60, tier=11),
-                _visit("北海", 1, 90, tier=11),
-                _visit("用户钉住的馆", 1, 120, tier=11, pinned=True),
-            ]),
+            DayPlan(
+                day=1,
+                base_city="北京",
+                items=[
+                    _visit("故宫", 1, 180, tier=2),
+                    _visit("景山", 1, 60, tier=11),
+                    _visit("北海", 1, 90, tier=11),
+                    _visit("用户钉住的馆", 1, 120, tier=11, pinned=True),
+                ],
+            ),
             DayPlan(day=2, base_city="北京", items=[_visit("天坛", 2, 120, tier=5)]),
         ],
     )
@@ -117,9 +121,13 @@ def test_options_skip_pinned_cards(full_access_chain):
     plan = ItineraryPlan(
         itinerary_id="it-pinned-only",
         cities=["北京"],
-        days=[DayPlan(day=1, base_city="北京", items=[
-            _visit("用户钉住的馆", 1, 60, tier=11, pinned=True)
-        ])],
+        days=[
+            DayPlan(
+                day=1,
+                base_city="北京",
+                items=[_visit("用户钉住的馆", 1, 60, tier=11, pinned=True)],
+            )
+        ],
     )
     opts = _unplaced_options(plan, city="北京", poi=_poi())
     assert opts["weak"] == []
@@ -131,19 +139,21 @@ def test_options_skip_pinned_cards(full_access_chain):
 
 def test_note_gives_concrete_options(full_access_chain):
     opts = _unplaced_options(_plan(), city="北京", poi=_poi())
-    note = _unplaced_wish_note({
-        "unplaced": {
-            "name": "慕田峪长城",
-            "city": "北京",
-            "duration_min": 240,
-            "options": opts,
+    note = _unplaced_wish_note(
+        {
+            "unplaced": {
+                "name": "慕田峪长城",
+                "city": "北京",
+                "duration_min": 240,
+                "options": opts,
+            }
         }
-    })
+    )
     assert "慕田峪长城" in note
     assert "第 2 天最空" in note
-    assert "8.3" in note          # 接驳后的实际占用
+    assert "8.3" in note  # 接驳后的实际占用
     assert "加一天装得下" in note
-    assert "天坛" in note         # 具体可撤卡，不是「换掉哪个景点」
+    assert "天坛" in note  # 具体可撤卡，不是「换掉哪个景点」
 
 
 def test_swap_advice_not_given_when_it_cannot_free_enough(full_access_chain):
@@ -151,23 +161,31 @@ def test_swap_advice_not_given_when_it_cannot_free_enough(full_access_chain):
     plan = ItineraryPlan(
         itinerary_id="it-tight",
         cities=["北京"],
-        days=[DayPlan(day=1, base_city="北京", items=[
-            _visit("钉住的大卡", 1, 700, tier=11, pinned=True),
-            _visit("可撤小卡甲", 1, 60, tier=11),
-            _visit("可撤小卡乙", 1, 60, tier=11),
-        ])],
+        days=[
+            DayPlan(
+                day=1,
+                base_city="北京",
+                items=[
+                    _visit("钉住的大卡", 1, 700, tier=11, pinned=True),
+                    _visit("可撤小卡甲", 1, 60, tier=11),
+                    _visit("可撤小卡乙", 1, 60, tier=11),
+                ],
+            )
+        ],
     )
     opts = _unplaced_options(plan, city="北京", poi=_poi())
     # 空档 750-820→0，撤掉两张 60min 也远不够 496min
     assert opts["swap_helps"] is False
-    note = _unplaced_wish_note({
-        "unplaced": {
-            "name": "慕田峪长城",
-            "city": "北京",
-            "duration_min": 240,
-            "options": opts,
+    note = _unplaced_wish_note(
+        {
+            "unplaced": {
+                "name": "慕田峪长城",
+                "city": "北京",
+                "duration_min": 240,
+                "options": opts,
+            }
         }
-    })
+    )
     assert "还不够" in note
     assert "腾位" not in note
 

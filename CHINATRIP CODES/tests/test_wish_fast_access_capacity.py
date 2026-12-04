@@ -202,7 +202,15 @@ def test_fast_wish_attaches_shuttle_chain(full_access_chain):
 
 def test_fast_wish_pins_scheduled_access_into_service_window(full_access_chain):
     """班次型远郊点绝不该被顺排到下午：07:30–10:30 才有车去。"""
-    plan = _plan({1: [_visit("天安门", _TIANANMEN, 1, dur=120), _visit("王府井", _WANGFUJING, 1, dur=120)], 2: []})
+    plan = _plan(
+        {
+            1: [
+                _visit("天安门", _TIANANMEN, 1, dur=120),
+                _visit("王府井", _WANGFUJING, 1, dur=120),
+            ],
+            2: [],
+        }
+    )
     placement = place_wish(
         plan, name="慕田峪长城", poi=_mutianyu_poi(), city="北京", item_id="v-mt"
     )
@@ -232,9 +240,7 @@ def test_full_day_item_gets_full_day_eviction_budget(full_access_chain):
     """一天被 5 张市内弱卡塞满（5×150=750 分钟，已顶满日窗）时：
     整日件要么老实返回 None 交回主车道，要么清掉的卡多于旧额度 3 张——
     绝不允许「让位 3 张就宣布排进去了」。"""
-    stuffed = [
-        _visit(f"市内点{i}", _WANGFUJING, 1, dur=150, tier=11) for i in range(5)
-    ]
+    stuffed = [_visit(f"市内点{i}", _WANGFUJING, 1, dur=150, tier=11) for i in range(5)]
     plan = _plan({1: stuffed})
     placement = place_wish(
         plan, name="慕田峪长城", poi=_mutianyu_poi(), city="北京", item_id="v-mt"
