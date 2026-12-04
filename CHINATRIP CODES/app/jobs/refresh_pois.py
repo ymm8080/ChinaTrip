@@ -278,10 +278,17 @@ async def refresh_pois(
                 poi_id,
                 city=poi_city,
                 name=name,
+                address=address,
                 **{k: v for k, v in rich.items() if v is not None},
             )
             stats["enrich_only"] = stats.get("enrich_only", 0) + 1
             store.touch_hours_checked(poi_id)
+        elif address:
+            # hours 未命中但地址已到手（开放型点位常见）——地址先落库，
+            # 别跟 hours 一起丢；仍盖冷却戳防下轮重复烧配额（2026-10-28）
+            store.upsert(poi_id, city=poi_city, name=name, address=address)
+            store.touch_hours_checked(poi_id)
+            stats["address_only"] = stats.get("address_only", 0) + 1
         else:
             stats["miss"] += 1
             # miss 冷却：盖戳进 24h 静默，别下轮再烧 text 配额
