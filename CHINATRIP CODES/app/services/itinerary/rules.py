@@ -577,6 +577,26 @@ def access_chain_minutes(a: VisitItem, b: VisitItem) -> int | None:
     return got["minutes"] if got else None
 
 
+def gap_point(item: VisitItem) -> GeoPoint | None:
+    """排期/校验用的腿点：真坐标优先；**餐卡占位**回退继承锚点。
+
+    与 ``legs._point`` / H5 ``legPoint`` 同口径（真坐标 > anchor_location）。
+    占位午饭/晚饭自己没有 location，但锚在上一站或下一站上（anchor_location
+    由 _meal_anchor/attach_meal_cards 写入）——腿行能画出「距下一站 1.1km·
+    步行 18 分钟」，排期却把它当无坐标断链，下一站仍停在餐卡收尾时刻
+    （用户实报 2026-12-05：18:30 晚饭 → 18:30 南锣鼓巷，腿被吞）。
+
+    只对 food 放大锚点：酒店晨卡等其它锚定件另有 morning_hotel_missing_gap
+    上限口径，不能在这里当作真实落点参与普通腿计算。
+    """
+    loc = getattr(item, "location", None)
+    if loc is not None:
+        return loc
+    if (getattr(item, "category", "") or "") == "food":
+        return getattr(item, "anchor_location", None)
+    return None
+
+
 def travel_gap_needed(a: VisitItem, b: VisitItem) -> int | None:
     """相邻两点 a→b 需要的走行分钟。
 
@@ -590,14 +610,15 @@ def travel_gap_needed(a: VisitItem, b: VisitItem) -> int | None:
     - 双方有坐标：max(TRAVEL_GAP_FLOOR_MIN, taxi_leg_min(km))——
       餐/酒店/钉件与观光件同口径（秦俑情 11:00 散场→41km 外餐厅
       12:20 零车程案：钉不可挪由铁律 19 管移动，本条管间隔计算与披露）；
-    - 任一方无坐标：返回 None（算不出），调用方须留痕；例外=锚在
-      班次点上的占位卡（继承档案后按回城返向链算，2026-11-16）。
+    - 任一方无坐标：返回 None（算不出），调用方须留痕；例外=餐卡占位
+      回退 anchor_location（与 legs 展示腿同口径）、以及锚在班次点上的
+      占位卡（继承档案后按回城返向链算，2026-11-16）。
     口径与兜底 _leg_windows 的 pad 一致：max(30, taxi_leg_min(haversine))。
     """
-    b_loc = b.location
+    b_loc = gap_point(b)
     if b_loc is None:
         return None
-    a_loc = a.location
+    a_loc = gap_point(a)
     if a_loc is None:
         # 锚定占位卡（午饭/晚饭）自己没有坐标：仅当锚在班次点上（继承
         # 了接驳档案）时回城返向链才成立（2026-11-16「回城三段」）；
@@ -721,13 +742,15 @@ def travel_gap_violations(day_no: int, visits: list[VisitItem]) -> list[RuleViol
                             day=day_no,
                         )
                     )
-        if getattr(cur, "location", None) is not None:
+        if gap_point(cur) is not None:
             last_real = cur
         elif (cur.category or "") not in ("transfer", "transport"):
             # 占位餐卡等无坐标非换乘卡吃掉链检查（旧语义保留：嵌套晚饭案
             # 的前后对查不了，也不跨它查前对——引擎实测矩阵与打车口径
             # 有分钟级紧张，跨查会误报）；仅 transfer 合成接驳卡（回城卡）
             # 跨过查真站对（R38 主修）。
+            # 2026-12-05：有 anchor_location 的餐卡占位不算「无坐标」
+            # （gap_point 口径），否则「晚饭 → 南锣鼓巷」的腿在链上消失。
             last_real = None
     return out
 

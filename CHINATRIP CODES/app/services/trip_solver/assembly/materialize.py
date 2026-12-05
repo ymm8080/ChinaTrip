@@ -407,7 +407,7 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
       必去/餐/酒店可顺延到 23:00 硬顶，再超=整日回滚。
     * 改动后夜卡按「末件尾+30」重贴（_clamp_chain_gaps 同口径）。
     幂等：间隔已合法即零动作。"""
-    from ...itinerary.rules import morning_hotel_missing_gap, travel_gap_needed
+    from ...itinerary.rules import gap_point, morning_hotel_missing_gap, travel_gap_needed
 
     notes: list[str] = []
     day_end_soft = 21 * 60 + 30
@@ -458,7 +458,8 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
             # both（R39c 引擎盘）交付时刻被重排、嵌套午饭被顶出宿主窗
             # （2026-12-05 收口前置后暴露）。
             required = 0
-            if cur.location is not None and last_real is not None:
+            cur_pt = gap_point(cur)
+            if cur_pt is not None and last_real is not None:
                 _g = travel_gap_needed(last_real, cur)
                 if _g:
                     required = max(required, _end_hhmm_of(last_real) + int(_g))
@@ -525,7 +526,7 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                 if end > day_end_hard:
                     aborted = True
                     break
-            if cur.location is not None:
+            if cur_pt is not None:
                 last_real = cur
             else:
                 last_real = None

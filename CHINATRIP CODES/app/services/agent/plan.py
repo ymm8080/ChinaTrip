@@ -20952,7 +20952,7 @@ def heal_non_meal_meal_cards(
 
 
 def heal_free_meal_cards(
-    session: PlanSession, *, store: PoiDetailStore | None = None
+    session: PlanSession, *, store: PoiDetailStore | None = None, retime: bool = True
 ) -> list[str]:
     """R41b：自由安排午餐/晚餐卡 → 就近推荐真餐厅（keep/legacy/旧会话一并生效）。
 
@@ -21202,7 +21202,9 @@ def heal_free_meal_cards(
     # 换址后的当天按铁律 7 收口一次（与装配出口/GET 读闸同一个
     # enforce_travel_gaps，钉/场次锚语义一致、幂等），下一站及其后卡随之顺延
     # 出真实腿时间；卡本身时刻不动（换店契约不跳）。
-    if filled:
+    # R39c：keep/both=引擎盘，读路径一个时刻都不许改——调用方传 retime=False，
+    # 只换店不重排（引擎的嵌套/并窗形状是刻意的）。
+    if filled and retime:
         try:
             from app.services.trip_solver.assembly.materialize import (
                 enforce_travel_gaps,

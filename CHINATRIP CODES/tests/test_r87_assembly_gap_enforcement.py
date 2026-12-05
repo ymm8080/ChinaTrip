@@ -242,6 +242,42 @@ def test_enforce_placeholder_meal_breaks_chain_like_validator():
     assert (b.start_time.hour, b.start_time.minute) == (14, 0)
 
 
+def test_enforce_anchored_meal_leg_reaches_next_site():
+    """占位餐卡 location 为空、但 anchor_location 有值（锚在 1.1km 外）：
+
+    腿行能画出「距下一站 1.1km · 步行约 18 分钟」，旧排期却把餐卡当无坐标
+    断链——下一站仍停在餐卡收尾（用户实报 2026-12-05：18:30 晚饭 →
+    18:30 南锣鼓巷，腿被吞）。锚点必须参与铁律 7：下一站按 anchor 距离
+    顺延，且校验器同口径报违规。
+    """
+    # LOC_A + 0.01° 纬度 ≈ 1.11km
+    dinner_anchor = GeoPoint(lon=LOC_A.lon, lat=LOC_A.lat + 0.01)
+    next_loc = GeoPoint(lon=LOC_A.lon, lat=LOC_A.lat + 0.02)
+    prev = _visit("v1", "钟鼓楼", 2, time(15, 30), time(16, 30), loc=LOC_A)
+    dinner = _visit(
+        "meal-dinner-2", "晚饭", 2, time(17, 0), time(18, 30), category="food"
+    )
+    dinner.anchor_location = dinner_anchor
+    nxt = _visit("v2", "南锣鼓巷", 2, time(18, 30), time(20, 0), loc=next_loc)
+    plan = _plan([(2, "北京", [prev, dinner, nxt])])
+
+    # 校验器：晚饭(锚)→南锣鼓巷 的腿此前被断链吞掉，现在必须报铁律 7
+    assert _gap_violations(plan)
+
+    notes = enforce_travel_gaps(plan)
+    need = travel_gap_needed(dinner, nxt)
+    assert need
+    dinner_end = dinner.end_time.hour * 60 + dinner.end_time.minute
+    next_start = nxt.start_time.hour * 60 + nxt.start_time.minute
+    assert next_start >= dinner_end + need
+    assert next_start > 18 * 60 + 30  # 修复前 18:30 原样
+    assert dinner.start_time == time(17, 0)
+    assert notes
+    assert not _gap_violations(plan)
+    # 幂等
+    assert enforce_travel_gaps(plan) == []
+
+
 def test_enforce_nested_meal_inside_host_window_is_left_alone():
     """同址嵌套餐卡（午饭落在宿主参观窗内）不是一段交通：不得被推向宿主收尾。
 
