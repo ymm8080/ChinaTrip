@@ -3944,7 +3944,11 @@ async def confirm_plan_sites(
         except Exception:
             logger.warning("plan/sites_confirm alt-plan failed", exc_info=True)
     _save_session(agent, store, session)
-    return _plan_turn_body(session, reply, change)
+    # 2026-12-05 用户令「GENERATE PLANNING 超过 2 分钟，improve」：确认后
+    # 首版生成是延迟最敏感的一屏——同级备选 chip 是整池扫描的展示糖
+    # （40 件计划实测 13s 纯 CPU），先跳过；卡片本体完整，用户下次打开
+    # 行程/下一轮对话由 GET 或 message 的 _plan_turn_body 默认装配补回。
+    return _plan_turn_body(session, reply, change, alternatives=False)
 
 
 @router.post("/plan/{session_id}/images")

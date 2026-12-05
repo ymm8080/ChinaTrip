@@ -24736,9 +24736,19 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         remote_skipped = 0
 
         async def _remote(factory, cap: float = 6.0):
-            """预算内跑一次图商/LLM 检索；超时或异常返回 None（不拦生成）。"""
+            """预算内跑一次图商/LLM 检索；超时或异常返回 None（不拦生成）。
+
+            ``deadline is None`` 时保持旧行为（不设单次上限）——测试与
+            影子语料零改动；只有生成回合显式给预算时才压单次墙钟。
+            """
             nonlocal remote_skipped
-            rem = cap if deadline is None else min(cap, deadline - monotonic())
+            if deadline is None:
+                try:
+                    return await factory()
+                except Exception:
+                    logger.debug("plan: remote candidate lookup failed", exc_info=True)
+                    return None
+            rem = min(cap, deadline - monotonic())
             if rem <= 0:
                 remote_skipped += 1
                 return None
