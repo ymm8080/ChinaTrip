@@ -640,8 +640,7 @@ class RoundsMixin:
                 continue
             bucket = out.setdefault(city, [])
             if any(
-                _site_card_exclusive(name, b, city_a=city, city_b=city)
-                for b in bucket
+                _site_card_exclusive(name, b, city_a=city, city_b=city) for b in bucket
             ):
                 continue
             bucket.append(name)
