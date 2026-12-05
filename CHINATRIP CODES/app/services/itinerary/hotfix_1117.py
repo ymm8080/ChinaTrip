@@ -536,6 +536,15 @@ def rescue_entry_gated_musts(
     from app.services.itinerary.solver import generic_entry_cap
 
     names = {str(n or "").strip() for n in (must_names or [])}
+    # R91（2026-12-05，会话 it-fc76fdeb4b1c）：出站闸现在对所有有闸必去
+    # 清时刻，不只 session.must_visits 里点名的那批——链接确认的必去
+    # （景山公园等）只在卡片上带 must=True。把卡面必去并进营救名单，
+    # 否则这些点会直接被 demote_untimed_musts 打成 unplaced，而不是
+    # 顶进白天窗口。
+    for day in plan.days:
+        for v in day.items:
+            if isinstance(v, VisitItem) and getattr(v, "must", False):
+                names.add(str(v.name or "").strip())
     notes: list[str] = []
     for day in plan.days:
         stripped = [

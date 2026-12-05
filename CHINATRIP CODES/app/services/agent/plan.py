@@ -23,6 +23,7 @@ import os
 import re
 import uuid
 from collections.abc import Callable
+from itertools import permutations
 from datetime import date as _date
 from datetime import datetime, time, timedelta, timezone
 from time import monotonic, perf_counter
@@ -5259,6 +5260,212 @@ def _clamp_to_morning_floor(plan: ItineraryPlan) -> None:
                 it.end_time = _time_of(cursor + dur)
                 start = cursor
             cursor = start + dur
+
+
+def _geo_item_loc(v: object) -> GeoPoint | None:
+    """可挪动观光件的位置取值：真 POI 坐标 > 餐饮锚（anchor_location）。"""
+    loc = getattr(v, "location", None) or getattr(v, "anchor_location", None)
+    return loc if isinstance(loc, GeoPoint) else None
+
+
+#: 带时间锚（夜游/日落/日出）的卡不进日内重排——它们是硬锚，不是待排点。
+_GEO_TIME_ANCHOR_BVT = ("evening", "sunset", "sunrise")
+#: 日内穷举阈值：≤8 个可挪动观光点全排列可枚举（8! = 40320），更长则最近邻
+#: + 2-opt（质量随规模线性级上升，长日仍可接受）。
+_GEO_EXACT_PERM_LIMIT = 8
+
+
+def _is_geo_movable(v: object) -> bool:
+    """日内可挪动观光点闸（2026-12-05 用户「同日游玩顺序要跟地理就近」）：
+    引擎自排产物里的纯观光件可交付前地理链重排；餐/酒店/娱乐卡、带场次演出、
+    夜游/日落锚、用户钉/软钉一律不动（铁律 19 / 餐软钉 / 场次落位 / 酒店收尾
+    优先级高于同日地理顺序）。
+    """
+    if not isinstance(v, VisitItem):
+        return False
+    if str(v.category or "") in ("food", "hotel", "entertainment"):
+        return False
+    if _is_show_item(v) or _is_show_banquet_item(v):
+        return False
+    if is_night_cruise_item(v):
+        return False
+    if v.fixed_sessions:
+        return False
+    if v.pinned or v.soft_pin:
+        return False
+    if str(v.best_visit_time or "").strip().lower() in _GEO_TIME_ANCHOR_BVT:
+        return False
+    return _geo_item_loc(v) is not None
+
+
+def _geo_leg_km(a: GeoPoint | None, b: GeoPoint | None, city: str | None) -> float:
+    """两点间走行公里（跨江折返按城市侧计入，与 _travel_matrix 同口径）。"""
+    if a is None or b is None:
+        return 0.0
+    return haversine_km(a, b) + _cross_river_penalty(a, b, city)
+
+
+def _geo_seq_cost(
+    seq: list[VisitItem], start: VisitItem | None, end: VisitItem | None
+) -> float:
+    """酒店端点起终的日内走行总成本（km）。"""
+
+    def _pair(v: VisitItem | None) -> tuple[GeoPoint | None, str]:
+        return (
+            _geo_item_loc(v) if v is not None else None,
+            str(getattr(v, "city", None) or "") if v is not None else "",
+        )
+
+    prev = _pair(start)
+    cost = 0.0
+    for v in seq:
+        cur = _pair(v)
+        cost += _geo_leg_km(prev[0], cur[0], prev[1])
+        prev = cur
+    endp = _pair(end)
+    cost += _geo_leg_km(prev[0], endp[0], prev[1])
+    return cost
+
+
+def _geo_best_sequence(
+    movables: list[VisitItem], start: VisitItem | None, end: VisitItem | None
+) -> list[VisitItem]:
+    """酒店端点起终的最短走行链：≤_GEO_EXACT_PERM_LIMIT 全排列，更长最近邻
+    + 2-opt。2-opt 从当前链跑升降、局部最优即停——质量足够、无穷循环风险。
+    """
+    n = len(movables)
+    if n <= 1:
+        return list(movables)
+    if n <= _GEO_EXACT_PERM_LIMIT:
+        best_seq: tuple[VisitItem, ...] = ()
+        best_cost = float("inf")
+        for perm in permutations(movables):
+            cost = _geo_seq_cost(list(perm), start, end)
+            if cost < best_cost - 1e-9:
+                best_cost = cost
+                best_seq = perm
+        return list(best_seq)
+    seq = [
+        min(
+            movables,
+            key=lambda v: _geo_leg_km(
+                _geo_item_loc(start), _geo_item_loc(v), str(getattr(start, "city", None) or "")
+            ),
+        )
+    ]
+    rest = [v for v in movables if v is not seq[0]]
+    while rest:
+        seq.append(
+            min(
+                rest,
+                key=lambda v: _geo_leg_km(
+                    _geo_item_loc(seq[-1]),
+                    _geo_item_loc(v),
+                    str(getattr(seq[-1], "city", None) or ""),
+                ),
+            )
+        )
+        rest.remove(seq[-1])
+    improved = True
+    while improved:
+        improved = False
+        best_c = _geo_seq_cost(seq, start, end)
+        for i in range(len(seq) - 1):
+            for j in range(i + 1, len(seq)):
+                cand = seq[:i] + seq[i:j][::-1] + seq[j:]
+                c = _geo_seq_cost(cand, start, end)
+                if c < best_c - 1e-9:
+                    seq, best_c, improved = cand, c, True
+                    break
+            if improved:
+                break
+    return seq
+
+
+def _geo_reorder_day(day: DayPlan) -> set[str] | None:
+    """单日交付前地理重排：可挪动观光点按酒店端点起终的最短链换序。
+    返回被换序的 item_id 集合；未被换序返回 None。"""
+    items = list(day.items)
+    movers = [_is_geo_movable(i) for i in items]
+    n = len(items)
+    moved_ids: set[str] = set()
+    changed = False
+    i = 0
+    while i < n:
+        if not movers[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and movers[j]:
+            j += 1
+        seg = items[i:j]
+        if len(seg) >= 2:
+            start_a = items[i - 1] if i > 0 else None
+            end_a = items[j] if j < n else None
+            new_seq = _geo_best_sequence(seg, start_a, end_a)
+            if [v.item_id for v in new_seq] != [v.item_id for v in seg]:
+                items[i:j] = list(new_seq)
+                changed = True
+                moved_ids.update(v.item_id for v in new_seq)
+        i = j
+    if changed:
+        day.items = items
+    return moved_ids if changed else None
+
+
+def _geo_sequence_plan(plan: ItineraryPlan) -> list[str]:
+    """交付边界日内地理排序自愈（2026-12-05 用户「同日游玩顺序要跟地理就近」）。
+    换序的可挪动观光点清时刻后经 _fallback_sequence_times(keep_list_order=True)
+    按新链重排落时；某点落不进（未排出时刻）则整日回滚，不留半改盘面。
+    返回双语假设备注（交付/自愈同一口径）。"""
+    notes: list[str] = []
+    changed: list[tuple[int, DayPlan, DayPlan, set[str], list[str]]] = []
+    for idx, day in enumerate(plan.days):
+        moved = _geo_reorder_day(day)
+        if moved is None:
+            continue
+        names = [
+            i.name
+            for i in day.items
+            if isinstance(i, VisitItem) and i.item_id in moved
+        ]
+        changed.append((idx, day, day.model_copy(deep=True), moved, names))
+    if not changed:
+        return notes
+    _fallback_sequence_times(plan, keep_list_order=True)
+    for idx, day, snap, moved, names in changed:
+        landed = True
+        for it in day.items:
+            if isinstance(it, VisitItem) and it.item_id in moved and it.start_time is None:
+                landed = False
+        if landed:
+            notes.append(
+                L(
+                    f"第{day.day}天景点按地理顺序重排：{' → '.join(str(x) for x in names)}",
+                    f"Day {day.day}: sights reordered by geography: "
+                    + " → ".join(str(x) for x in names),
+                )
+            )
+            continue
+        plan.days[idx] = snap  # type: ignore[assignment]
+        notes.append(
+            L(
+                f"第{day.day}天地理重排后落点失败，已回滚：{' → '.join(str(x) for x in names)}",
+                f"Day {day.day}: geographic reorder failed to land — reverted: "
+                + " → ".join(str(x) for x in names),
+            )
+        )
+    return notes
+
+
+def _user_order_locked(session: PlanSession) -> bool:
+    """用户顺序权威闸（2026-10-24 拖拽/改时；2026-12-05 地理自愈豁免口径）。
+    keep/both 会话（文字天数「保持顺序」）与进场锁（move/retime 落标）都不被
+    交付前地理重排挟持——用户手上的顺序一票否决。
+    """
+    if str(getattr(session, "sequence_choice", "") or "") in ("keep", "both"):
+        return True
+    return bool(getattr(session, "order_locked", False))
 
 
 def _apply_geo_invariants(
@@ -14010,10 +14217,15 @@ def _evict_evening_gate_breachers(plan: ItineraryPlan) -> list[str]:
     判定不拦；开场过闸才违规，时长自然跨闸合法；pinned+有时刻=铁律19
     用户确认时刻同样不拦。餐卡/酒店卡不是观光件，跳过。幂等：移出件
     落 unplaced 后无时刻，重跑不再命中。
+
+    R91（2026-12-05 用户拍板，会话 it-fc76fdeb4b1c）：有闸的必去
+    （景山公园 bvt=any）不再豁免——越闸改清时刻、留在行程内，由
+    _audit_must_coverage 的 rescue_entry_gated_musts 顶进白天窗；
+    营救不了才落 unplaced。夜属性必去仍由 generic_entry_cap 豁免。
     """
     hours_by_poi = {h.poi_id: h for h in _plan_poi_hours(plan)}
     evicted = []
-    kept_musts: list = []
+    stripped_musts: list = []
     for day in plan.days:
         keep = []
         for it in day.items:
@@ -14031,17 +14243,20 @@ def _evict_evening_gate_breachers(plan: ItineraryPlan) -> list[str]:
                     cap is not None
                     and (it.start_time.hour * 60 + it.start_time.minute) > cap
                 ):
-                    # R37 必去不降级（R35 出站闸同口径扩到本闸）——求解
-                    # 器把必去放进远郊返程后的逃逸位（C-06/C-08 把关过
-                    # 的唯一可行槽；慕田峪+八达岭+鸟巢 live 实锤：16:35
-                    # 开场被本闸打成 unplaced）时不得再移出；物理可行由
-                    # 模型层 C-01 营业窗把关。非必去照旧移出转想排。
+                    # R37→R91（2026-12-05 用户拍板，会话
+                    # it-fc76fdeb4b1c）：必去不再整体豁免白天入场闸。
+                    # 夜属性必去仍由 generic_entry_cap 返回 None 豁免；
+                    # 有闸的必去（景山公园 bvt=any，19:00 开场）改清
+                    # 时刻、留在行程内，由 _audit_must_coverage 的
+                    # rescue_entry_gated_musts 顶进白天窗，营救不了才
+                    # 落 unplaced——不再发「保留晚间时刻」的空头说明。
                     if getattr(it, "must", False):
-                        kept_musts.append(it)
-                        keep.append(it)
+                        it.start_time = None
+                        it.end_time = None
+                        stripped_musts.append((it, cap))
+                    else:
+                        evicted.append((day.day, it, cap))
                         continue
-                    evicted.append((day.day, it, cap))
-                    continue
             keep.append(it)
         day.items = keep
     notes = []
@@ -14066,12 +14281,12 @@ def _evict_evening_gate_breachers(plan: ItineraryPlan) -> list[str]:
             "只能从 %s 开场，已移出行程转想排——想保留可改约白天时段"
             "或指定其他天" % (it.name, cap_txt, it.start_time.strftime("%H:%M"))
         )
-    for it in kept_musts:
-        _marker = "必去「%s」保留晚间时刻（必去优先于白天入场带，营业窗照卡）" % it.name
-        if _marker not in notes and _marker not in (
-            getattr(plan, "assumptions", None) or []
-        ):
-            notes.append(_marker)
+    for it, cap in stripped_musts:
+        cap_txt = "%02d:%02d" % divmod(cap, 60)
+        notes.append(
+            "「%s」%s 后停止入场（白天入场闸），必去留在行程内待白天时段重排"
+            % (it.name, cap_txt)
+        )
     return notes
 
 
@@ -19966,10 +20181,11 @@ def enforce_entry_gate(plan: ItineraryPlan) -> list[str]:
     R12-E2 弹性（2026-11-16 拍板 ≤30 分钟容忍同口径）：越闸 ≤30 分钟
     的微越线容忍不清时刻；>30 分钟才退回无时刻。
 
-    R33→R35（2026-11-24）：必去整体豁免清时刻。R33 原只豁免远郊返程后
-    槽，但写明天把同日必去挤到晚间（南锣 19:32/景山 17:11）同属用户
-    显式权威，物理可行由 C-01 营业窗把关；清时刻只会经
-    demote_untimed_musts 把必去打成 unplaced（用户三次报障同根）。
+    R33→R35→R91（2026-12-05 用户拍板，会话 it-fc76fdeb4b1c）：夜属性
+    必去（bvt=evening/sunset/show、仅晚开放、主题街区、用户钉住时刻）
+    仍由 generic_entry_cap 豁免；有闸的必去（景山公园 bvt=any）不再
+    整体豁免——越闸清时刻后交 _audit_must_coverage 的
+    rescue_entry_gated_musts 顶进白天窗，营救不了才落 unplaced。
     非必去卡照旧清时刻守闸；餐卡顺延守卫（_make_room_for_meal R35）
     仍拒绝把卡推过帽，减少无谓晚场。"""
     hours_by_poi = {h.poi_id: h for h in _plan_poi_hours(plan)}
@@ -19999,28 +20215,13 @@ def enforce_entry_gate(plan: ItineraryPlan) -> list[str]:
             # 政策带微越不构成进不去）；>30 分钟才退回无时刻转想去。
             if m - cap <= _FLEX_TOLERANCE_MINUTES:
                 continue
-            if getattr(it, "must", False):
-                # R33→R35: 必去不受白天入场带降级。R33 原豁免只覆盖远郊
-                # 返程后槽，但写明天把同日必去挤到晚间是用户显式权威
-                # （铁律 19 精神，R31 同一逻辑：用户写明天 > 默认启发式），
-                # 且物理可行已由模型层 C-01 营业窗把关——南锣鼓巷
-                # 19:32、景山 17:11 都是写明天排满后的合法晚场，清时刻
-                # 只会把必去打成 unplaced（用户三次报障同根：什刹海/
-                # 鸟巢/景山/圆明园）。非必去卡照旧清时刻守闸。
-                marker = (
-                    f"必去「{it.name}」保留晚间时刻（必去优先于白天入场带，营业窗照卡）"
-                )
-                _already = (getattr(plan, "assumptions", None) or []) + notes
-                if marker not in _already:
-                    notes.append(
-                        L(
-                            marker,
-                            "Must-visit '%s' keeps its evening slot "
-                            "(must-visits outrank the daytime entry band; "
-                            "opening hours still apply)." % it.name,
-                        )
-                    )
-                continue
+            # R35→R91（2026-12-05 用户拍板，会话 it-fc76fdeb4b1c）：
+            # 必去不再整体豁免白天入场闸。夜属性点（bvt=evening/sunset/
+            # show、仅晚开放、主题街区、用户钉住时刻）由 generic_entry_cap
+            # 返回 None 早已豁免，不受影响；有闸的必去（景山公园 bvt=any
+            # 这类封闭景点）越闸后必须清时刻，交给 _audit_must_coverage
+            # 的 rescue_entry_gated_musts 顶进白天窗，营救不了才诚实落
+            # unplaced——不再以「必去优先」为名留在 19:00。
             hh, mm = divmod(cap, 60)
             it.start_time = None
             it.end_time = None
@@ -34553,6 +34754,14 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 session.plan.assumptions.append(note)
             if note not in session.assumptions:
                 session.assumptions.append(note)
+        # 日内地理排序自愈（2026-12-05 用户「同日游玩顺序要跟地理就近」）：交付
+        # 边界统一收口——开页/拖卡/换点/改时/空档补点之后盘面都过一遍，酒店端
+        # 点起终的最短走行链换序并经兜底游标重排落时。用户权威口径（keep/both
+        # / order_locked）豁免，引擎自排产物才会被重排。
+        if not _user_order_locked(session):
+            for note in _geo_sequence_plan(session.plan):
+                if note not in session.plan.assumptions:
+                    session.plan.assumptions.append(note)
         if session.assumptions:
             for note in session.plan.assumptions:
                 if note not in session.assumptions:
@@ -35438,6 +35647,8 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             ],
             affected_items_count=1,
         )
+        # 用户顺序权威落锚：本回合发生手排，交付前地理自愈不得再挟持列表序。
+        session.order_locked = True
         return report, summary, notes
 
     def retime_item(
@@ -35587,6 +35798,8 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             ],
             affected_items_count=1,
         )
+        # 用户顺序权威落锚：本回合发生手排，交付前地理自愈不得再挟持时刻/序。
+        session.order_locked = True
         return report, summary, notes
 
     def set_item_duration(
