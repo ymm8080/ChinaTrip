@@ -21,7 +21,7 @@ from ortools.sat.python import cp_model
 
 from ..types import Solution, SolutionItem
 from .certificate import explain_infeasibility, unplaced_reasons
-from .objectives import build_objectives, must_coverage_weights
+from .objectives import access_remote_rids, build_objectives, must_coverage_weights
 from .slack import SlackFlags, ladder_levels, slack_disclosures
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -246,7 +246,12 @@ def solve(
         # 2026-12-05：单弃候选序与覆盖层同一套清单位序权重（城内超递增）——
         # 单弃梯先试弃最低优先级的尾部点，高优先级点永不作为单弃受害者。
         _weights = must_coverage_weights(
-            enriched.snapshot.request, enriched.snapshot.candidates
+            enriched.snapshot.request,
+            enriched.snapshot.candidates,
+            remote_rids=access_remote_rids(
+                enriched.snapshot.candidates,
+                getattr(enriched, "access_by_poi", None) or {},
+            ),
         )
         _locked = None
         bundle.model.AddAssumptions([v.Not() for v in _unp.values()])

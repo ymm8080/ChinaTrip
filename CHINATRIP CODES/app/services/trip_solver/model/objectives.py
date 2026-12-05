@@ -163,7 +163,25 @@ class ObjectiveTier:
     sense: str  # min | max
 
 
-def must_coverage_weights(request, candidates) -> dict[str, int]:
+def access_remote_rids(candidates, access_by_poi) -> set[str]:
+    """「远郊必去」rid 集：POI 挂接驳档案，或候选自带 remote 标。
+
+    R19（2026-11-23 兵马俑案）：带接驳档案的远郊必去只要进盘就占掉小半天，
+    容量只够一张时求解器会拿它换城内必去——用户实报「兵马俑没排」正是此形。
+    这些点不参与城内优先梯的比较（见 must_coverage_weights 的 remote_rids）。
+    """
+    rids: set[str] = set()
+    for c in candidates:
+        rid = str(getattr(c, "rid", "") or "")
+        if not rid:
+            continue
+        key = getattr(c, "poi_id", None) or getattr(c, "cid", None)
+        if getattr(c, "remote", False) or (key and key in access_by_poi):
+            rids.add(rid)
+    return rids
+
+
+def must_coverage_weights(request, candidates, remote_rids=None) -> dict[str, int]:
     """Priority-preserving must coverage weights (2026-12-05 用户令：容量不够
     时「keep most prioritized sites」——慕田峪/兵马俑这类头档必去不得被几张
     低优先点合力挤掉）。
@@ -243,6 +261,17 @@ def must_coverage_weights(request, candidates) -> dict[str, int]:
         weights[rid] = 1
     for w in getattr(request, "wishes", ()) or []:
         weights[str(w.rid)] = 1
+    # R19 兜底（2026-11-23 兵马俑案）：远郊必去（有接驳档案 / remote 标）不参与
+    # 城内优先梯——容量只够一张时，它是「用户明确要的整块半天」，不能为了
+    # 保住一张城内必去被换掉。抬到其余必去最高权重之上（严格高于任何其它点）。
+    # 骨架必去（无坐标、无接驳档案）不是 remote，不在此列。
+    if remote_rids:
+        others_top = max(
+            (w for rid, w in weights.items() if rid not in remote_rids), default=0
+        )
+        for rid in remote_rids:
+            if rid in weights:
+                weights[rid] = max(weights[rid], others_top + 1)
     return weights
 
 
@@ -250,7 +279,13 @@ def _coverage(bundle: "VarBundle", enriched: "EnrichedSnapshot") -> ObjectiveTie
     request = enriched.snapshot.request
     # 2026-12-05：删点序=清单位序（行序即优先级），城内超递增——高优先级必去
     # 不再被多张低优先级点合力挤掉（清单卡「行序即优先级」的兑现）。
-    weights = must_coverage_weights(request, enriched.snapshot.candidates)
+    weights = must_coverage_weights(
+        request,
+        enriched.snapshot.candidates,
+        remote_rids=access_remote_rids(
+            enriched.snapshot.candidates, getattr(enriched, "access_by_poi", None) or {}
+        ),
+    )
     expression = sum(
         bundle.unplaced[rid] * weights.get(rid, 1) for rid in bundle.unplaced
     )
