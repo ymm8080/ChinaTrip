@@ -421,5 +421,3 @@ def test_filled_dinner_retimes_next_site_with_travel_leg():
     assert need, "晚饭→钟鼓楼应有车程"
     assert _min(nxt.start_time) >= _min(dinner.end_time) + need
     assert _min(nxt.start_time) > _min(time(18, 0))
-
-
