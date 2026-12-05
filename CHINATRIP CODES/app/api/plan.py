@@ -3094,6 +3094,21 @@ def _with_free_meal_fill(plan, session):
         heal_free_meal_cards(
             _SN(plan=_resp, session_id=getattr(session, "session_id", "?"))
         )
+        # 2026-12-05 用户实报 Day2「transportation leg time is not calculated
+        # for next site start time」的存量面兜底：老版本 heal 把占位餐卡换成
+        # 真店后已落库，出站不再经过 filled 分支——这里对出站副本统一再收口
+        # 一次（与装配出口/GET 读闸同一个 enforce_travel_gaps，幂等），保证
+        # 「交通腿时间计入下一站开幕」对已持久化的命名餐卡同样生效。
+        try:
+            from app.services.trip_solver.assembly.materialize import (
+                enforce_travel_gaps as _enforce_gaps,
+            )
+
+            for _gn in _enforce_gaps(_resp):
+                if _gn not in _resp.assumptions:
+                    _resp.assumptions.append(_gn)
+        except Exception:  # noqa: BLE001 - 收口失败绝不能挡住出站
+            logger.warning("plan: response travel-gap enforce failed", exc_info=True)
         # R58b：填充重算（heal 内全量 annotate）不得把实测腿打回直线估算。
         _restore_measured_legs(_resp, _measured_leg_snapshot(plan))
         _resp_final = _resp

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 from app.services.agent.plan import heal_free_meal_cards
 from app.services.itinerary.models import DayPlan, GeoPoint, ItineraryPlan, VisitItem
+from app.services.itinerary.rules import travel_gap_needed
 
 
 def _sight(item_id, name, lon, lat, start, dur=150):
@@ -342,3 +343,83 @@ def test_dinner_after_return_shuttle_fills_near_city_sight():
     dinner = session.plan.days[0].items[2]
     assert dinner.name == "小吊梨汤(新奥店)"
     assert notes and "小吊梨汤" in notes[0]
+
+
+def test_filled_meal_retimes_next_site_with_travel_leg():
+    """用户实报 Day2（2026-12-05）：12:00 午餐 45 分钟 → 12:45 钟鼓楼，
+    换店后 7.9km 车程没算进下一站开幕（钟鼓楼仍 12:45）。
+
+    占位卡换店前锚在上一站（同址 0 腿），换到新址后才出现「午餐→钟鼓楼」
+    的真实车程；换店只 annotate 不改时刻，下一站必须按铁律 7 顺延。
+    """
+    day = DayPlan(
+        day=1,
+        base_city="北京",
+        items=[
+            # 天坛 09:30-12:00；午餐 12:00-12:45（锚在上一站/天坛）；
+            # 钟鼓楼 12:45 紧贴午餐收尾、本该再加车程。
+            _sight("v3", "天坛", 116.4128, 39.8836, time(9, 30), dur=150),
+            _placeholder("meal-lunch-2", "午餐", time(12, 0), dur=45),
+            _sight("v4", "钟鼓楼", 116.3968, 39.9443, time(12, 45), dur=90),
+            _sight("v5", "故宫博物院", 116.4096, 39.9255, time(14, 15), dur=130),
+        ],
+    )
+    session = _session([day])
+    notes = heal_free_meal_cards(session, store=_Store(_ROWS))
+    assert notes and "南门涮肉" in notes[0]
+    lunch = session.plan.days[0].items[1]
+    zg = session.plan.days[0].items[2]
+    gugong = session.plan.days[0].items[3]
+    assert lunch.name == "南门涮肉(天坛店)"
+    # 换店契约：卡自己的时刻不动
+    assert lunch.start_time == time(12, 0)
+
+    def _min(t):
+        return t.hour * 60 + t.minute
+
+    need = travel_gap_needed(lunch, zg)
+    assert need, "午餐→钟鼓楼应有车程"
+    # 下一站开幕必须包含这段腿——修复前 12:45 == 午餐收尾，腿被吞掉
+    assert _min(zg.start_time) >= _min(lunch.end_time) + need
+    assert _min(zg.start_time) > _min(time(12, 45))
+    # 后续卡链随之后移，仍保留钟鼓楼→故宫的腿
+    assert _min(gugong.start_time) >= _min(zg.end_time) + (
+        travel_gap_needed(zg, gugong) or 0
+    )
+    # 顺延有披露
+    assert any("按车程间隔顺延" in a for a in session.plan.assumptions)
+
+
+def test_filled_dinner_retimes_next_site_with_travel_leg():
+    """晚饭卡同源复现（用户追问「do we have same error for dinner card?」）：
+    17:00 故宫收尾 → 17:00 晚饭（锚在故宫，占位）→ 18:00 钟鼓楼。换店后
+    「晚饭→钟鼓楼」2.36km 的车程同样要计入下一站开幕，不能只修午饭。
+    """
+    day = DayPlan(
+        day=1,
+        base_city="北京",
+        items=[
+            _sight("v5", "故宫博物院", 116.4096597, 39.9254957, time(14, 30), dur=150),
+            _placeholder("meal-dinner-2", "晚饭", time(17, 0), dur=60),
+            _sight("v4", "钟鼓楼", 116.3968826, 39.9443324, time(18, 0), dur=60),
+        ],
+    )
+    session = _session([day])
+    # 晚饭锚在最近的上一站（故宫）→ 推荐故宫旁的真店
+    rows = [_row("四季民福烤鸭店(故宫店)", 116.4090, 39.9250, 4.6, 300)]
+    notes = heal_free_meal_cards(session, store=_Store(rows))
+    assert notes and "晚餐" in notes[0]
+    dinner = session.plan.days[0].items[1]
+    nxt = session.plan.days[0].items[2]
+    assert dinner.name == "四季民福烤鸭店(故宫店)"
+    assert dinner.start_time == time(17, 0)  # 换店契约：卡自己的时刻不动
+
+    def _min(t):
+        return t.hour * 60 + t.minute
+
+    need = travel_gap_needed(dinner, nxt)
+    assert need, "晚饭→钟鼓楼应有车程"
+    assert _min(nxt.start_time) >= _min(dinner.end_time) + need
+    assert _min(nxt.start_time) > _min(time(18, 0))
+
+

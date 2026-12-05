@@ -20978,6 +20978,7 @@ def heal_free_meal_cards(
     from app.services.restaurants import is_dinner_placeholder, is_lunch_placeholder
 
     targets: list[tuple[DayPlan, VisitItem, str]] = []
+    filled: list[tuple[DayPlan, VisitItem]] = []
     for day in plan.days:
         for item in day.items:
             if not isinstance(item, VisitItem):
@@ -21192,6 +21193,26 @@ def heal_free_meal_cards(
                 % (day.day, slot, cand.name, rating, count, km),
             )
         )
+        filled.append((day, item))
+    # 2026-12-05 用户实报 Day2「transportation leg time is not calculated for
+    # next site start time」（12:00 南门涮肉 45 分钟 → 12:45 钟鼓楼，7.9km
+    # 一段腿的时间没算进下一站开幕）：占位卡换店前锚在上一站（同址、0 腿），
+    # 换到新址后与下一站之间才真正出现车程——而换店只走 annotate_legs（只写
+    # 腿字段、不动时刻），后面那张景点仍停在旧餐卡收尾时刻。这里在原位把
+    # 换址后的当天按铁律 7 收口一次（与装配出口/GET 读闸同一个
+    # enforce_travel_gaps，钉/场次锚语义一致、幂等），下一站及其后卡随之顺延
+    # 出真实腿时间；卡本身时刻不动（换店契约不跳）。
+    if filled:
+        try:
+            from app.services.trip_solver.assembly.materialize import (
+                enforce_travel_gaps,
+            )
+
+            for gap_note in enforce_travel_gaps(plan):
+                if gap_note not in plan.assumptions:
+                    plan.assumptions.append(gap_note)
+        except Exception:  # noqa: BLE001 - 收口失败绝不能挡住出站
+            logger.warning("plan: free meal fill gap enforce failed", exc_info=True)
     if notes:
         annotate_legs(plan)
         for note in notes:
