@@ -46,9 +46,20 @@ def canonical_city(name: object) -> str:
     return str(name or "").strip().removesuffix("市")
 
 
+def _ensure_mode(mode: object) -> str:
+    """Ensure mode is a lowercase stripped string; safely handle TransferItem objects or any non-string."""
+    if isinstance(mode, str):
+        return mode.strip().lower()
+    # Fallback: try to extract a .mode attribute if it's an object (e.g., TransferItem),
+    # otherwise default to empty string which maps to INTERCITY_BUFFER_MINUTES
+    if hasattr(mode, "mode") and isinstance(getattr(mode, "mode", None), str):
+        return mode.mode.strip().lower()
+    return ""
+
+
 def arrival_buffer_minutes(mode: str | None) -> int:
     """落地侧缓冲：飞机 150 / 火车 120 / 其它沿用铁律 4 的 90。"""
-    mode = (mode or "").strip().lower()
+    mode = _ensure_mode(mode)
     if mode == "flight":
         return ARRIVAL_BUFFER_FLIGHT_MINUTES
     if mode == "train":
