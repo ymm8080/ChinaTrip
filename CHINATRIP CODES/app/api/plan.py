@@ -3129,7 +3129,9 @@ def _with_free_meal_fill(plan, session):
                     if _gn not in _resp.assumptions:
                         _resp.assumptions.append(_gn)
             except Exception:  # noqa: BLE001 - 收口失败绝不能挡住出站
-                logger.warning("plan: response travel-gap enforce failed", exc_info=True)
+                logger.warning(
+                    "plan: response travel-gap enforce failed", exc_info=True
+                )
         # R58b：填充重算（heal 内全量 annotate）不得把实测腿打回直线估算。
         _restore_measured_legs(_resp, _measured_leg_snapshot(plan))
         _resp_final = _resp
