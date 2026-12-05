@@ -141,7 +141,8 @@
 // v187 2026-12-04: 交通腿/站点点击高德改为同页打开，点浏览器「后退」可回到策划页（原为 window.open("_blank") 新标签页，后退无法返回策划页）。改了 index.html，必须 bump 拉新缓存壳。
 // v190 2026-12-05: 回城腿重复（用户实报「repeated transportation leg」/「慕田峪回城腿重复了三遍」）——景区卡回城 hint 与独立 access-return-* 回城卡同屏不重复；有独立回城卡时只在回城卡一条（卡面+腿行）出回城。改了 index.html，必须 bump 拉新缓存壳。
 // v191 2026-12-05: 天气数据过期显式提示（旧库抢占 5432 时 has_data=true 但 fetched_at 停在 10-29，前端按日期匹配不到静默留白）——wxSync 对 has_data && !fresh 的城市补一条「数据已过期」toast。改了 index.html，必须 bump 拉新缓存壳。
-const VERSION = 'v191';
+// v192 2026-12-05: 交通卡时长重复（用户实报「🚌 去程 · 前门大街北口 → 班车约98分（北京）98 分钟」）——planCard 的「（城市）+ N 分钟」后缀抽成 cardMeta，category=transfer（去程/回城卡）不再追加（卡名自带「班车约N分」、城市在卡名与地址行），普通景点/餐饮/酒店卡照旧。改了 index.html，必须 bump 拉新缓存壳。
+const VERSION = 'v192';
 const CACHE = 'chinatrip-h5-' + VERSION;
 const SHELL = [
   './', './index.html', './i18n.js', './qrcode.min.js', './sortable.min.js', './manifest.webmanifest', './agent.html',
