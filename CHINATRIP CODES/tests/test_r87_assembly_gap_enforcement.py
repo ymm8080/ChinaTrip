@@ -242,6 +242,44 @@ def test_enforce_placeholder_meal_breaks_chain_like_validator():
     assert (b.start_time.hour, b.start_time.minute) == (14, 0)
 
 
+def test_enforce_nested_meal_inside_host_window_is_left_alone():
+    """同址嵌套餐卡（午饭落在宿主参观窗内）不是一段交通：不得被推向宿主收尾。
+
+    旧口径把「全卡最大收尾」当下一张卡下限，同址 0km 餐卡会被硬推到宿主
+    end（12:00 午饭 → 13:32），读路径/落库前置后会把引擎盘面改坏。
+    """
+    host = _visit("v1", "颐和园", 1, time(9, 32), time(13, 32), loc=LOC_A)
+    lunch = _visit(
+        "food-lunch-ph-d1",
+        "午饭（自由安排）",
+        1,
+        time(12, 0),
+        time(13, 0),
+        loc=LOC_A,
+        category="food",
+    )
+    plan = _plan([(1, "北京", [host, lunch])])
+    assert enforce_travel_gaps(plan) == []
+    assert (lunch.start_time.hour, lunch.start_time.minute) == (12, 0)
+
+
+def test_enforce_overlapping_placeholder_does_not_push_located_card():
+    """无坐标占位卡与下一张景点并窗（引擎 keep 盘）：断链后不按重叠硬推。
+
+    R39c 引擎盘（晚饭 18:35-19:20 与 45 分钟奥园同窗）：旧口径把晚餐收尾
+    当奥园下限，v9 被推到 19:20、v10 连锁后移——keep/both 交付时刻被重排。
+    """
+    dinner = _visit(
+        "meal-dinner-3", "晚饭", 1, time(18, 35), time(19, 20), category="food"
+    )
+    v9 = _visit("v9", "奥林匹克公园", 1, time(18, 35), time(19, 20), loc=LOC_A)
+    v10 = _visit("v10", "鸟巢", 1, time(19, 53), time(20, 38), loc=LOC_B)
+    plan = _plan([(1, "北京", [dinner, v9, v10])])
+    assert enforce_travel_gaps(plan) == []
+    assert (v9.start_time.hour, v9.start_time.minute) == (18, 35)
+    assert (v10.start_time.hour, v10.start_time.minute) == (19, 53)
+
+
 def test_enforce_unmovable_pin_reverts_day():
     """钉卡挡路挪不动 → 整日回滚原时刻（诚实交校验点名，不造更差盘面）。"""
     a = _visit("v1", "圆明园", 1, time(9, 0), time(10, 30), loc=LOC_A)
@@ -375,6 +413,7 @@ def test_enforce_idempotent():
 
 
 def test_night_card_reanchored_after_enforce():
+    """夜卡只在末件顶过它时后移，绝不前拽（旧口径会把夜卡拽到末件尾+30）。"""
     a = _visit("v1", "杜甫草堂", 3, time(12, 0), time(14, 15), loc=LOC_A, city="成都")
     b = _visit("v2", "环球中心", 3, time(14, 15), time(18, 15), loc=LOC_B, city="成都")
     night = _visit(
@@ -394,7 +433,38 @@ def test_night_card_reanchored_after_enforce():
         for i in d.items
         if not i.item_id.startswith("hotel-night")
     )
-    assert night.start_time.hour * 60 + night.start_time.minute == last_end + 30
+    night_start = night.start_time.hour * 60 + night.start_time.minute
+    # 末件 18:45 左右收工、夜卡原 21:00 已在其后：原时刻保留，不被前拽。
+    assert night_start == 21 * 60
+    assert night_start >= last_end + 30
+
+
+def test_night_card_pushed_later_when_last_item_runs_late():
+    """末件被顺延到夜卡之后时，夜卡随之后移（仍不得早于末件尾+30）。"""
+    a = _visit(
+        "v1", "大足石刻", 7, time(14, 0), time(19, 0), loc=LOC_A, must=True, city="重庆"
+    )
+    b = _visit("v2", "洪崖洞", 7, time(19, 0), time(21, 0), loc=LOC_B, city="重庆")
+    night = _visit(
+        "hotel-night-d7",
+        "🏨 回酒店·夜间休息",
+        7,
+        time(21, 0),
+        time(21, 30),
+        category="hotel",
+        city="重庆",
+    )
+    plan = _plan([(7, "重庆", [a, b, night])])
+    enforce_travel_gaps(plan)
+    last_end = max(
+        i.end_time.hour * 60 + i.end_time.minute
+        for d in plan.days
+        for i in d.items
+        if not i.item_id.startswith("hotel-night")
+    )
+    night_start = night.start_time.hour * 60 + night.start_time.minute
+    assert night_start > 21 * 60
+    assert night_start >= last_end + 30
 
 
 # --- 接线源码门 -------------------------------------------------------------

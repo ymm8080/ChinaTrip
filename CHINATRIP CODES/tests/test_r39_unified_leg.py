@@ -338,11 +338,16 @@ def test_h5_unified_leg_row_wiring_and_syntax(tmp_path):
     assert "rowParts.buttons" not in html
     assert "brRow.buttons" not in html
     # R41c：站点名=高德导航链接（URI 无 from=，起点=当前位置；终点=所点站点）
+    # R58：同页打开（location.href = base），点击浏览器「后退」可回策划页；
+    # 不再 window.open 新标签页（旧断言与 HEAD 实现脱节，按现行口径守门）。
     assert "const spP = legPoint(it);" in html
     assert (
         '(spP ? \'" data-lon="\' + spP.lon + \'" data-lat="\' + spP.lat : "")'
     ) in html
-    assert 'window.open("https://uri.amap.com/navigation?to=' in html
+    assert "function openAmapNavTo(name, lon, lat, mode) {" in html
+    assert 'const base = "https://uri.amap.com/navigation?to=" + lon' in html
+    assert "location.href = base;" in html
+    assert 'window.open("https://uri.amap.com/navigation?to=' not in html
     assert "&mode=car&src=chinatrip&coordinate=gaode&callnative=1" in html
     # 同址占位桥卡（两端 <0.05km）：不出按钮、不挂整卡导航；
     # 链接内词条去前导分隔符，免出「· ·」双点

@@ -440,7 +440,6 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
             dropped.clear()
 
         last_real: VisitItem | None = None  # 校验器同口径：上一张已定位卡
-        any_prev_end = 0
         for cur in timed:
             cat = cur.category or ""
             if cat in ("transfer", "transport"):
@@ -450,7 +449,13 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                 or max(0, _end_hhmm_of(cur) - _hhmm_of(cur))
                 or 60
             )
-            required = any_prev_end
+            # 铁律 7 只看「已定位卡链」：与 travel_gap_violations 同口径，
+            # 无坐标非换乘卡（餐占位等）断链后不再把它的收尾当作下一张
+            # 已定位卡的开工下限。旧口径带 any_prev_end（全卡最大收尾），
+            # 会把引擎刻意嵌套/并窗的餐卡与景点按「重叠」硬推开——keep/
+            # both（R39c 引擎盘）交付时刻被重排、嵌套午饭被顶出宿主窗
+            # （2026-12-05 收口前置后暴露）。
+            required = 0
             if cur.location is not None and last_real is not None:
                 _g = travel_gap_needed(last_real, cur)
                 if _g:
@@ -517,13 +522,14 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
             pending_morning_missing = (
                 (cur, _pm) if _pm is not None else pending_morning_missing
             )
-            any_prev_end = max(any_prev_end, end)
         if aborted:
             _revert()
             continue
         if not moved and not dropped:
             continue
-        # 夜卡按「末件尾 +30」重贴（与 _clamp_chain_gaps 同口径）
+        # 夜卡按「末件尾 +30」重贴，但**只往后、不往前**（2026-12-05 实报：
+        # Day2 末件收在 13:54 时，无条件重贴把「回酒店·夜间休息」拽到
+        # 14:24——白天就标夜宿）。末件晚于夜卡才顺延；夜卡本就够晚则原样。
         rests = [
             i
             for i in timed
@@ -534,7 +540,9 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
             for card in timed:
                 if any(card is d for d in dropped) or not _is_night_card(card):
                     continue
-                _set_hhmm(card, min(last_end + 30, day_end_hard), 60)
+                target = min(last_end + 30, day_end_hard)
+                if target > _hhmm_of(card):
+                    _set_hhmm(card, target, 60)
         shown = "、".join(moved[:3])
         notes.append(
             f"第{day.day}天 {shown} 等 {len(moved)} 处已按车程间隔顺延"

@@ -3301,13 +3301,68 @@ def _audit_must_coverage(session: PlanSession) -> None:
         session.plan.assumptions.append(advice)
 
 
+def _r87_close_out(session) -> list[str]:
+    """R87 级联收口（腿间隔自愈 → 腿窗让位 → 铁律 7 顺延）。
+
+    2026-12-05（it-fc76fdeb4b1c 实报 Day3/Day7 铁律 7）：此前这段只在
+    `_plan_turn_body` **装配完响应之后**跑，而 `_save_session` 又在其之前
+    落库——交付体与库内盘面都停在收口前的脏状态（日志明确有 travel-gap
+    enforce，但返回的 plan/violations 与库里都还是 0 分钟贴排）。现在落库
+    前（`_save_session`）与响应装配前（`_plan_turn_body`）共用同一入口。
+    幂等：间隔已合法即零动作、零备注。
+    """
+    if session.plan is None:
+        return []
+    from app.services.trip_solver.assembly.materialize import (
+        enforce_travel_gaps,
+        reseat_cards_inside_transfer_window,
+    )
+
+    notes: list[str] = []
+    for note in reseat_cards_inside_transfer_window(session.plan):
+        logger.warning(
+            "plan/session %s xfer-window reseat (turn delivery): %s",
+            session.session_id,
+            note,
+        )
+        notes.append(note)
+    # 先做「最小前推」的 enforce（钉/场次锚不动、只推后不重排），再做
+    # heal_leg_gaps 的 legacy 兜底（清空重排会从当天晨间重铺，0 分钟贴排
+    # 若先交给它，M50 会被重排到 08:30）。enforce 修净后 heal 幂等空转；
+    # enforce 修不动（钉卡冲突/整日回滚）时 heal 才补位。
+    for note in enforce_travel_gaps(session.plan):
+        logger.warning(
+            "plan/session %s travel-gap enforce (turn delivery): %s",
+            session.session_id,
+            note,
+        )
+        notes.append(note)
+    for note in heal_leg_gaps(session.plan):
+        logger.warning(
+            "plan/session %s leg-gap heal (turn delivery): %s",
+            session.session_id,
+            note,
+        )
+        notes.append(note)
+    if notes:
+        assumptions = list(getattr(session.plan, "assumptions", None) or [])
+        for note in notes:
+            if note not in assumptions:
+                assumptions.append(note)
+        session.plan.assumptions = assumptions
+    return notes
+
+
 def _save_session(
     agent: PlanningAgent, store: PlanSessionStore, session: PlanSession
 ) -> None:
     """落库前的一致性钩子 + 落库（2026-11-29 景点清单确认轮）：会话开局带了
     confirm_sites 时，首版行程第一次以「可出图」状态落库前先开清单确认轮；
     轮已开着则让清单对齐当前行程。确认态必须随会话一起持久化，所以开轮在
-    save 之前。开轮失败不拦落库（退化为直接出图）。"""
+    save 之前。开轮失败不拦落库（退化为直接出图）。
+
+    2026-12-05：落库前先跑 R87 收口——修复「收口只在响应装配后跑、库里
+    永远停在收口前」的交付/持久化错位（见 `_r87_close_out`）。"""
     opener = getattr(agent, "open_site_list_confirm", None)
     if opener is not None:
         try:
@@ -3315,6 +3370,7 @@ def _save_session(
         except Exception:
             logger.warning("plan: site-list confirm open failed", exc_info=True)
     _resync_engine_shuttle_timetable(session)
+    _r87_close_out(session)
     store.save(session)
 
 
@@ -3570,6 +3626,12 @@ def _plan_turn_body(
                 session.session_id,
                 exc_info=True,
             )
+        # R87 级联收口（GET /plan/{id} 同款出站闸）：必须在 `_resp_plan`
+        # 装配之前跑——收口会改 `session.plan` 的时刻，晚于副本装配则交付体
+        # 仍是收口前的脏盘（2026-12-05 it-fc76fdeb4b1c Day7 实锤：库里与
+        # 返回体都还是 16:30 贴排，日志却有 travel-gap enforce）。幂等。
+        if _r87_guard:
+            _r87_close_out(session)
         # 2026-11-13 快路径：备选 chip 装配是整池扫描（18 件 ~4.5s），
         # 加心愿回合先跳过——卡片本体完整，备选在下次普通回合/打开行程补回。
         _resp_plan = (
@@ -3584,44 +3646,6 @@ def _plan_turn_body(
         body["violations"] = current_violations(session)
     if change is not None:
         body["change"] = change
-    # R87 级联收口（GET /plan/{id} 同款出站闸，turn 交付路径补一次幂等
-    # 闸）：交付前先跑腿间隔自愈 + 打车腿执行（reseat→enforce），再交
-    # 校验披露——「散场到开场贴脸 / 仅 N 分钟」类铁律 7 违例，最新测试
-    # 里就不该以违例形式交付出去（幂等：无违例/无夹缝时零改时刻）。
-    # _r87_guard=False 时跳过：在 departure-edit 等非-read-path 调用中避免干扰。
-    # 2026-12-04：session.plan 为 None 时（引擎失败回落 legacy 未成盘、
-    # site_confirm/clarify 等无盘回合）必须跳过——原样跑 heal_leg_gaps(None)
-    # 会 AttributeError('NoneType' has no attribute 'days') 直接 500。
-    if _r87_guard and session.plan is not None:
-        from app.services.trip_solver.assembly.materialize import (
-            enforce_travel_gaps,
-            reseat_cards_inside_transfer_window,
-        )
-
-        for note in heal_leg_gaps(session.plan):
-            logger.warning(
-                "plan/session %s leg-gap heal (turn delivery): %s",
-                session.session_id,
-                note,
-            )
-            if note not in (session.plan.assumptions or []):
-                session.plan.assumptions.append(note)
-        for note in reseat_cards_inside_transfer_window(session.plan):
-            logger.warning(
-                "plan/session %s xfer-window reseat (turn delivery): %s",
-                session.session_id,
-                note,
-            )
-            if note not in (session.plan.assumptions or []):
-                session.plan.assumptions.append(note)
-        for note in enforce_travel_gaps(session.plan):
-            logger.warning(
-                "plan/session %s travel-gap enforce (turn delivery): %s",
-                session.session_id,
-                note,
-            )
-            if note not in (session.plan.assumptions or []):
-                session.plan.assumptions.append(note)
     return body
 
 
