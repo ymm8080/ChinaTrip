@@ -646,17 +646,35 @@ def snapshot_from_request(
     # 优先级挑天；删点序在 coverage 层按 (quality, rating_count, 清单位序)
     # 建城内超递增梯（objectives.must_coverage_weights）。绑定不到库的骨架
     # 必去给地板 1。
+    # 2026-12-05 生成墙钟（用户令「GENERATE PLANNING 超过 2 分钟」）：必去
+    # 精确绑定此前逐条逐城查库——40 条必去实测 13-60s（name_zh 无索引的
+    # 整表扫 × 每条），是 /sites/confirm 首版生成的最大单段。一次批量
+    # name_zh IN (...) 取回全部行；批量不可用（假 store/旧桩）时逐条回退，
+    # 行为不变。
+    _batch_rows: dict[str, dict] = {}
+    try:
+        _batch_fn = getattr(store, "candidates_by_names", None)
+
+        if callable(_batch_fn):
+            _batch_rows = _batch_fn(list(cities), list(musts)) or {}
+
+    except Exception:
+        logger.warning("trip_solver: batch must lookup failed", exc_info=True)
+
+        _batch_rows = {}
+
     _must_total = len(musts)
     for i, name in enumerate(musts, start=1):
         rid = "r%d" % i
 
-        row = None
+        row = _batch_rows.get(str(name or "").strip())
 
-        for city in cities:
-            row = store.candidate_by_name(city, name)
+        if row is None:
+            for city in cities:
+                row = store.candidate_by_name(city, name)
 
-            if row:
-                break
+                if row:
+                    break
 
         if row is None:
             # text-match fallback (exact-name miss: 别名/简称)
@@ -1800,6 +1818,28 @@ def _recover_outcome(snapshot, outcome, budget_s):
     from .entry import ENGINE_CPSAT, solve_trip
 
     plan = getattr(outcome, "plan", None)
+
+    # 2026-12-05 生成墙钟（用户令「GENERATE PLANNING 超过 2 分钟」）：
+    # 无盘 CP-SAT 的恢复重解只在「快速失败」时有意义（瞬态坏池，R24）。
+    # 实测 40 必去/9 天这类超大模型：第一次求解跑满 tier 时间窗仍
+    # UNKNOWN，冷启动重解会把同一条确定性阶梯再跑 10-24s 依旧 UNKNOWN，
+    # 之后还是回落 legacy——纯浪费。判定：已跑过真实搜索（wall_ms≥1.5s）
+    # 仍无盘的 UNKNOWN/INFEASIBLE = 硬模型形状，直接交回落。
+    _sol = getattr(outcome, "solution", None)
+    _status = getattr(_sol, "status", None)
+    _wall_ms = getattr(_sol, "wall_ms", None) or 0
+    if (
+        plan is None
+        and getattr(outcome, "engine", "") == ENGINE_CPSAT
+        and _status in ("UNKNOWN", "INFEASIBLE")
+        and _wall_ms >= 1500
+    ):
+        logger.info(
+            "R24 recovery skipped: planless %s after %sms (hard model shape)",
+            _status,
+            int(_wall_ms),
+        )
+        return outcome
 
     shrunk = _plan_shrunk(plan, snapshot)
 

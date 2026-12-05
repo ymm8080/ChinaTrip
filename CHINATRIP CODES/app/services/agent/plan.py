@@ -369,6 +369,43 @@ FLIGHT_TRANSFER_MINUTES = 180  # door-to-door placeholder for uncovered long leg
 LEG_ENRICH_MAX_PAIRS = 24  # amap leg measurements per delivery
 AMAP_CONCURRENCY = 6  # shared amap call cap across legs+hours (QPS)
 HOURS_CHUNK = 6  # hours-chain items fetched concurrently per chunk
+# 生成/编辑期实测补链总墙钟预算（2026-12-05 用户令「GENERATE PLANNING 超过
+# 2 分钟，improve」）：legacy 生成回合此前无界跑 _enrich_parallel——高德限流/
+# 超时下 15-24 对腿 + 逐点营业时间回源实测出 123-139s（生产日志实录），
+# /sites/confirm 首版生成因此被拖到 2 分钟。交互链只许在预算内实测：到点即
+# 停发新批次，未测腿保留直线估算并披露「下次打开继续实测」——与 GET 读闸
+# R91 同口径（读闸 25s，生成期更紧）。环境变量可调（0=关闭实测）。
+GENERATION_ENRICH_BUDGET_SECONDS = 10.0
+# 生成期候选检索预算（2026-12-05 同一用户令）：某必去不在库池窗口时
+# _collect_candidates 会走图商检索链（amap>tencent>baidu，每源 5s 超时）。
+# 高德限流/断网时逐条必去各等满 3 个源，40 条必去实测把生成拖到 3 分钟
+# （生产日志 96-270s 的「v0 candidates」段）。预算内检索，超时按名称占位
+# 并披露；单次检索再压 6s 上限，防止一次调用吃光整段预算。
+GENERATION_CANDIDATES_BUDGET_SECONDS = 8.0
+
+
+def _generation_candidates_budget_seconds() -> float:
+    """生成期候选检索预算（秒）：环境变量优先，非法值回落默认值。"""
+    raw = os.environ.get("PLAN_GENERATION_CANDIDATES_BUDGET_SECONDS")
+    if raw is None or str(raw).strip() == "":
+        return GENERATION_CANDIDATES_BUDGET_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return GENERATION_CANDIDATES_BUDGET_SECONDS
+
+
+def _generation_enrich_budget_seconds() -> float:
+    """生成期实测预算（秒）：环境变量优先，非法值回落默认值。"""
+    raw = os.environ.get("PLAN_GENERATION_ENRICH_BUDGET_SECONDS")
+    if raw is None or str(raw).strip() == "":
+        return GENERATION_ENRICH_BUDGET_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return GENERATION_ENRICH_BUDGET_SECONDS
+
+
 CAR_MAX_KM = 300  # no-schedule legs beyond this are flights, never drives
 CAR_KMH = 70  # intercity road pace behind the car placeholder duration
 # 城际交通方式距离闸（2026-11-06 用户拍板）：直线 >600km 选航班，≤600km
@@ -5555,20 +5592,21 @@ def _geo_sequence_plan(plan: ItineraryPlan) -> list[str]:
             ):
                 landed = False
         if landed:
+            _arrow = " → ".join(str(x) for x in names)
             notes.append(
                 L(
-                    f"第{day.day}天景点按地理顺序重排：{' → '.join(str(x) for x in names)}",
-                    f"Day {day.day}: sights reordered by geography: "
-                    + " → ".join(str(x) for x in names),
+                    f"第{day.day}天景点按地理顺序重排：{_arrow}",
+                    f"Day {day.day}: sights reordered by geography: " + _arrow,
                 )
             )
             continue
         plan.days[idx] = snap  # type: ignore[assignment]
+        _arrow = " → ".join(str(x) for x in names)
         notes.append(
             L(
-                f"第{day.day}天地理重排后落点失败，已回滚：{' → '.join(str(x) for x in names)}",
+                f"第{day.day}天地理重排后落点失败，已回滚：{_arrow}",
                 f"Day {day.day}: geographic reorder failed to land — reverted: "
-                + " → ".join(str(x) for x in names),
+                + _arrow,
             )
         )
     return notes
@@ -6646,8 +6684,13 @@ def _reconcile_meal_site_overlaps(plan: ItineraryPlan, day: DayPlan) -> None:
             item.duration_minutes
             or (LUNCH_DURATION_MINUTES if card == "lunch" else MEAL_DURATION_MINUTES)
         )
-        # 嵌套宿主内=合法（逛大点顺便吃），不动
-        if _meal_nesting_host(day, item, t, dur) is not None:
+        # 嵌套宿主内=合法（逛大点顺便吃），且锚点必须跟宿主：占位卡从生成/
+        # 求解器漂进来时锚可能还停在前一站，不锚回来校验器证不出同址
+        # （it-35388ff7afd7 Day2 798 实锤）。
+        host = _meal_nesting_host(day, item, t, dur)
+        if host is not None:
+            if not is_same_venue_food_pair(item, host):
+                _reanchor_meal_to_host(item, host)
             continue
         overlappers: list[VisitItem] = []
         for other in day.items:
@@ -6664,6 +6707,19 @@ def _reconcile_meal_site_overlaps(plan: ItineraryPlan, day: DayPlan) -> None:
             if os_ < t + dur and oe > t:
                 overlappers.append(other)
         if not overlappers:
+            continue
+        # 同址且整段被宿主窗包含=校验器认可的合法嵌套（fusion_food_nested
+        # 不限宿主时长）——已经合法的盘不要再搬（Day9 外滩 2 小时吞晚饭）。
+        legal_nest = False
+        for other in overlappers:
+            os2 = _minutes_of(other.start_time)
+            oe2 = _item_end_minutes(other)
+            if oe2 is None:
+                oe2 = os2 + int(other.duration_minutes or 60)
+            if fusion_food_nested(item, other, (t, t + dur), (os2, oe2)):
+                legal_nest = True
+                break
+        if legal_nest:
             continue
         fixed, _tight2, _flex2, _xfer2 = _day_fixed_windows(day)
         extra_blocked = [
@@ -6713,6 +6769,406 @@ def _place_late_dinner_card(
                 _reanchor_meal_to_host(item, host)
             return t, dur
     return None
+
+
+def _meal_fusion_nested(day: DayPlan, item: VisitItem, start: int, end: int) -> bool:
+    """legacy `_reconcile_meal_site_overlaps` 同口径：餐卡整段被某观光件窗
+    包含且同址（占位卡看 anchor_location）= 合法「游览途中用餐」。"""
+    for other in day.items:
+        if other is item or not isinstance(other, VisitItem):
+            continue
+        if (other.category or "") in ("food", "hotel", "transport", "transfer"):
+            continue
+        if _is_show_item(other):
+            continue
+        if other.start_time is None:
+            continue
+        os_ = _minutes_of(other.start_time)
+        oe = _item_end_minutes(other)
+        if oe is None:
+            oe = os_ + int(other.duration_minutes or 60)
+        if fusion_food_nested(item, other, (start, end), (os_, oe)):
+            return True
+    return False
+
+
+def _normalize_meal_card_windows(plan: ItineraryPlan, notes: list[str]) -> None:
+    """按 legacy 午/晚餐卡口径收口占位餐卡（2026-12-05 用户令「LUNCH START
+    CAN BE ADJUSTED FROM 11:30 TO 12:30. OR LUNCH ARRANGED IN SITE PERIOD.
+    BUT NOT OTHERS LIKE 3PM」+「refer to legacy lunch dinner card logic」）。
+
+    复用 legacy 同一组常量/函数，不另立口径：
+    - 午卡窗 11:30–12:30；晚卡窗 17:00–19:30（`MEAL_CARD_SLOT_WINDOWS`），
+      迟场晚卡 20:30–21:00 起席 45/30（`_place_late_dinner_card`）；
+    - 窗内、或整段同址嵌进景区游览窗（`fusion_food_nested` /
+      `_meal_nesting_host`，锚漂先 `_reanchor_meal_to_host`）= 合法，不动
+      （legacy `_reconcile_meal_site_overlaps` 同口径）；
+    - 窗外：`_place_meal_card` 找回本槽空档；晚卡再试迟场；
+    - 仍无位：收起占位并披露（铁律 20「过午不强插」/ legacy 缺卡披露）。
+    只动占位卡；真餐厅按自身营业窗与绑定落位。
+    """
+    for day in plan.days:
+        for item in list(day.items):
+            if not isinstance(item, VisitItem):
+                continue
+            if is_lunch_placeholder(item):
+                card = "lunch"
+            elif is_dinner_placeholder(item):
+                card = "dinner"
+            else:
+                continue
+            if item.start_time is None:
+                continue
+            start = _minutes_of(item.start_time)
+            dur = int(
+                item.duration_minutes
+                or (
+                    LUNCH_DURATION_MINUTES if card == "lunch" else MEAL_DURATION_MINUTES
+                )
+            )
+            lo, hi = MEAL_CARD_SLOT_WINDOWS[card]
+            host = _meal_nesting_host(day, item, start, dur)
+            # 窗内合法；窗外但已同址嵌套也合法（legacy fusion 口径）。
+            if (
+                lo <= start <= hi
+                or host is not None
+                or _meal_fusion_nested(day, item, start, start + dur)
+            ):
+                if host is not None and not is_same_venue_food_pair(item, host):
+                    _reanchor_meal_to_host(item, host)
+                    notes.append(
+                        L(
+                            f"第{day.day}天「{item.name}」已锚回「{host.name}」"
+                            "（游览途中就地用餐，不再与景点并行占时）",
+                            f"Day {day.day}: '{item.name}' re-anchored to "
+                            f"'{host.name}' (dining during the visit, no "
+                            "double-booking)",
+                        )
+                    )
+                continue
+            slot = _place_meal_card(day, item, card, allow_move=False)
+            if slot is None and card == "dinner":
+                slot = _place_late_dinner_card(day, item)
+            old = (item.start_time, item.end_time)
+            label = "午饭" if card == "lunch" else "晚饭"
+            label_en = "lunch" if card == "lunch" else "dinner"
+            if slot is None:
+                if not item.pinned:
+                    day.items.remove(item)
+                    notes.append(
+                        L(
+                            f"第{day.day}天「{item.name}」原 "
+                            f"{_fmt_range(old)} 不在{label}时段且当天无空档，"
+                            "已收起（建议游览途中就地解决）",
+                            f"Day {day.day}: '{item.name}' was outside the "
+                            f"{label_en} window ({_fmt_range(old)}) with no "
+                            "free slot — dropped (eat during the visit)",
+                        )
+                    )
+                continue
+            t, new_dur = slot
+            item.start_time = _time_of(t)
+            item.end_time = _time_of(t + new_dur)
+            item.duration_minutes = new_dur
+            notes.append(
+                L(
+                    f"第{day.day}天「{item.name}」原开席不在{label}时段"
+                    f"（{_fmt_range(old)}），已改到 "
+                    f"{item.start_time.strftime('%H:%M')}-"
+                    f"{item.end_time.strftime('%H:%M')}",
+                    f"Day {day.day}: '{item.name}' opened outside the "
+                    f"{label_en} window ({_fmt_range(old)}); moved to "
+                    f"{item.start_time.strftime('%H:%M')}-"
+                    f"{item.end_time.strftime('%H:%M')}",
+                )
+            )
+
+
+def _lunch_in_site_period(day: DayPlan, item: VisitItem, start: int, end: int) -> bool:
+    """午餐整段落在某观光件的游览窗内 = 「游览途中用餐」（用户允许的就地
+    解决形态），不按钟点收紧（2026-12-05 拍板「OR LUNCH ARRANGED IN SITE
+    PERIOD」）。演出/餐/酒店不算观光宿主。"""
+    for other in day.items:
+        if other is item or not isinstance(other, VisitItem):
+            continue
+        if (other.category or "") in ("food", "hotel", "transport", "transfer"):
+            continue
+        if _is_show_item(other):
+            continue
+        if other.start_time is None:
+            continue
+        os_ = _minutes_of(other.start_time)
+        oe = _item_end_minutes(other)
+        if oe is None:
+            oe = os_ + int(other.duration_minutes or 60)
+        if os_ <= start and end <= oe:
+            return True
+    return False
+
+
+def _nest_lunch_in_site(
+    day: DayPlan, item: VisitItem, dur: int
+) -> tuple[int, VisitItem] | None:
+    """午饭无可放的正餐档时，按用户口径并入景区游览时段（「游览途中用
+    餐」）：挑一个容得下 `dur` + 30 分钟余量的观光件，开席取原时刻夹回
+    该件窗内（尽量贴近原时刻/正午）。返回 (开席分钟, 宿主)。"""
+    hint = _minutes_of(item.start_time) if item.start_time is not None else 12 * 60
+    best: tuple[int, VisitItem] | None = None
+    for other in day.items:
+        if other is item or not isinstance(other, VisitItem):
+            continue
+        if (other.category or "") in ("food", "hotel", "transport", "transfer"):
+            continue
+        if _is_show_item(other):
+            continue
+        if other.start_time is None:
+            continue
+        os_ = _minutes_of(other.start_time)
+        oe = _item_end_minutes(other)
+        if oe is None:
+            oe = os_ + int(other.duration_minutes or 60)
+        if oe - os_ < dur + 30:
+            continue
+        t = min(max(hint, os_), oe - dur)
+        if best is None or abs(t - 12 * 60) < abs(best[0] - 12 * 60):
+            best = (t, other)
+    return best
+
+
+def _clamp_lunch_window(plan: ItineraryPlan, notes: list[str]) -> None:
+    """午餐占位卡开席收口（2026-12-05 用户令「LUNCH START CAN BE ADJUSTED
+    FROM 11:30 TO 12:30. OR LUNCH ARRANGED IN SITE PERIOD. BUT NOT OTHERS
+    LIKE 3PM. FIX」）。
+
+    `it-35388ff7afd7` Day4（西安）实报：午餐 15:30-16:30 独立成卡——不在
+    午饭钟点、也没嵌进任何景区游览窗。口径：
+    1) 开席 11:30–12:30 = 合法正餐档，不动；
+    2) 整段嵌在某观光件游览窗内 = 游览途中用餐，合法，不动；
+    3) 其余（如 3 点的独立午餐）先找不挪景点的真空档（11:30–12:30）；
+       午档被城际腿缓冲全挡住时并入某景区游览窗（「游览途中用餐」）；
+       仍无位 → 收起占位并披露。绝不把「3 点的午饭」留在交付盘/库里。
+    只动占位卡（is_lunch_placeholder）；真餐厅按自身营业窗与绑定落位。
+    """
+    lo, hi = MEAL_CARD_SLOT_WINDOWS["lunch"]
+    for day in plan.days:
+        for item in list(day.items):
+            if not isinstance(item, VisitItem) or not is_lunch_placeholder(item):
+                continue
+            if item.start_time is None:
+                continue
+            start = _minutes_of(item.start_time)
+            dur = int(item.duration_minutes or 60)
+            if lo <= start <= hi:
+                continue
+            if _lunch_in_site_period(day, item, start, start + dur):
+                continue
+            slot = _place_meal_card(day, item, "lunch", allow_move=False)
+            if slot is None:
+                nested = _nest_lunch_in_site(day, item, dur)
+                if nested is not None:
+                    t, host = nested
+                    old = (item.start_time, item.end_time)
+                    item.start_time = _time_of(t)
+                    item.end_time = _time_of(t + dur)
+                    item.duration_minutes = dur
+                    _reanchor_meal_to_host(item, host)
+                    notes.append(
+                        L(
+                            f"第{day.day}天「{item.name}」原开席不在午饭时段"
+                            f"（{_fmt_range(old)}），已并入「{host.name}」游览"
+                            f"时段 {item.start_time.strftime('%H:%M')}-"
+                            f"{item.end_time.strftime('%H:%M')}（游览途中用餐）",
+                            f"Day {day.day}: '{item.name}' opened outside the "
+                            f"lunch window ({_fmt_range(old)}); nested into "
+                            f"'{host.name}' "
+                            f"{item.start_time.strftime('%H:%M')}-"
+                            f"{item.end_time.strftime('%H:%M')} (eat during the visit)",
+                        )
+                    )
+                    continue
+                if not item.pinned:
+                    day.items.remove(item)
+                    notes.append(
+                        L(
+                            f"第{day.day}天「{item.name}」原 "
+                            f"{_fmt_range((item.start_time, item.end_time))} "
+                            "不在午饭时段且当天无空档，已收起（建议游览途中"
+                            "就地解决）",
+                            f"Day {day.day}: '{item.name}' was outside the "
+                            "lunch window "
+                            f"({_fmt_range((item.start_time, item.end_time))}) "
+                            "with no free slot — dropped (eat during the visit)",
+                        )
+                    )
+                continue
+            t, new_dur = slot
+            old = (item.start_time, item.end_time)
+            item.start_time = _time_of(t)
+            item.end_time = _time_of(t + new_dur)
+            item.duration_minutes = new_dur
+            notes.append(
+                L(
+                    f"第{day.day}天「{item.name}」原开席不在午饭时段"
+                    f"（{_fmt_range(old)}），已改到 "
+                    f"{item.start_time.strftime('%H:%M')}-"
+                    f"{item.end_time.strftime('%H:%M')}",
+                    f"Day {day.day}: '{item.name}' opened outside the lunch "
+                    f"window ({_fmt_range(old)}); moved to "
+                    f"{item.start_time.strftime('%H:%M')}-"
+                    f"{item.end_time.strftime('%H:%M')}",
+                )
+            )
+
+
+def repair_meal_overlaps(plan: ItineraryPlan) -> list[str]:
+    """铁律 1 餐卡收口（2026-12-05 it-35388ff7afd7 Day2/Day9 实报）：
+
+    `it-35388ff7afd7` 两处 rule-1 的形态不同，但共因是「餐卡与观光件区间
+    重叠且不构成同址嵌套」：
+    - Day2 自由晚饭 19:00-20:30 被 798 艺术区（17:15-20:45）整段包含，
+      但餐卡锚点仍指向前一站（不是 798）——`fusion_food_nested` 要求同址，
+      无锚可证 → 校验按双订报错；
+    - Day9 晚饭 17:30-19:00 与田子坊 17:00-18:00 部分重叠（餐溢出宿主窗尾）
+      ——不可能嵌套（人已出门），必须另找空档。
+
+    收口口径（在 heal/leg/entry 所有会搬卡的门之后跑，幂等）：
+    1) 已构成同址嵌套（`fusion_food_nested`）= 合法「游览途中用餐」，不动；
+    2) 占位餐卡整段落在宿主观光窗内但锚点漂了 → 锚回宿主（卡面地址/腿跟
+       宿主走，校验恢复同址豁免），不改时刻；
+    3) 部分溢出/非同址 → 先把餐卡重排到当天真正无冲突的槽位（只找真空档，
+       不顺延景点），晚饭放不下再试迟场；仍无位才允许让位链；
+    4) 实在无位且是系统占位卡 → 收起并披露「游览途中就地解决」，绝不把
+       重叠留在交付盘上。
+
+    只处理「一张 food + 一张非 food」的相邻重叠；景点↔景点、酒店夜卡等
+    交给各自的闸（不在这里越权搬）。返回披露 notes（去重后并入 assumptions）。
+    """
+    notes: list[str] = []
+    if plan is None:
+        return notes
+    # R96 餐卡钟点收口先行（legacy 午/晚餐卡口径）：被甩到 15:30 的占位
+    # 午卡先拉回 11:30–12:30（或认同址景区嵌套/迟场晚卡），再修餐↔景重叠。
+    _normalize_meal_card_windows(plan, notes)
+    for day in plan.days:
+        # 一次只修一对，修完重扫——让位/重锚可能改变相邻关系；上限防死循环。
+        for _ in range(8):
+            if not _repair_one_meal_overlap(day, notes):
+                break
+        day.items.sort(key=lambda i: (i.start_time is None, i.start_time or time(0, 0)))
+    for note in notes:
+        if note not in plan.assumptions:
+            plan.assumptions.append(note)
+    return notes
+
+
+def _repair_one_meal_overlap(day: DayPlan, notes: list) -> bool:
+    """修一对餐卡重叠；返回是否改动过（供 repair_meal_overlaps 重扫）。"""
+    timed = sorted(
+        (
+            i
+            for i in day.items
+            if isinstance(i, VisitItem)
+            and i.start_time is not None
+            and i.end_time is not None
+        ),
+        key=lambda i: (i.start_time, i.end_time),
+    )
+    for prev, cur in zip(timed, timed[1:]):
+        pe = _minutes_of(prev.end_time)
+        cs = _minutes_of(cur.start_time)
+        if pe <= cs:
+            continue
+        prev_food = (prev.category or "") == "food"
+        cur_food = (cur.category or "") == "food"
+        if prev_food == cur_food:
+            continue  # 餐↔餐 / 非餐↔非餐：不属于本收口
+        food, host = (prev, cur) if prev_food else (cur, prev)
+        if (host.category or "") == "hotel":
+            continue  # 酒店卡边界交给夜卡重贴/铁律 7
+        fs, fe = _minutes_of(food.start_time), _minutes_of(food.end_time)
+        hs, he = _minutes_of(host.start_time), _minutes_of(host.end_time)
+        if fusion_food_nested(food, host, (fs, fe), (hs, he)):
+            continue  # 合法同址嵌套（餐在宿主游览窗内）
+        placeholder = is_lunch_placeholder(food) or is_dinner_placeholder(food)
+        # ① 整段落在宿主观光窗内、只是锚点漂了 → 锚回宿主（吃在景点里）
+        if placeholder and hs <= fs and fe <= he:
+            _reanchor_meal_to_host(food, host)
+            notes.append(
+                L(
+                    f"第{day.day}天「{food.name}」已锚回「{host.name}」"
+                    "（游览途中就地用餐，不再与景点并行占时）",
+                    f"Day {day.day}: '{food.name}' re-anchored to "
+                    f"'{host.name}' (dining during the visit, no double-booking)",
+                )
+            )
+            return True
+        # ② 部分溢出/非同址 → 重排餐卡到真正空档（只找真空档最稳）
+        card = (
+            "lunch"
+            if is_lunch_placeholder(food)
+            else "dinner"
+            if is_dinner_placeholder(food)
+            else (_meal_card_slot(food) or "dinner")
+        )
+        extra: list[tuple[int, int]] = []
+        for other in day.items:
+            if other is food or not isinstance(other, VisitItem):
+                continue
+            if other.start_time is None:
+                continue
+            os_ = _minutes_of(other.start_time)
+            oe = _item_end_minutes(other)
+            if oe is None:
+                oe = os_ + int(other.duration_minutes or 60)
+            extra.append((os_, oe))
+        slot = _place_meal_card(day, food, card, extra_blockers=extra, allow_move=False)
+        if slot is None and card == "dinner":
+            slot = _place_late_dinner_card(day, food, extra_blockers=extra)
+        if slot is None:
+            # 最后手段：允许顺延可动观光件（会自检餐窗/夜卡/腿距）
+            slot = _place_meal_card(day, food, card, extra_blockers=extra)
+        if slot is not None:
+            t, dur = slot
+            old = (food.start_time, food.end_time)
+            food.start_time = _time_of(t)
+            food.end_time = _time_of(t + dur)
+            food.duration_minutes = dur
+            notes.append(
+                L(
+                    f"第{day.day}天「{food.name}」原与「{host.name}」时间重叠，"
+                    f"已改到 {food.start_time.strftime('%H:%M')}-"
+                    f"{food.end_time.strftime('%H:%M')}",
+                    f"Day {day.day}: '{food.name}' overlapped '{host.name}' "
+                    f"({_fmt_range(old)}); moved to "
+                    f"{food.start_time.strftime('%H:%M')}-"
+                    f"{food.end_time.strftime('%H:%M')}",
+                )
+            )
+            return True
+        if placeholder and not food.pinned:
+            day.items.remove(food)
+            notes.append(
+                L(
+                    f"第{day.day}天「{food.name}」与「{host.name}」重叠且当天"
+                    "无空档，已收起（建议游览途中就地解决）",
+                    f"Day {day.day}: '{food.name}' overlapped '{host.name}' "
+                    "with no free slot left — slot dropped (eat during the visit)",
+                )
+            )
+            return True
+    return False
+
+
+def _fmt_range(span: tuple) -> str:
+    out = []
+    for value in span:
+        if value is None:
+            out.append("--:--")
+        elif hasattr(value, "strftime"):
+            out.append(value.strftime("%H:%M"))
+        else:
+            out.append(str(value))
+    return "-".join(out)
 
 
 def _ensure_meal_cards(plan: ItineraryPlan, *, reconcile: bool = True) -> None:
@@ -15527,10 +15983,12 @@ def _meal_nesting_host(
         e = _item_end_minutes(other)
         if e is None or not (s <= t and t + dur <= e):
             continue
-        # 宿主必须是「大点」（2026-11-15 收窄）：整段包含餐卡只对 ≥3 小时
-        # 的观光件成立；2 小时的普通景点不再把午饭吞成双订——放得下就让
-        # 景点顺延到餐后。
-        if (e - s) < _MUST_MEAL_BLOCK_MIN_DUR:
+        # 宿主时长门槛（2026-11-15 收窄，2026-12-05 R95 二拍放宽晚饭）：
+        # 午饭仍只认 ≥3 小时大点（2 小时普通景点不得吞午饭，景点顺延餐后）；
+        # 晚饭按用户「时间紧涨，餐可以嵌套」口径，宿主观光窗只要装得下餐卡
+        # +30 分钟余量即可——外滩 19:00-21:00 可容纳晚饭 19:00-20:30。
+        min_host = dur + 30 if is_dinner_placeholder(item) else _MUST_MEAL_BLOCK_MIN_DUR
+        if (e - s) < min_host:
             continue
         if (e - s) - dur < 30:
             continue
@@ -15558,12 +16016,15 @@ def _place_meal_card(
     card: str,
     *,
     extra_blockers: list[tuple[int, int]] | None = None,
+    allow_move: bool = True,
 ) -> tuple[int, int] | None:
     """把餐厅放进指定餐卡槽位。先找不用挪景点的空档；找不到再试让位
     （只顺延可动观光件）。返回 (开席分钟, 时长)。
 
     extra_blockers=额外阻挡窗（2026-11-14 餐卡择位口径）：转场 ±90/落地
-    +150 缓冲与酒店卡窗——餐卡绝不塞进在途/落地缓冲/夜宿时段。"""
+    +150 缓冲与酒店卡窗——餐卡绝不塞进在途/落地缓冲/夜宿时段。
+    allow_move=False 时只找真空档、不顺延景点（铁律 1 收口用：已有重叠时
+    整链顺延可能造出新的贴排/重叠，先找不冲突的槽位最稳）。"""
     lo, hi = MEAL_CARD_SLOT_WINDOWS[card]
     default = MEAL_CARD_SLOT_DEFAULT[card]
     starts = list(dict.fromkeys([default, *range(lo, hi + 1, 5)]))
@@ -15577,7 +16038,7 @@ def _place_meal_card(
     hours = _hours_from_visit(item)
     durations = MEAL_CARD_SLOT_DURATIONS[card]
     for dur in durations:
-        for move in (False, True):
+        for move in (False, True) if allow_move else (False,):
             order = starts
             if move:
                 order = list(
@@ -23876,6 +24337,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 try:
                     from app.services.trip_solver.leg_numbers import (
                         fill_structural_leg_numbers,
+                        leg_numbers_budget_seconds,
                     )
 
                     _leg_notes = await fill_structural_leg_numbers(
@@ -23884,6 +24346,9 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                         trains=self._trains,
                         flights=self._flights,
                         assumptions=session.assumptions,
+                        # 2026-12-05：串行逐腿查时刻表最多占 8s 墙钟，避免
+                        # 12306 冷缓存/多源超时把首版生成拖成分钟级。
+                        deadline=monotonic() + leg_numbers_budget_seconds(),
                     )
                     if _leg_notes:
                         session.assumptions.extend(_leg_notes)
@@ -23919,6 +24384,9 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             site_cities=session.site_cities,
             created_sites=session.created_sites,
             origin_days=session.origin_days,
+            # 2026-12-05：图商检索链给总墙钟预算——限流/断网时逐条必去
+            # 等满 3 源超时会把生成拖成分钟级；到点即按名称占位并披露。
+            deadline=monotonic() + _generation_candidates_budget_seconds(),
         )
         if session.avoid_sites:
             # 「避开 X」= 选点池里同名候选直接出局（2026-11-14 北京小众案）
@@ -24385,15 +24853,40 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         site_cities: dict[str, str] | None = None,
         created_sites: list[str] | None = None,
         origin_days: int = 0,
+        deadline: float | None = None,
     ) -> tuple[list[dict], list[str]]:
         """8.1.1 候选库优先（2026-10-24）：每城先查 POIS 底库 top 30（确定性
         排序），库存 ≥10 跳过高德（省配额）；<10 高德补量（_same_site 去重）；
         全空才落占位。库候选带全量富化字段（rating/tags/best_visit/
-        duration/indoor/rain_ok/review_tags/intro）供选点层消费。"""
+        duration/indoor/rain_ok/review_tags/intro）供选点层消费。
+
+        2026-12-05（用户令「GENERATE PLANNING 超过 2 分钟」）：显式
+        ``deadline`` 时，图商检索/LLM 绑定/坐标兜底按墙钟预算跑——高德
+        限流或断网时逐条必去等满检索链三源（各 5s）会把生成拖到分钟级；
+        预算到点即按名称占位并披露，库候选照常可用。缺省 None = 旧行为
+        （测试/影子语料零改动）。"""
         candidates: list[dict] = []
         assumptions: list[str] = []
         must_visits = must_visits or []
         kinds = kinds or {}
+        remote_skipped = 0
+
+        async def _remote(factory, cap: float = 6.0):
+            """预算内跑一次图商/LLM 检索；超时或异常返回 None（不拦生成）。"""
+            nonlocal remote_skipped
+            rem = cap if deadline is None else min(cap, deadline - monotonic())
+            if rem <= 0:
+                remote_skipped += 1
+                return None
+            try:
+                return await asyncio.wait_for(factory(), timeout=rem)
+            except asyncio.TimeoutError:
+                remote_skipped += 1
+                return None
+            except Exception:
+                logger.debug("plan: remote candidate lookup failed", exc_info=True)
+                return None
+
         # Origin city (cities[0]) is departure-only: no POI candidates —
         # 含往返闭合尾部重复（甲城..甲城）：其候选必被 _assemble_plan 的
         # 出发城闸丢弃，收了白付一次全城扫描（2026-10-30）。
@@ -24562,7 +25055,10 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             if len(pois) < LIBRARY_MIN_CANDIDATES and self._search_chain:
                 # 检索链（2026-10-30 vendor_policy amap>tencent>baidu）：失败/
                 # 配额死在 _search_poi 内逐家降级，空手归占位（§6.1）。
-                remote: list[dict] = await self._search_poi(POI_KEYWORD, city=city)
+                remote: list[dict] = (
+                    await _remote(lambda: self._search_poi(POI_KEYWORD, city=city))
+                    or []
+                )
                 lib_names = [p["name"] for p in pois]
                 # 退役闸（2026-11-04）：图商补量旁路不过滤 status，同名行
                 # 已在库下线（inactive/retired/duplicate）的不得借此复活。
@@ -24697,7 +25193,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             hint = site_cities.get(name) or fallback_city
             poi: dict | None = None
             if self._search_chain:
-                poi = await self._lookup_poi(name, hint)
+                poi = await _remote(lambda: self._lookup_poi(name, hint))
             if poi and isinstance(poi, dict) and poi.get("city"):
                 # amap fuzzy search happily returns POIs from other
                 # provinces (junk input once resolved to a HK office in
@@ -24750,11 +25246,13 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     # 2026-10-31：库内模糊先于 LLM（精确→模糊→LLM 拍板
                     # 序）；候选池窗口外的正主（基地被新数据挤出 top30）
                     # 也由此兜住。
-                    bound = await self._bind_wish_poi(
-                        name, hint, allowed_cities=list(cities)
+                    bound = await _remote(
+                        lambda: self._bind_wish_poi(
+                            name, hint, allowed_cities=list(cities)
+                        )
                     )
                 if bound is None:
-                    bound = await self._llm_bind_wish(name, candidates)
+                    bound = await _remote(lambda: self._llm_bind_wish(name, candidates))
                 if bound is not None:
                     bound_city = str(bound.get("city") or "")
                     if (
@@ -24836,8 +25334,10 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 hint = site_cities.get(name) or fallback_city
                 bound = self._wish_bind_candidate(name, candidates)
                 if bound is None:
-                    bound = await self._bind_wish_poi(
-                        name, hint, allowed_cities=list(cities)
+                    bound = await _remote(
+                        lambda: self._bind_wish_poi(
+                            name, hint, allowed_cities=list(cities)
+                        )
                     )
                 if bound is not None:
                     bound_city = str(bound.get("city") or "")
@@ -24891,6 +25391,20 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                         "candidate pool; it stays on the wishlist",
                     )
                 )
+        if remote_skipped:
+            logger.warning(
+                "plan: %d candidate lookup(s) skipped by generation budget",
+                remote_skipped,
+            )
+            assumptions.append(
+                L(
+                    f"本次为控制等待时长，{remote_skipped} 项图商候选检索未完成"
+                    "（按名称占位/沿用库内候选），下次打开继续",
+                    f"To keep generation fast, {remote_skipped} map lookups were "
+                    "skipped (name placeholders / library hits used); they resume "
+                    "on the next open",
+                )
+            )
         return candidates, assumptions
 
     @staticmethod
@@ -35141,11 +35655,13 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             # R91（2026-12-04）读闸墙钟预算：24 对腿 × amap 单次超时叠在一条
             # 冷缓存首开链上会把 GET 拖到分钟级。预算一过即停发新腿——已发
             # 的仍收尾，未发的保留直线估算，披露后下次打开继续实测。
-            if deadline is not None and monotonic() > deadline:
+            eliminated = deadline is not None and monotonic() >= deadline
+            if eliminated:
                 _budget_skipped += len(jobs) - i
                 break
             chunk = jobs[i : i + 6]
-            outcomes = await asyncio.gather(
+            remaining = None if deadline is None else max(0.0, deadline - monotonic())
+            calls = asyncio.gather(
                 *[
                     route_slot(
                         route_fn if kind == "walk" else drive_fn,
@@ -35158,6 +35674,17 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 ],
                 return_exceptions=True,
             )
+            try:
+                # 2026-12-05：批次也要受预算约束——单批最长 = amap route
+                # timeout（10s），只看批间 deadline 会把 10s 预算拖成 20s。
+                outcomes = (
+                    await calls
+                    if remaining is None
+                    else await asyncio.wait_for(calls, timeout=remaining)
+                )
+            except asyncio.TimeoutError:
+                _budget_skipped += len(jobs) - i
+                break
             done.extend(zip(chunk, outcomes))
             await asyncio.sleep(0.35)
         for job, outcome in done:
@@ -35212,17 +35739,29 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             ]
             done2 = []
             for i in range(0, len(jobs2), 6):
-                if deadline is not None and monotonic() > deadline:
+                if deadline is not None and monotonic() >= deadline:
                     _budget_skipped += len(jobs2) - i
                     break
                 chunk = jobs2[i : i + 6]
-                outcomes = await asyncio.gather(
+                remaining = (
+                    None if deadline is None else max(0.0, deadline - monotonic())
+                )
+                calls = asyncio.gather(
                     *[
                         route_slot(drive_fn, key[0], key[1], oid=None, did=None)
                         for _kind, _item, key, _oid, _did, _city in chunk
                     ],
                     return_exceptions=True,
                 )
+                try:
+                    outcomes = (
+                        await calls
+                        if remaining is None
+                        else await asyncio.wait_for(calls, timeout=remaining)
+                    )
+                except asyncio.TimeoutError:
+                    _budget_skipped += len(jobs2) - i
+                    break
                 done2.extend(zip(chunk, outcomes))
                 await asyncio.sleep(0.35)
             for job, outcome in done2:
@@ -35336,7 +35875,13 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     missing.append(item)
         return missing
 
-    async def _enrich_parallel(self, plan: ItineraryPlan) -> None:
+    async def _enrich_parallel(
+        self,
+        plan: ItineraryPlan,
+        *,
+        deadline: float | None = None,
+        budget_seconds: float | None = None,
+    ) -> None:
         """Legs + hours enrichment overlapped (2026-10-20 latency fix).
 
         The two passes touch disjoint item fields and used to run
@@ -35344,19 +35889,40 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         latency (measured 208s per turn on 2026-10-20). Both sides draw
         amap calls from one loop-bound semaphore so the combined burst
         stays QPS-friendly.
+
+        2026-12-05（用户令「GENERATE PLANNING 超过 2 分钟」）：两条链都
+        增加墙钟预算——到点即停发新批次（未测腿保留直线估算并披露，
+        营业时间按库内/现场为准），生成/编辑回合不再被高德限流拖成分钟级。
+        显式传 ``deadline`` 时优先（测试/调用方可精确控制），否则按
+        ``budget_seconds``（缺省 ``GENERATION_ENRICH_BUDGET_SECONDS``）起算。
         """
         started = perf_counter()
+        budget = (
+            _generation_enrich_budget_seconds()
+            if budget_seconds is None
+            else max(0.0, float(budget_seconds))
+        )
+        if deadline is None:
+            deadline = monotonic() + budget
         amap_slots = asyncio.Semaphore(AMAP_CONCURRENCY)
         # 条目缺坐标先回填（旧行程/占位 POI 无 location 时 legs 全空）
         await self._backfill_locations(plan)
         await asyncio.gather(
-            self._enrich_legs(plan, amap_slots=amap_slots),
-            self._enrich_hours(plan, amap_slots=amap_slots),
+            self._enrich_legs(plan, amap_slots=amap_slots, deadline=deadline),
+            self._enrich_hours(plan, amap_slots=amap_slots, deadline=deadline),
         )
-        logger.info("plan: enrich done in %.2fs", perf_counter() - started)
+        logger.info(
+            "plan: enrich done in %.2fs (budget %.1fs)",
+            perf_counter() - started,
+            budget,
+        )
 
     async def _enrich_hours(
-        self, plan: ItineraryPlan, *, amap_slots: asyncio.Semaphore | None = None
+        self,
+        plan: ItineraryPlan,
+        *,
+        amap_slots: asyncio.Semaphore | None = None,
+        deadline: float | None = None,
     ) -> None:
         """POI 详情：先读库；库未命中当场走链并 APPEND 入库（v2.4.4 修订）。
 
@@ -35390,15 +35956,32 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         todo = missing[:LEG_ENRICH_MAX_PAIRS]
         chain_started = perf_counter()
         filled = 0
+        skipped = 0
         for i in range(0, len(todo), HOURS_CHUNK):
+            # 2026-12-05：营业时间回源链同样受墙钟预算约束——限流下一次链
+            # （携程→高德 detail→高德 search 串行）单点可达 15-20s，24 点能
+            # 把生成拖到 2 分钟以上。到点即停，未回源的点按库内/现场为准。
+            if deadline is not None and monotonic() >= deadline:
+                skipped += len(todo) - i
+                break
             chunk = todo[i : i + HOURS_CHUNK]
-            outcomes = await asyncio.gather(
+            remaining = None if deadline is None else max(0.0, deadline - monotonic())
+            calls = asyncio.gather(
                 *[
                     self._hours_chain(item, ctrip_fn, detail_fn, search_fn, amap_slots)
                     for item in chunk
                 ],
                 return_exceptions=True,
             )
+            try:
+                outcomes = (
+                    await calls
+                    if remaining is None
+                    else await asyncio.wait_for(calls, timeout=remaining)
+                )
+            except asyncio.TimeoutError:
+                skipped += len(todo) - i
+                break
             for item, outcome in zip(chunk, outcomes):
                 if isinstance(outcome, BaseException):
                     logger.warning(
@@ -35441,11 +36024,13 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             if i + HOURS_CHUNK < len(todo):
                 await asyncio.sleep(0.35)
         logger.info(
-            "plan: hours db pass %.2fs; chain filled %d/%d in %.2fs",
+            "plan: hours db pass %.2fs; chain filled %d/%d in %.2fs"
+            " (budget-skipped %d)",
             db_seconds,
             filled,
             len(todo),
             perf_counter() - chain_started,
+            skipped,
         )
 
     async def _hours_chain(
@@ -38432,6 +39017,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 try:
                     from app.services.trip_solver.leg_numbers import (
                         fill_structural_leg_numbers,
+                        leg_numbers_budget_seconds,
                     )
 
                     _leg_notes = await fill_structural_leg_numbers(
@@ -38440,6 +39026,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                         trains=self._trains,
                         flights=self._flights,
                         assumptions=session.assumptions,
+                        deadline=monotonic() + leg_numbers_budget_seconds(),
                     )
                     if _leg_notes:
                         session.assumptions.extend(_leg_notes)

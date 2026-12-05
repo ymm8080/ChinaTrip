@@ -1395,3 +1395,48 @@ def test_site_card_surfaces_share_status_gate(monkeypatch):
     assert groups[0]["sites"] == ["天坛公园"]
     assert groups[0]["wishes"] == ["景山公园"]
     assert groups[0]["alts"] == []
+
+
+def test_name_is_offline_multi_city_unmapped_uses_global_nonactive(monkeypatch):
+    """多城会话里没标城的点：不再直接保留——用全库下线名集复查。
+    朱家角大清邮局置 inactive 后，无 site_cities 归属也不得进提案卡。"""
+    from app.api.plan import _name_is_offline
+
+    class _GlobalStore:
+        def __init__(self, nonactive):
+            self._nonactive = nonactive
+
+        def nonactive_names(self, city):
+            # city 空串=全库；有城市时返回该城子集（这里返回空）
+            return self._nonactive if not city else set()
+
+        def candidate_by_name(self, city, name):
+            return None
+
+    store = _GlobalStore({"朱家角大清邮局"})
+    assert _name_is_offline(store, "", "朱家角大清邮局") is True
+    assert _name_is_offline(store, "", "豫园") is False
+
+    # store 出错时不误杀
+    class _Boom:
+        def nonactive_names(self, city):
+            raise RuntimeError("db down")
+
+        def candidate_by_name(self, city, name):
+            return None
+
+    assert _name_is_offline(_Boom(), "上海", "朱家角大清邮局") is False
+
+
+def test_name_is_offline_active_twin_wins():
+    """同名 active 孪生（多源行复活）不判下线。"""
+    from app.api.plan import _name_is_offline
+
+    class _Twin:
+        def nonactive_names(self, city):
+            return {"朱家角大清邮局"}
+
+        def candidate_by_name(self, city, name):
+            return {"name": name}
+
+    assert _name_is_offline(_Twin(), "上海", "朱家角大清邮局") is False

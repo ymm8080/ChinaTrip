@@ -3563,30 +3563,53 @@ def _site_status_gate(session, names: list[str]) -> list[str]:
         kept: set[str] = set()
         for name in names:
             city = _canonical_city(city_of.get(name)) or default_city
-            if not city:
-                # 多城会话里没标城的点无法安全判重名，宁可保留。
+            if not _name_is_offline(store, city, name):
                 kept.add(name)
-                continue
-            retired = {
-                _norm_site_name(n) for n in (store.nonactive_names(city) or set()) if n
-            }
-            if _norm_site_name(name) not in retired:
-                kept.add(name)
-                continue
-            try:
-                alive = store.candidate_by_name(city, name)
-            except Exception:
-                alive = None
-            if alive is None:
-                logger.info("plan: site status gate dropped %s / %s", city, name)
-                continue
-            kept.add(name)
+            else:
+                logger.info("plan: site status gate dropped %s / %s", city or "*", name)
         return [n for n in names if n in kept]
     except Exception:
         logger.warning(
             "plan: site status gate unavailable; keeping names", exc_info=True
         )
         return names
+
+
+def _name_is_offline(store, city: str, name: str) -> bool:
+    """名字是否在库里明确下线（inactive/retired/duplicate）。
+
+    口径与原先 _site_status_gate 内联逻辑一致：
+    - 城市已知时按「城市 + 精确名/别名」判，不做包含匹配；
+    - 城市未知（多城会话里没标城）时按全库名集复查，避免把已下线
+      点在无城归属时照常保留（「库里明确下线的名字不进卡」）；
+    - 库里查不到 / 有 active 同名行 / store 出错时都不算下线（不误杀
+      用户自建点与故障降级）。
+    """
+    if not name:
+        return False
+    n = _norm_site_name(name)
+    if not n:
+        return False
+    try:
+        if city:
+            retired = {
+                _norm_site_name(x) for x in (store.nonactive_names(city) or set()) if x
+            }
+        else:
+            # 无城归属：用全库（所有城市）下线名集复查，仍不做包含匹配。
+            retired = {
+                _norm_site_name(x) for x in (store.nonactive_names("") or set()) if x
+            }
+    except Exception:
+        return False
+    if n not in retired:
+        return False
+    try:
+        alive = store.candidate_by_name(city, name)
+    except Exception:
+        alive = None
+    # 同名 active 行（多源行复活 / active 孪生）胜过下线孪生，不误杀。
+    return alive is None
 
 
 def _site_card_names(session) -> list[str]:
