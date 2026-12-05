@@ -97,6 +97,50 @@ def cluster_days(
             continue
         assigned.append(i)
 
+    # 种子覆盖不到（>10km）的相邻点：彼此同址/相连（≤10km）时仍要成簇。
+    # 2026-12-05 用户实录（长安十二时辰·唐宴 ↔ 主题街区 ≈0.1km）：k 个种子
+    # 全落在别处时，一对同址点会双双 None、各自走无归属路径被拆到不同天。
+    # 只合并「同为 None」的点——孤零零的超限点仍保持 None（距离上限语义
+    # 不变），成组的相邻点拿到自己的片区号，下游按簇同日落位。
+    none_pos = [
+        pos for pos, cid in enumerate(assigned) if cid is None and pts[pos] is not None
+    ]
+    if len(none_pos) >= 2:
+        np_parent: dict[int, int] = {pos: pos for pos in none_pos}
+
+        def _np_find(x: int) -> int:
+            while np_parent[x] != x:
+                np_parent[x] = np_parent[np_parent[x]]
+                x = np_parent[x]
+            return x
+
+        for ii in range(len(none_pos)):
+            for jj in range(ii + 1, len(none_pos)):
+                p, q = none_pos[ii], none_pos[jj]
+                pa, pb = pts[p], pts[q]
+                assert pa is not None and pb is not None
+                if (
+                    haversine_km(
+                        GeoPoint(lon=pa[0], lat=pa[1]),
+                        GeoPoint(lon=pb[0], lat=pb[1]),
+                    )
+                    <= _CLUSTER_MAX_KM
+                ):
+                    rp, rq = _np_find(p), _np_find(q)
+                    if rp != rq:
+                        np_parent[rp] = rq
+        np_groups: dict[int, list[int]] = {}
+        for pos in none_pos:
+            np_groups.setdefault(_np_find(pos), []).append(pos)
+        used_cids = [c for c in assigned if c is not None]
+        next_cid = (max(used_cids) + 1) if used_cids else 0
+        for group_pos in np_groups.values():
+            if len(group_pos) < 2:
+                continue
+            for pos in group_pos:
+                assigned[pos] = next_cid
+            next_cid += 1
+
     # 簇间合并（同片区同天）：某两簇的最小成员距离 ≤ 归属上限 → 同一簇。
     members: dict[int, list[int]] = {}
     for pos, cid in enumerate(assigned):
