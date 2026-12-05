@@ -862,6 +862,7 @@ def test_site_card_exclusive_predicate():
 
     def x(a, b, ca="北京", cb="北京"):
         return _site_card_exclusive(a, b, city_a=ca, city_b=cb)
+
     assert x("慕田峪长城", "八达岭长城") is True
     assert x("慕田峪长城", "八达岭慕田峪长城旅游区") is True
     assert x("慕田峪长城", "长城") is True

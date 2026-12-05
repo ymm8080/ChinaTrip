@@ -2078,12 +2078,11 @@ def generate_session_via_trip_solver(
     if _rb <= 1.0:
         logger.info(
             "trip_solver: total plan budget exhausted after first solve "
-            "(%.1fs), skipping recovery retry", time.perf_counter() - _plan_t0
+            "(%.1fs), skipping recovery retry",
+            time.perf_counter() - _plan_t0,
         )
     else:
-        outcome = _recover_outcome(
-            snapshot, outcome, min(budget_s, _rb)
-        )
+        outcome = _recover_outcome(snapshot, outcome, min(budget_s, _rb))
 
     # R80：引擎盘退化（整天空白或无景点）→ 一次确定性升级重解（胜过回落 legacy）。
 
@@ -2099,9 +2098,7 @@ def generate_session_via_trip_solver(
                 time.perf_counter() - _plan_t0,
             )
         else:
-            escalated = _escalate_degenerate(
-                snapshot, outcome, min(budget_s, _rb2)
-            )
+            escalated = _escalate_degenerate(snapshot, outcome, min(budget_s, _rb2))
 
             if escalated is not None:
                 outcome = escalated
@@ -3277,7 +3274,10 @@ def _escalate_degenerate(snapshot, outcome, budget_s):
         from .inputs.enrich import enrich
         from .model.solve import solve_snapshot
 
-        raised = max(float(budget_s or 0.0), min(LIVE_ESCALATION_BUDGET_S, float(budget_s or 0.0) * 3))
+        raised = max(
+            float(budget_s or 0.0),
+            min(LIVE_ESCALATION_BUDGET_S, float(budget_s or 0.0) * 3),
+        )
 
         enriched = enrich(snapshot, flag_times=_flag_times_for(snapshot))
 
