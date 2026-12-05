@@ -1475,18 +1475,31 @@ def reconcile_return_projection(plan: ItineraryPlan) -> None:
     用它（同 attach_return_cards 只清展示行不动明细的契约）。
     """
     for day in plan.days:
-        if not any(
-            str(getattr(i, "item_id", "") or "").startswith(RETURN_CARD_PREFIX)
-            for i in day.items
-        ):
+        cards: dict[str, VisitItem] = {}
+        for i in day.items:
+            iid = str(getattr(i, "item_id", "") or "")
+            if iid.startswith(RETURN_CARD_PREFIX):
+                cards[iid[len(RETURN_CARD_PREFIX) :]] = i
+        if not cards:
             continue
         for item in day.items:
-            if str(getattr(item, "item_id", "") or "").startswith(RETURN_CARD_PREFIX):
+            iid = str(getattr(item, "item_id", "") or "")
+            if iid.startswith(RETURN_CARD_PREFIX):
                 continue
             if not isinstance(item, VisitItem):
                 continue
             detail = getattr(item, "next_leg_detail", None)
-            if not isinstance(detail, dict) or detail.get("direction") != "return":
+            card = cards.get(iid)
+            # R96（2026-12-05 it-35388ff7afd7 Day3 用户实报「DUPLICATE
+            # TRANSPORTATION LEG STILL EXIST」）：宿主判据=当天有认领它的
+            # 回城卡（access-return-<item_id>），不再只认 detail.direction。
+            # 出站填充管线的全量 annotate 会把宿主腿从「回城链」重算成
+            # 「回酒店」（酒店未验证 → 上限定 60 分钟 + next_leg_hotel_missing，
+            # direction 丢失），旧判据漏判 → 宿主页脚「回酒店最多约 1 小时」
+            # 与回城卡「打车 11.6 km · 约 28 分钟」同屏两段。
+            if card is None and not (
+                isinstance(detail, dict) and detail.get("direction") == "return"
+            ):
                 continue
             item.distance_to_next_km = None
             item.next_walk_minutes = None
@@ -1494,19 +1507,18 @@ def reconcile_return_projection(plan: ItineraryPlan) -> None:
             item.next_leg_minutes = None
             item.next_leg_cost_cny = None
             item.next_leg_cost_note = None
+            # R96：上限腿标记也清——前端 hasKm 认它（公里未知也出腿行），
+            # 不清则清完公里字段页脚照样渲染。
+            item.next_leg_hotel_missing = False
             if not getattr(item, "return_hint", None):
                 # R93：hint 时刻以当天实际回城卡为准（单一样式单一来源），
                 # 明细里的 depart/arrive 可能落后于卡面钳值；纯打车回程不拼
-                # 尾段（同 _return_hint_source 契约）。
-                hint_src = _return_hint_source(detail)
-                card = next(
-                    (
-                        i
-                        for i in day.items
-                        if str(i.item_id or "") == f"{RETURN_CARD_PREFIX}{item.item_id}"
-                    ),
-                    None,
-                )
+                # 尾段（同 _return_hint_source 契约）。宿主 detail 已被
+                # annotate 改写成回酒店腿时，回城文案从卡上明细出（R96）。
+                hint_src = detail if isinstance(detail, dict) else {}
+                if card is not None and isinstance(card.next_leg_detail, dict):
+                    hint_src = card.next_leg_detail
+                hint_src = _return_hint_source(hint_src)
                 if card is not None and card.start_time:
                     hint_src = dict(hint_src)
                     hint_src["depart_time"] = card.start_time.strftime("%H:%M")
