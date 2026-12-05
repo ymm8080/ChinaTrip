@@ -1482,6 +1482,24 @@ def reconcile_return_projection(plan: ItineraryPlan) -> None:
                 cards[iid[len(RETURN_CARD_PREFIX) :]] = i
         if not cards:
             continue
+        by_id = {
+            str(getattr(i, "item_id", "") or ""): i
+            for i in day.items
+            if isinstance(i, VisitItem)
+        }
+
+        def _clear_visible(item: VisitItem) -> None:
+            """清展示腿行（明细保留，投影重建/班次重排还要用）。"""
+            item.distance_to_next_km = None
+            item.next_walk_minutes = None
+            item.next_leg_mode = None
+            item.next_leg_minutes = None
+            item.next_leg_cost_cny = None
+            item.next_leg_cost_note = None
+            # R96：上限腿标记也清——前端 hasKm 认它（公里未知也出腿行），
+            # 不清则清完公里字段页脚照样渲染。
+            item.next_leg_hotel_missing = False
+
         for item in day.items:
             iid = str(getattr(item, "item_id", "") or "")
             if iid.startswith(RETURN_CARD_PREFIX):
@@ -1501,15 +1519,7 @@ def reconcile_return_projection(plan: ItineraryPlan) -> None:
                 isinstance(detail, dict) and detail.get("direction") == "return"
             ):
                 continue
-            item.distance_to_next_km = None
-            item.next_walk_minutes = None
-            item.next_leg_mode = None
-            item.next_leg_minutes = None
-            item.next_leg_cost_cny = None
-            item.next_leg_cost_note = None
-            # R96：上限腿标记也清——前端 hasKm 认它（公里未知也出腿行），
-            # 不清则清完公里字段页脚照样渲染。
-            item.next_leg_hotel_missing = False
+            _clear_visible(item)
             if not getattr(item, "return_hint", None):
                 # R93：hint 时刻以当天实际回城卡为准（单一样式单一来源），
                 # 明细里的 depart/arrive 可能落后于卡面钳值；纯打车回程不拼
@@ -1526,6 +1536,33 @@ def reconcile_return_projection(plan: ItineraryPlan) -> None:
                         card.end_time.strftime("%H:%M") if card.end_time else None
                     )
                 item.return_hint = _return_hint_text(hint_src) or None
+        # R96b（2026-12-05 it-665d00e2bea1 Day6 二次实报：20:35「回酒店最多
+        # 约 1 小时」+ 21:05「回城（打车回市区）」同屏）：宿主窗口里嵌套的
+        # 占位餐（晚饭 19:05-20:35 ⊂ 长安十二时辰 18:05-21:05）也会挂
+        # 「去酒店」腿（next_leg_detail.to_hotel=True；酒店未验证 → 上限 60
+        # 分），与回城卡重复。嵌套件本身不承担回程——回城卡就是这段路。
+        # 只认宿主时间窗内的嵌套件：回城后另去景点（Day1 南锣鼓巷）里的
+        # 晚餐才是真·最后一段车程，不动。
+        for owner_id in cards:
+            owner = by_id.get(owner_id)
+            if owner is None:
+                continue
+            o_start = _clock_minutes(owner.start_time)
+            o_end = _clock_minutes(owner.end_time)
+            if o_start is None or o_end is None:
+                continue
+            for item in day.items:
+                if not isinstance(item, VisitItem) or item is owner:
+                    continue
+                detail = getattr(item, "next_leg_detail", None)
+                if not (isinstance(detail, dict) and detail.get("to_hotel") is True):
+                    continue
+                s = _clock_minutes(item.start_time)
+                e = _clock_minutes(item.end_time)
+                if s is None or e is None:
+                    continue
+                if s >= o_start and e <= o_end:
+                    _clear_visible(item)
 
 
 def _attach_engine_outbound_legs(plan: ItineraryPlan) -> None:
