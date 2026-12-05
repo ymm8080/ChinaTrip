@@ -136,6 +136,9 @@ def test_snapshot_from_request_wires_same_venue_anchor():
     block = next(c for c in snap.candidates if c.name == "长安十二时辰主题街区")
     tang = next(c for c in snap.candidates if c.name == "长安十二时辰·唐宴")
     assert tang.same_venue == block.cid
+    # 第一现场聚类：同址两点必须落在同一 geo_cluster。
+    assert tang.geo_cluster
+    assert tang.geo_cluster == block.geo_cluster
 
 
 # ---------------------------------------------------------------------------
@@ -158,14 +161,19 @@ def _raw_cand(c, **extra):
         "lat": c.lat,
         "city": c.city,
         "same_venue": c.same_venue,
+        "geo_cluster": c.geo_cluster,
         "meal_slot": c.meal_slot,
         **extra,
     }
 
 
-def _solve_same_venue():
+def _solve_same_venue(*, explicit_anchor: bool = True):
     block = _block(kind="requested", rid="r-block")
-    tang = _tang(kind="requested", rid="r-tang", same_venue=block.cid)
+    tang = _tang(
+        kind="requested",
+        rid="r-tang",
+        same_venue=block.cid if explicit_anchor else None,
+    )
     raw = {
         "schema_version": 2,
         "request": {
@@ -194,3 +202,16 @@ def test_same_venue_banquet_never_split_from_host_day():
     days = {i.cid: i.day for i in sol.items}
     assert days.get("c1") == 2, "宿主被钉在第 2 天"
     assert days.get("f1") == 2, "同址宴秀必须跟随宿主同日，绝不拆天"
+
+
+def test_same_venue_is_derived_in_cp_sat_without_anchor_field():
+    """CP-SAT 自己从坐标推导同址对——不依赖上游是否打了 same_venue。
+
+    2026-12-05 用户令「fix cp-sat rather than legacy / first place」：即使
+    候选没有显式锚（旧语料/其它装配入口），模型仍须把同址宴秀钉在宿主日。
+    """
+    sol = _solve_same_venue(explicit_anchor=False)
+    assert sol.status in ("OPTIMAL", "FEASIBLE"), sol.status
+    days = {i.cid: i.day for i in sol.items}
+    assert days.get("c1") == 2
+    assert days.get("f1") == 2, "几何推导的同址对必须同日"

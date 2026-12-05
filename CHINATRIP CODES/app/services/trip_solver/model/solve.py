@@ -21,7 +21,7 @@ from ortools.sat.python import cp_model
 
 from ..types import Solution, SolutionItem
 from .certificate import explain_infeasibility, unplaced_reasons
-from .objectives import build_objectives
+from .objectives import build_objectives, must_coverage_weights
 from .slack import SlackFlags, ladder_levels, slack_disclosures
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -243,27 +243,11 @@ def solve(
             s.parameters.max_deterministic_time = 0.1
             return s
 
-        _weights = {r.rid: max(1, r.importance) for r in _req}
-        for c in enriched.snapshot.candidates:
-            if c.rid and c.kind == "requested" and getattr(c, "quality", None):
-                try:
-                    _weights[c.rid] = _weights.get(c.rid, 1) * max(
-                        1, int(float(c.quality))
-                    )
-                except Exception:
-                    pass
-        _remote_rids = {
-            c.rid
-            for c in enriched.snapshot.candidates
-            if c.rid and (c.poi_id or c.cid) in enriched.access_by_poi
-        }
-        if _remote_rids:
-            _city_ws = [w for rid, w in _weights.items() if rid not in _remote_rids]
-            if _city_ws:
-                _top = max(_city_ws)
-                for rid in _remote_rids:
-                    if rid in _weights:
-                        _weights[rid] = max(_weights[rid], _top + 1)
+        # 2026-12-05：单弃候选序与覆盖层同一套清单位序权重（城内超递增）——
+        # 单弃梯先试弃最低优先级的尾部点，高优先级点永不作为单弃受害者。
+        _weights = must_coverage_weights(
+            enriched.snapshot.request, enriched.snapshot.candidates
+        )
         _locked = None
         bundle.model.AddAssumptions([v.Not() for v in _unp.values()])
         _st = _probe().Solve(bundle.model)

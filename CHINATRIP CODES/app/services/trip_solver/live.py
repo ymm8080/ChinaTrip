@@ -32,6 +32,7 @@ from typing import Any, Callable, Optional
 
 from app.services.itinerary.models import canonical_city
 
+from .inputs.same_venue import SAME_VENUE_KM, same_venue_host_map
 from .types import (
     AccessProfile,
     CandidateItem,
@@ -133,6 +134,31 @@ def _data_priority_score(row) -> int:
     return max(1, int((30 if heritage else 0) + rating * 10))
 
 
+def _row_site_rank(row) -> int:
+    """名录秩（与 app.services.agent.plan._site_rank 同口径，单点实现）。
+
+    2026-12-05 用户令「sites' priority and tier」：删点序第一键。
+    0 = UNESCO 世界遗产本体（兵马俑/慕田峪这类裸 unesco+5a）
+    10 = curated / 国际精选（华清宫、钟楼这类带 intl/curated 的行）
+    20 = unesco_* 串号子项（丝路等，大雁塔/兴教寺塔）
+    30 = 5A 本体（城墙·碑林、恭王府）
+    40 = 其它
+    时长绝不参与（沿用 plan._site_rank 拍板）。
+    """
+    tags = {str(t).strip().lower() for t in (row.get("tags") or [])}
+    src = str(row.get("source") or "").strip().lower()
+    serial = any(t.startswith("unesco_") for t in tags)
+    if ("unesco" in tags or src == "unesco") and not serial:
+        return 0
+    if src == "curated" or tags & {"curated", "intl"}:
+        return 10
+    if serial:
+        return 20
+    if src == "5a" or "5a" in tags:
+        return 30
+    return 40
+
+
 def _row_to_candidate(
     cid: str,
     row: dict[str, Any],
@@ -207,6 +233,14 @@ def _row_to_candidate(
         # 见 objectives.FILL_QUALITY_REWARD_CAP），选点序与 legacy
         # 同源；无评分/无标签行保持 0（旧快照行为不变）。
         quality=quality,
+        # 2026-12-05：名录秩 + 点评数随候选（删点序第一键「tier」与
+        # tie-break「rate number」；纯排序键，不进哈希/装配）。
+        site_rank=_row_site_rank(row),
+        rating_count=(
+            int(row["rating_count"])
+            if str(row.get("rating_count") or "").strip().isdigit()
+            else None
+        ),
         lon=lon,
         lat=lat,
         opening_hours=row.get("opening_hours"),
@@ -235,7 +269,7 @@ def _row_to_candidate(
 #: 引擎能把同址街区与晚宴拆到两天（it-daa30ed6db57 长安十二时辰·唐宴 /
 #: 主题街区实录）。快照装配时给「声明场次餐 + 同址街区宿主」打宿主锚，
 #: 求解期 `presence(guest,day) <= presence(host,day)` + 嵌套窗保证同日。
-SAME_VENUE_BIND_KM = 0.5
+SAME_VENUE_BIND_KM = SAME_VENUE_KM
 
 
 def _bind_block_family_candidates(
@@ -243,52 +277,19 @@ def _bind_block_family_candidates(
 ) -> list[CandidateItem]:
     """同址街区宿主 + 声明场次宴秀 → 宴秀候选打 `same_venue` 宿主锚。
 
+    判据收敛在 `trip_solver.inputs.same_venue`（引擎唯一口径）：
     只认「名字/品类是街区」的宿主与「food + opening_hours 声明场次」的
     宴秀；普通餐厅/普通景点不参与（避免把午餐硬嵌进博物馆窗）。同城且
-    直线 ≤ SAME_VENUE_BIND_KM 才绑；多重宿主取最近。无宿主/无坐标零改动。
+    直线 ≤ SAME_VENUE_KM 才绑；多重宿主取最近。无宿主/无坐标零改动。
     幂等：已带 same_venue 的候选保持原锚。
     """
-    from app.services.itinerary.models import GeoPoint
-    from app.services.itinerary.rules import haversine_km
-    from app.services.itinerary.solver import show_session_starts
-    from app.services.trip_orchestrator.nlu import _STREET_DISTRICT_RE
-
-    def _is_block_host(c: CandidateItem) -> bool:
-        if c.lon is None or c.lat is None:
-            return False
-        if (c.category or "") == "citywalk":
-            return True
-        return bool(_STREET_DISTRICT_RE.search(c.name or ""))
-
-    def _is_session_food(c: CandidateItem) -> bool:
-        return (c.category or "") == "food" and bool(
-            show_session_starts(c.opening_hours)
-        )
-
-    hosts = [c for c in candidates if _is_block_host(c)]
-    if not hosts:
+    host_map = same_venue_host_map(candidates)
+    if not host_map:
         return candidates
-    out = list(candidates)
-    for idx, guest in enumerate(candidates):
-        if not _is_session_food(guest):
-            continue
-        if guest.lon is None or guest.lat is None:
-            continue
-        if guest.same_venue:
-            continue
-        gpt = GeoPoint(lon=float(guest.lon), lat=float(guest.lat))
-        best: tuple[float, CandidateItem] | None = None
-        for host in hosts:
-            if host.cid == guest.cid:
-                continue
-            if host.city and guest.city and host.city != guest.city:
-                continue
-            km = haversine_km(gpt, GeoPoint(lon=float(host.lon), lat=float(host.lat)))
-            if km <= SAME_VENUE_BIND_KM and (best is None or km < best[0]):
-                best = (km, host)
-        if best is not None:
-            out[idx] = replace(guest, same_venue=best[1].cid)
-    return out
+    return [
+        replace(cand, same_venue=host_map[cand.cid]) if cand.cid in host_map else cand
+        for cand in candidates
+    ]
 
 
 def _reservation_hint_for_row(row: dict[str, Any]) -> Optional[str]:
@@ -642,13 +643,14 @@ def snapshot_from_request(
 
     bound_poi_keys: set[str] = set()
 
-    # 行序即优先级（2026-12-05）：importance 随确认片单顺序递减，供
-    # 选天层（_remote_first）按优先级挑天；删点序在 coverage 层按同一行序
-    # 建城内超递增权重（objectives.must_coverage_weights），此处保持一致。
+    # 2026-12-05 用户令「user inputs → priority/tier → rate → rate number」：
+    # importance 取库内数据分（名录档+评分），供选天层（_remote_first）按
+    # 优先级挑天；删点序在 coverage 层按 (quality, rating_count, 清单位序)
+    # 建城内超递增梯（objectives.must_coverage_weights）。绑定不到库的骨架
+    # 必去给地板 1。
     _must_total = len(musts)
     for i, name in enumerate(musts, start=1):
         rid = "r%d" % i
-        importance = max(1, _must_total - i + 1)
 
         row = None
 
@@ -681,6 +683,8 @@ def snapshot_from_request(
 
             if _poi_key:
                 bound_poi_keys.add(_poi_key)
+
+            importance = _data_priority_score(row)
 
             request_musts.append(
                 RequestedItem(
@@ -734,7 +738,7 @@ def snapshot_from_request(
                     rid=rid,
                     name=name,
                     kind="must",
-                    importance=importance,
+                    importance=1,
                     day_hint=_day_of.get(str(name)) or None,
                 )
             )
@@ -1305,6 +1309,36 @@ def snapshot_from_request(
     # 生产者时 C-09 嵌套约束恒空，同址宴秀可被拆到两天；装配末尾统一打锚，
     # 求解期即保证同日同窗（与 legacy _bind_block_family 同语义）。
     candidates = _bind_block_family_candidates(candidates)
+
+    # 候选站点地理聚类（2026-12-05 用户令「candidate sites cluster on
+    # geographic at the first place, not last step」）：求解前给每个候选
+    # 打 `geo_cluster`（同城 + cluster_days 分片，k=该城停留天数）。
+    # CP-SAT 的 near-colocate 同日奖励用它给同簇 requested 对放宽半径，
+    # 地理聚类从候选阶段就参与求解，而不是装配后再修补。
+    _geo_spans: dict[str, int] = {}
+    try:
+        from .model.c17_city_days import city_day_windows as _cdw_geo
+
+        _wins_geo = _cdw_geo(
+            city_list, days, dict(city_days or {}), origin_days=int(origin_days or 0)
+        )
+        _geo_spans = {c: max(1, w[1] - w[0] + 1) for c, w in _wins_geo.items()}
+    except Exception:
+        _geo_spans = {}
+    for _c in city_list:
+        _geo_spans.setdefault(
+            _c, max(1, round(float(days or 1) / max(1, len(city_list))))
+        )
+    from .inputs.geo_clusters import assign_geo_clusters as _assign_geo
+
+    _geo_map = _assign_geo(candidates, _geo_spans)
+    if _geo_map:
+        candidates = [
+            replace(cand, geo_cluster=_geo_map[cand.cid])
+            if cand.cid in _geo_map
+            else cand
+            for cand in candidates
+        ]
 
     weather: list[tuple] = []
 

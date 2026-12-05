@@ -86,8 +86,16 @@ def _add_same_venue_nesting(bundle: VarBundle, enriched: "EnrichedSnapshot") -> 
     snapshot = enriched.snapshot
     by_key = {c.cid: c for c in snapshot.candidates}
     by_key.update({c.poi_id: c for c in snapshot.candidates if c.poi_id})
+    # 引擎唯一口径（2026-12-05）：同址家族直接从坐标推导，不依赖
+    # `CandidateItem.same_venue` 是否被上游赋值——输入缝漏打锚时模型仍
+    # 会强制同日；显式锚优先（尊重测试/上游的定向绑定）。
+    from ..inputs.same_venue import same_venue_host_map
+
+    geometric_hosts = same_venue_host_map(snapshot.candidates)
     for guest in snapshot.candidates:
-        target_key = getattr(guest, "same_venue", None)
+        target_key = getattr(guest, "same_venue", None) or geometric_hosts.get(
+            guest.cid
+        )
         host = by_key.get(target_key)
         if host is None or host.cid == guest.cid:
             continue
