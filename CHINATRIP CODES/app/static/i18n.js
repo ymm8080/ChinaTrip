@@ -571,6 +571,7 @@
       "flow.rain.nightWin": "Night ",
       "flow.rain.colon": ": ",
       "flow.wx.pending": "🌤 Weather for some cities awaits the daily pipeline (ready after 08:10) · ",
+      "flow.wx.stale": "🌤 Weather data for some cities is out of date (today's pipeline did not write; fetch may have failed) · ",
       "flow.wx.sep": ", ",
       "flow.wx.live": " (live)",
       "infra.sep": "; ",
