@@ -827,6 +827,7 @@ def test_match_text_names_english_core_matches_proper_noun():
     # 老街类名字不削（削完只剩城市词 Shanghai → 任何句子都会命中）
     assert "上海老街(人民路)" not in names
 
+
 # --- 回归：下线行不得经内存 _memory 在 status 闸后复活 ----------------------
 class _PidsQuery:
     def __init__(self, rows):
