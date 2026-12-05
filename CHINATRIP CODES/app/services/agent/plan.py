@@ -3340,6 +3340,44 @@ def _norm_city(text: str) -> str:
     return found[0] if len(found) == 1 else ""
 
 
+def _sanitize_route_cities(cities: list[str]) -> list[str]:
+    """Drop malformed duplicate cities while preserving legitimate round-trips.
+
+    A valid route is either an open-jaw with all-unique cities, or a round trip
+    whose only duplicate is first==last.  A non-closure duplicate (e.g.
+    [BJ, Shanghai, Xi'an, Shanghai]) is almost always a scrambled route; prefer
+    the last occurrence so the tail destination wins over an accidental middle
+    insertion.
+    """
+    if not cities:
+        return cities
+
+    def _key(name: str) -> str:
+        k = _norm_city(name)
+        return k if k else str(name or "").strip().lower()
+
+    out: list[str] = []
+    for i, city in enumerate(cities):
+        if not str(city or "").strip():
+            continue
+        key = _key(city)
+        seen_keys = [_key(c) for c in out]
+        if key not in seen_keys:
+            out.append(city)
+            continue
+        is_round_trip_closure = (
+            len(out) > 1 and key == seen_keys[0] and i == len(cities) - 1
+        )
+        if is_round_trip_closure:
+            out.append(city)
+            continue
+        if i == len(cities) - 1:
+            out = [c for c in out if _key(c) != key]
+            out.append(city)
+        # else: skip accidental middle duplicate
+    return out
+
+
 # 新行程简报（2026-11-13「重新规划又回到上次行程」）：整句里同时有城市和
 # 天数（或起止两城）才算一趟完整行程；「加一天，去苏州玩」这种单城、没有
 # 重开语气的消息仍按改当前行程处理（避免把加一天误判成换行程）。
@@ -31528,6 +31566,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         cut_names: set[str] | None = None,
         wish_order: dict[str, int] | None = None,
     ) -> ItineraryPlan:
+        cities = _sanitize_route_cities(cities)
         cand_by_name = {c["name"]: c for c in candidates}
         ranges = _city_day_ranges(cities, days, city_days, origin_days)
         # 出发城被裁的点名必去（2026-11-17 一日游案）：不得进罗列行

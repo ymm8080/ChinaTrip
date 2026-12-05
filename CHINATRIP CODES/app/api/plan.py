@@ -337,7 +337,22 @@ class PlanStartRequest(BaseModel):
             return v
         from app.services.itinerary.models import canonical_city
 
-        return [canonical_city(c) for c in v]
+        cleaned = [canonical_city(c) for c in v if str(c or "").strip()]
+        # Drop malformed non-closure duplicates (e.g. [BJ, Shanghai, Xi'an, Shanghai]).
+        out: list[str] = []
+        for i, city in enumerate(cleaned):
+            key = str(city or "").strip().lower()
+            seen = [str(c or "").strip().lower() for c in out]
+            if key not in seen:
+                out.append(city)
+                continue
+            if len(out) > 1 and key == seen[0] and i == len(cleaned) - 1:
+                out.append(city)  # legitimate round trip closure
+                continue
+            if i == len(cleaned) - 1:
+                out = [c for c in out if str(c or "").strip().lower() != key]
+                out.append(city)
+        return out
 
     days: int | None = None
     preferences: str = ""

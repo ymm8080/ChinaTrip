@@ -28,6 +28,49 @@ from app.services.trip_orchestrator.session import PlanSession
 from app.services.web_reader import find_urls
 
 
+def _norm_city_key(name: str) -> str:
+    try:
+        from app.services.agent.plan import _norm_city  # lazy: avoid import cycle
+
+        k = _norm_city(name)
+        return k if k else str(name or "").strip().lower()
+    except Exception:
+        return str(name or "").strip().lower()
+
+
+def _sanitize_route_cities(cities: list[str]) -> list[str]:
+    """Drop malformed duplicate cities while preserving legitimate round-trips.
+
+    A valid route is either an open-jaw with all-unique cities, or a round trip
+    whose only duplicate is first==last.  A non-closure duplicate (e.g.
+    [BJ, Shanghai, Xi'an, Shanghai]) is almost always a scrambled route; prefer
+    the last occurrence so the tail destination wins over an accidental middle
+    insertion.
+    """
+    if not cities:
+        return cities
+    out: list[str] = []
+    for i, city in enumerate(cities):
+        if not str(city or "").strip():
+            continue
+        key = _norm_city_key(city)
+        seen_keys = [_norm_city_key(c) for c in out]
+        if key not in seen_keys:
+            out.append(city)
+            continue
+        is_round_trip_closure = (
+            len(out) > 1 and key == seen_keys[0] and i == len(cities) - 1
+        )
+        if is_round_trip_closure:
+            out.append(city)
+            continue
+        if i == len(cities) - 1:
+            out = [c for c in out if _norm_city_key(c) != key]
+            out.append(city)
+        # else: skip accidental middle duplicate
+    return out
+
+
 class StartNluMixin:
     # --- public API -------------------------------------------------------
 
@@ -85,7 +128,9 @@ class StartNluMixin:
             # owner_account_id 取到别的设备建的心愿行（此前 API 层在
             # 会话生成后才补 account_id，吸收早已跑完）。
             account_id=account_id,
-            cities=[_normalize_city(c) for c in cities if c and c.strip()],
+            cities=_sanitize_route_cities(
+                [_normalize_city(c) for c in cities if c and c.strip()]
+            ),
             days=days if days and days > 0 else 0,
             preferences=preferences or "",
             start_date=start_date or None,
@@ -136,7 +181,9 @@ class StartNluMixin:
                 brief_days = typed_days
         if brief_cities:
             form_cities = list(session.cities)
-            resolved = _resolve_brief_cities(brief_cities, form_cities)
+            resolved = _sanitize_route_cities(
+                _resolve_brief_cities(brief_cities, form_cities)
+            )
             if {_normalize_city(c) for c in resolved} != {
                 _normalize_city(c) for c in form_cities
             }:
@@ -147,6 +194,9 @@ class StartNluMixin:
             elif brief_days and not session.city_days:
                 # 同城但只给了整趟天数（表单没填分城天数）：文本为准
                 session.days = brief_days
+        # Defensive: keep route cities as an open-jaw or a clean round trip.
+        # Prevents scrambled sequences like [BJ, Shanghai, Xi'an, Shanghai].
+        session.cities = _sanitize_route_cities(session.cities)
         # 差异确认选边覆写（2026-11-14 用户拍板）：天数/班次号以用户在确认卡上
         # 选定的为准——在简报解析之后应用，盖过一切自动解析。
         if days_override:
