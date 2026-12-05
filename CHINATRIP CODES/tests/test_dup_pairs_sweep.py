@@ -920,3 +920,132 @@ def test_plan_site_card_group_merges_great_wall():
         ],
     )
     assert _plan_site_names_by_city(plan) == {"北京": ["慕田峪长城"]}
+
+
+# --- ⑩ 一城一个博物馆（2026-12-05 用户令「current planning 西安 should not
+#     have both 西安博物馆/陕西历史博物馆/秦始皇帝陵博物院」）：同城博物馆
+#     在确认卡候选/备选/心愿/已排四面都只留一个，跨城博物馆不互杀。--------
+
+
+def _museum_card_store():
+    class Store:
+        ROWS = [
+            {"name": n, "city": "西安", "category": c}
+            for n, c in (
+                ("秦始皇帝陵博物院", "attraction"),  # 5A 挂牌行，靠 name 尾词
+                ("陕西历史博物馆", "museum"),
+                ("西安博物院", "museum"),
+                ("陕西自然博物馆", "museum"),
+                ("大雁塔", "historic"),
+            )
+        ] + [
+            {"name": "故宫博物院", "city": "北京", "category": "museum"},
+            {"name": "中国国家博物馆", "city": "北京", "category": "museum"},
+        ]
+
+        def top_pois_in_city(self, city, limit=30, *, exclude_food=True):
+            return [dict(r) for r in self.ROWS if r["city"] == city][:limit]
+
+        def display_names_en(self, names):
+            return {}
+
+        def candidate_by_name(self, city, name):
+            return None
+
+        def match_text_names(self, city, text, *, limit=8):
+            return []
+
+        def nonactive_names(self, city):
+            return set()
+
+    return Store()
+
+
+def test_site_card_exclusive_museum_same_city_only():
+    """同城博物馆互斥；跨城不误杀；博物馆 vs 非博物馆不误杀。"""
+    from app.services.agent.plan import _site_card_exclusive
+
+    def x(a, b, ca="西安", cb="西安", cata=None, catb=None):
+        return _site_card_exclusive(a, b, city_a=ca, city_b=cb, cat_a=cata, cat_b=catb)
+
+    assert (
+        x("陕西历史博物馆", "秦始皇帝陵博物院", cata="museum", catb="attraction")
+        is True
+    )
+    assert x("陕西历史博物馆", "西安博物院", cata="museum", catb="museum") is True
+    assert x("陕西历史博物馆", "故宫博物院", cb="北京", cata="museum") is False
+    assert x("陕西历史博物馆", "大雁塔", cata="museum", catb="historic") is False
+    # 城市任一侧未知则放行（跨城 must_visit 不误杀本地候选）
+    assert x("陕西历史博物馆", "故宫博物院", cb="", cata="museum") is False
+
+
+def test_preconfirm_site_card_one_museum_per_city():
+    """生成前卡：西安四家博物馆只留首位，北京两家只留首位；非馆点照常。"""
+    from app.services.agent.plan import PlanningAgent, PlanSession
+
+    agent = PlanningAgent(None, poi_details=_museum_card_store())
+    agent._trip_items = None
+    session = PlanSession(
+        session_id="s-museum-card",
+        device_id="d",
+        cities=["西安", "北京"],
+        days=2,
+        confirm_sites=True,
+    )
+    assert agent.open_site_list_preconfirm(session) is True
+    xian_museums = {
+        "陕西历史博物馆",
+        "秦始皇帝陵博物院",
+        "西安博物院",
+        "陕西自然博物馆",
+    }
+    beijing_museums = {"故宫博物院", "中国国家博物馆"}
+    assert len([n for n in session.pending_sites if n in xian_museums]) == 1
+    assert len([n for n in session.pending_sites if n in beijing_museums]) == 1
+    assert "大雁塔" in session.pending_sites  # 非博物馆点照常可亮
+
+
+def test_site_list_alts_one_museum_per_city():
+    """备选面：已排陕历博时，其余西安博物馆/跨城故宫都不作 chip。"""
+    from app.services.agent.plan import PlanningAgent, PlanSession
+
+    agent = PlanningAgent(None, poi_details=_museum_card_store())
+    agent._trip_items = None
+    session = PlanSession(
+        session_id="s-museum-alts", device_id="d", cities=["西安"], days=1
+    )
+    assert agent._site_list_alts(session, {"西安": ["陕西历史博物馆"]}) == {
+        "西安": ["大雁塔"]
+    }
+
+
+def test_plan_site_card_group_one_museum_per_city():
+    """已排面（老会话/引擎残留）：同城三家博物馆只亮先到的那家。"""
+    from app.services.itinerary.models import DayPlan, ItineraryPlan, VisitItem
+    from app.services.trip_orchestrator.rounds import _plan_site_names_by_city
+
+    def card(name, city, category):
+        return VisitItem(
+            item_id="s-" + name,
+            name=name,
+            city=city,
+            category=category,
+            day=1,
+        )
+
+    plan = ItineraryPlan(
+        itinerary_id="it-museum-card",
+        cities=["西安"],
+        days=[
+            DayPlan(
+                day=1,
+                base_city="西安",
+                items=[
+                    card("陕西历史博物馆", "西安", "museum"),
+                    card("西安博物院", "西安", "museum"),
+                    card("秦始皇帝陵博物院", "西安", "attraction"),
+                ],
+            )
+        ],
+    )
+    assert _plan_site_names_by_city(plan) == {"西安": ["陕西历史博物馆"]}

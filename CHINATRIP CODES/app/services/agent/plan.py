@@ -3891,6 +3891,16 @@ def _same_site(a: str, b: str) -> bool:
     return len(fa) >= 4 and sorted(fa) == sorted(fb)
 
 
+def _site_card_museum(name: object, category: object = None) -> bool:
+    """确认卡候选是否博物馆（与 _museum_cand/_museum_card 同口径：品类
+    museum 或馆/院尾名）——用于「一城一个博物馆」互斥闸。注意 5A 挂牌行
+    「秦始皇帝陵博物院」品类是 attraction，只靠 name 尾词命中；「西安
+    博物院」「陕西历史博物馆」亦然。"""
+    if str(category or "").strip().lower() == "museum":
+        return True
+    return str(name or "").strip().endswith(_MUSEUM_NAME_TAILS)
+
+
 def _site_card_exclusive(
     a: str,
     b: str,
@@ -3901,14 +3911,23 @@ def _site_card_exclusive(
     cat_b: object = None,
 ) -> bool:
     """景点确认卡候选互斥判据（2026-12-05 用户令「site card 同时挂了
-    慕田峪/八达岭/长城」）：同一实体（_same_site）或同一**具名**体验组
-    （_substitute_group 同名，同城）都只留一个。卡面候选按此逐位过滤，
-    修的是生成前秒级候选卡只按精确名去重的缺口；不改 _same_site /
-    _name_dup 语义，心愿点名仍不被已排替代点冒充（站级去重照旧走
-    _substitute_dup 全通道）。只走具名组、不带泛化品类组——候选卡无坐标，
-    泛化通道缺坐标退同城判定会误伤普通同类点。"""
+    慕田峪/八达岭/长城」+「一城最多一个博物馆，西安不该同时挂陕历博/
+    西博/秦始皇帝陵博物院」）：同一实体（_same_site）、同一**具名**体验组
+    （_substitute_group 同名，同城），或**同城的两家博物馆**都只留一个。
+    卡面候选按此逐位过滤，修的是生成前秒级候选卡只按精确名去重的缺口；
+    不改 _same_site / _name_dup 语义，心愿点名仍不被已排替代点冒充（站级
+    去重照旧走 _substitute_dup 全通道）。具名组只走具名不带泛化——候选卡
+    无坐标，泛化通道缺坐标退同城判定会误伤普通同类点；博物馆闸反之**只
+    按同城判定**（不设距离闸），两侧城市都已知且相同才互斥，避免跨城
+    must_visit 的博物馆误杀本地候选。"""
     if _same_site(a, b):
         return True
+    # 一城一个博物馆（2026-12-05 用户令）：两侧都识别为博物馆且同城才互斥。
+    # 只按同城、不按距离——三家西安博物馆地理上分处碑林/小寨/临潼，距离
+    # 闸拦不住；城市任一侧未知则放行（跨城 must_visit 不误杀本地候选）。
+    if _site_card_museum(a, cat_a) and _site_card_museum(b, cat_b):
+        ca, cb = _norm_city_key(city_a), _norm_city_key(city_b)
+        return bool(ca and cb and ca == cb)
     ga, gb = _substitute_group(a, cat_a), _substitute_group(b, cat_b)
     if ga is None or ga != gb:
         return False

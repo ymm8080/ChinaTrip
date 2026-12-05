@@ -844,51 +844,80 @@ def materialize_plan(
                     else:
                         name = "🚌 去程 · 班车约%d分" % ride
                         name_en = "🚌 Outbound shuttle (~%d min)" % ride
-                    out = VisitItem(
-                        item_id="%s%s" % (OUTBOUND_CARD_PREFIX, card.item_id),
-                        name=name,
-                        name_en=name_en,
+                    # R13-#1：同一卡片仅生成一个去程班次——防止重复生成
+                    # 检查当天是否已有相同item_id的去程班次
+                    existing_outbound = None
+                    for item in items:
+                        if (
+                            getattr(item, "item_id", None)
+                            == OUTBOUND_CARD_PREFIX + card.item_id
+                            and item.category == "transfer"
+                            and "去程" in (getattr(item, "name", "") or "")
+                        ):
+                            existing_outbound = item
+                            break
+
+                    if existing_outbound is None:
+                        out = VisitItem(
+                            item_id="%s%s" % (OUTBOUND_CARD_PREFIX, card.item_id),
+                            name=name,
+                            name_en=name_en,
+                            category="transfer",
+                            city=_base_city(snapshot, day_no),
+                            day=day_no,
+                            start_time=_hhmm(int(depart)),
+                            end_time=_hhmm(int(arrive_poi)),
+                            duration_minutes=ride,
+                            synthetic=True,
+                            access_mode="access",
+                            address=gateway or None,
+                        )
+                        items.append(out)
+                        # R15：记下当天去程班次与打车分钟（晨卡离店=班次−打车同源）
+                        day_outbounds.append(
+                            (
+                                int(depart),
+                                int(getattr(card, "access_taxi_minutes", 0) or 0)
+                                or DEFAULT_GATEWAY_TAXI_MINUTES,
+                            )
+                        )
+                    # else: already has outbound leg, skip creating duplicate
+            items.append(card)
+            if leg is not None and leg.get("return_depart_min") is not None:
+                # R13-#3：同一卡片仅生成一个回城腿——防止重复生成
+                # 检查当天是否已有相同item_id的回城腿
+                existing_return = None
+                for item in items:
+                    if (
+                        getattr(item, "item_id", None)
+                        == RETURN_CARD_PREFIX + card.item_id
+                        and item.category == "transfer"
+                        and "回城" in (getattr(item, "name", "") or "")
+                    ):
+                        existing_return = item
+                        break
+
+                if existing_return is None:
+                    arrive_city = leg.get("arrive_city_min")
+                    ret = VisitItem(
+                        item_id="%s%s" % (RETURN_CARD_PREFIX, card.item_id),
+                        name="回城",
+                        name_en="Return to city",
                         category="transfer",
                         city=_base_city(snapshot, day_no),
                         day=day_no,
-                        start_time=_hhmm(int(depart)),
-                        end_time=_hhmm(int(arrive_poi)),
-                        duration_minutes=ride,
+                        start_time=_hhmm(int(leg["return_depart_min"])),
+                        end_time=(
+                            _hhmm(int(arrive_city)) if arrive_city is not None else None
+                        ),
+                        duration_minutes=(
+                            int(arrive_city) - int(leg["return_depart_min"])
+                            if arrive_city is not None
+                            else None
+                        ),
                         synthetic=True,
-                        access_mode="access",
-                        address=gateway or None,
                     )
-                    items.append(out)
-                    # R15：记下当天去程班次与打车分钟（晨卡离店=班次−打车同源）
-                    day_outbounds.append(
-                        (
-                            int(depart),
-                            int(getattr(card, "access_taxi_minutes", 0) or 0)
-                            or DEFAULT_GATEWAY_TAXI_MINUTES,
-                        )
-                    )
-            items.append(card)
-            if leg is not None and leg.get("return_depart_min") is not None:
-                arrive_city = leg.get("arrive_city_min")
-                ret = VisitItem(
-                    item_id="%s%s" % (RETURN_CARD_PREFIX, card.item_id),
-                    name="回城",
-                    name_en="Return to city",
-                    category="transfer",
-                    city=_base_city(snapshot, day_no),
-                    day=day_no,
-                    start_time=_hhmm(int(leg["return_depart_min"])),
-                    end_time=(
-                        _hhmm(int(arrive_city)) if arrive_city is not None else None
-                    ),
-                    duration_minutes=(
-                        int(arrive_city) - int(leg["return_depart_min"])
-                        if arrive_city is not None
-                        else None
-                    ),
-                    synthetic=True,
-                )
-                items.append(ret)
+                    items.append(ret)
         # R13o⑤⑥（R13n 审计）：C-13 酒店锚物化——求解器每天早就算好
         # morning/night 酒店窗（c09 hotel_vars），extract_hotel_anchors 已
         # 带出 solution.hotel_anchors，materialize 此前直接丢弃=引擎计划

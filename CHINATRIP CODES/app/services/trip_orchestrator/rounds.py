@@ -399,7 +399,13 @@ class RoundsMixin:
                 if any(name == n for n, _ in [*head, *rest]):
                     continue
                 if any(
-                    _site_card_exclusive(name, b, city_a=key, cat_a=category)
+                    _site_card_exclusive(
+                        name,
+                        b,
+                        city_a=key,
+                        city_b=session.site_cities.get(b),
+                        cat_a=category,
+                    )
                     for b in blocked_named
                     if b
                 ):
@@ -527,6 +533,10 @@ class RoundsMixin:
             *(session.avoid_sites or []),
             *(extra_blocked or []),
         ]
+        # 博物馆同城闸需要 blocked 侧城市：已排点来自 groups，其余查 site_cities。
+        city_of_blocked = {
+            n: _canonical_city(c) for c, names in groups.items() for n in names
+        }
 
         planned_cities = {_canonical_city(c) for c in groups}
         out: dict[str, list[str]] = {}
@@ -548,7 +558,13 @@ class RoundsMixin:
                 if any(name == n for n, _ in [*head, *rest]):
                     continue
                 if any(
-                    _site_card_exclusive(name, b, city_a=key, cat_a=category)
+                    _site_card_exclusive(
+                        name,
+                        b,
+                        city_a=key,
+                        city_b=city_of_blocked.get(b) or session.site_cities.get(b),
+                        cat_a=category,
+                    )
                     for b in blocked
                     if b
                 ):
@@ -633,7 +649,12 @@ class RoundsMixin:
             ):
                 continue
             if any(
-                _site_card_exclusive(name, a, city_a=city)
+                _site_card_exclusive(
+                    name,
+                    a,
+                    city_a=city,
+                    city_b=session.site_cities.get(a),
+                )
                 for a in (session.avoid_sites or [])
                 if a
             ):

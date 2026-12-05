@@ -498,11 +498,23 @@ async def list_itineraries(
     account: str | None = Depends(_account_from_auth),
 ) -> list[dict]:
     device = _require_device(x_device_id)
-    records = (
-        store.list_by_account(account)
-        if account is not None
-        else store.list_by_owner(device)
-    )
+    if account is None:
+        records = store.list_by_owner(device)
+    else:
+        # 登录后「我的行程」= 账号名下 + 本设备名下（去重）。此前登录态只走
+        # list_by_account：登录前在这台设备建、但没被认领的行程，以及登录后
+        # 未带 token 保存的行程，都会从行程页消失——而按 id 直接 GET/PUT 又
+        # 因 _owned_record 的设备分支放行，出现「列表没有、链接能开」的怪象。
+        # 与行程中心 list_groups 的「本设备 + 本账号都算我的」同口径。
+        by_id: dict[str, ItineraryRecord] = {}
+        for record in store.list_by_owner(device):
+            # 共用设备上别人账号名下的行程不算「我的」；未认领的设备行程
+            # 没有账号归属，仍按设备口径保留。
+            if record.owner_account_id in (None, account):
+                by_id[record.itinerary_id] = record
+        for record in store.list_by_account(account):
+            by_id[record.itinerary_id] = record
+        records = list(by_id.values())
     # 行程页按时间倒序（新的在前）：store 恢复后是 DB 行序/插入序，不保证
     # 时间序；_summary 已把旧记录回退到创建时间，None（无任何时间戳）垫底。
     summaries = [_summary(r) for r in records]
