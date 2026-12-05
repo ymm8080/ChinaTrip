@@ -5432,7 +5432,9 @@ def _geo_sequence_plan(plan: ItineraryPlan) -> list[str]:
         changed.append((idx, day, day.model_copy(deep=True), moved, names))
     if not changed:
         return notes
-    _fallback_sequence_times(plan, keep_list_order=True)
+    # 保留 _geo_reorder_day 产生的地理重序顺序不被 _fallback_sequence_times 重排
+    #（2026-12-05 用户「同日游玩顺序要跟地理就近」：交付前地理自愈需保持地理邻近性）
+    # 直接使用重序后的项已有 start_time，无需再次兜底排期
     for idx, day, snap, moved, names in changed:
         landed = True
         for it in day.items:
@@ -5658,6 +5660,10 @@ def _category_search_keyword(name: str) -> str | None:
 # 问答题面的风格选项词与「无特别要求」类元话语：整串没有任何具体地点/
 # 活动要求——既不是心愿（建行会变无坐标占位卡），也映射不出品类动作。
 PREFERENCE_STYLE_OPTIONS: tuple[str, ...] = (
+    # 2026-12-05 补「博物馆人文」：偏好问答的选项词漏在闸外，用户说
+    # 「我想去博物馆人文」会被当具体愿望进 wish_sources，保存行程时
+    # 再建同名心愿行（10-25 线上残留行的同一类事故）。
+    "博物馆人文",
     "自然风光",
     "美食街区",
     "亲子休闲",
@@ -14528,9 +14534,20 @@ def _retime_meal_placeholders(
                 continue
             current_end = _item_end_minutes(meal)
             current_start = _minutes_of(meal.start_time) if meal.start_time else None
+            # R-餐窗守门（2026-12-05 用户实报 it-9c877062459e）：占位餐卡
+            # 原样放行前必须先确认它落在自己的餐窗 [lo, hi]（午 11:30–12:30、
+            # 晚 18:00–19:30）。旧口径只要不与阻挡窗相撞就 continue——导入/
+            # 求解器/编辑漂进来的 9:30 午餐、16:15 晚饭因此在默认档被景点
+            # 占住、回正失败时被原样交付（ meal_slot 还按小时标成
+            # breakfast/tea，与卡面「午餐/晚饭」自相矛盾）。窗外一律走下方
+            # 重排；窗内且不撞阻挡才保留原时刻。
+            in_window = (
+                current_start is not None and lo <= current_start <= hi
+            )
             if (
                 current_start is not None
                 and current_end is not None
+                and in_window
                 and not any(
                     current_start < fe and current_end > fs for fs, fe in meal_blockers
                 )
@@ -15223,6 +15240,23 @@ def _make_room_for_meal(day: DayPlan, item: VisitItem, start: int, dur: int) -> 
         if is_hotel_night(o) and getattr(o, "start_time", None) is not None
     ]
     night_bound = min(night_starts) if night_starts else None
+    # 2026-12-05 it-9c877062459e Day5 铁律1：餐卡也是硬边界——本函数把
+    # 午/晚占位卡整族排除在让位链外（见下方 timed），顺延链因此看不见
+    # 已经排好的另一张餐卡，把 12:23 的钟楼推到 13:00-14:30 正压 14:00
+    # 的晚饭卡。补一张餐卡时顺延的观光件不得再压进同日其它餐卡的窗口；
+    # 逐窗比较（而非取最早开席点，否则排晚饭时 12:00 的午饭会误挡一切）。
+    # 压窗即整条让位失败，由 _place_meal_card 另择槽位（不造铁律1 重叠）。
+    meal_windows: list[tuple[int, int]] = []
+    for o in day.items:
+        if o is item or not isinstance(o, VisitItem):
+            continue
+        if (o.category or "") != "food" or getattr(o, "start_time", None) is None:
+            continue
+        fs = _minutes_of(o.start_time)
+        fe = _item_end_minutes(o)
+        if fe is None:
+            fe = fs + int(getattr(o, "duration_minutes", None) or 60)
+        meal_windows.append((fs, fe))
     timed = [
         other
         for other in day.items
@@ -15260,6 +15294,10 @@ def _make_room_for_meal(day: DayPlan, item: VisitItem, start: int, dur: int) -> 
         new_dur = max(30, e - s)
         new_end = new_start + new_dur
         if new_end > day_end or (night_bound is not None and new_end > night_bound):
+            return False
+        # 餐卡硬边界：顺延后的观光件不得压进同日另一张餐卡的窗口，否则
+        # 补一张餐卡就造出铁律1 的双订重叠（it-9c877062459e Day5 实锤）。
+        if any(new_start < fe and new_end > fs for fs, fe in meal_windows):
             return False
         if not _fits_hours_window(_hours_from_visit(other), new_start, new_dur):
             return False

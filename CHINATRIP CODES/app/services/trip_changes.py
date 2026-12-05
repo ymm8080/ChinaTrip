@@ -30,6 +30,47 @@ def _t(value) -> str | None:
     return value.strftime("%H:%M") if hasattr(value, "strftime") else str(value)
 
 
+def meal_slot_for_detail(item) -> str | None:
+    """明细表 meal_slot 口径（R-餐卡身份优先，2026-12-05）：
+
+    餐卡的槽位是身份、不是时钟——meal-lunch-N / food-lunch-ph* /
+    名为「午餐」的卡，即使被导入或编辑漂到 9:30，仍标 lunch；晚饭卡
+    同理标 dinner（不得按小时标成 breakfast/tea，与卡面自相矛盾）。
+    只有没有身份的普通餐厅卡才按开席时刻兜底归槽。
+    """
+    category = getattr(item, "category", None)
+    start_t = getattr(item, "start_time", None)
+    if category != "food" or start_t is None:
+        return None
+    from app.services.restaurants import (
+        DINNER_PLACEHOLDER_ID_PREFIX,
+        ENGINE_DINNER_PLACEHOLDER_ID_PREFIX,
+        ENGINE_LUNCH_PLACEHOLDER_ID_PREFIX,
+        LUNCH_PLACEHOLDER_ID_PREFIX,
+    )
+
+    iid = str(getattr(item, "item_id", "") or "")
+    name = str(getattr(item, "name", "") or "")
+    if iid.startswith(
+        (LUNCH_PLACEHOLDER_ID_PREFIX, ENGINE_LUNCH_PLACEHOLDER_ID_PREFIX)
+    ) or name in ("午餐", "Lunch", "午饭（自由安排）"):
+        return "lunch"
+    if iid.startswith(
+        (DINNER_PLACEHOLDER_ID_PREFIX, ENGINE_DINNER_PLACEHOLDER_ID_PREFIX)
+    ) or name in ("晚饭", "Dinner", "晚饭（自由安排）"):
+        return "dinner"
+    hour = start_t.hour
+    return (
+        "breakfast"
+        if hour < 11
+        else "lunch"
+        if hour < 14
+        else "tea"
+        if hour < 17
+        else "dinner"
+    )
+
+
 def rewrite_trip_detail(
     session, uid, plan, *, owner_account_id: str | None = None
 ) -> None:
@@ -71,19 +112,7 @@ def rewrite_trip_detail(
             kind = "transfer" if from_city else (category or "visit")
             # 2026-11-13（用户：VisitItem/酒店/交通/餐卡都要在详情表里）：
             # 各类实体自己的业务字段
-            start_t = getattr(item, "start_time", None)
-            meal_slot = None
-            if category == "food" and start_t is not None:
-                hour = start_t.hour
-                meal_slot = (
-                    "breakfast"
-                    if hour < 11
-                    else "lunch"
-                    if hour < 14
-                    else "tea"
-                    if hour < 17
-                    else "dinner"
-                )
+            meal_slot = meal_slot_for_detail(item)
             is_placeholder = bool(getattr(item, "soft_pin", False)) or (
                 category == "food" and not getattr(item, "poi_id", None)
             )

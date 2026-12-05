@@ -1659,14 +1659,24 @@ function wxRainBar(span, cast) {
 }
 // 开站新鲜度巡检（2026-10-28 定稿：纯读表，后端从不出网）——行程城市逐城
 // 回报表内数据状态；全部有数据就静默（新鲜度由每日管线 08:10 全量保证），
-// 有城市还没有表数据（新城市等下一班管线）才轻提示一次
+// 有城市还没有表数据（新城市等下一班管线）才轻提示一次。
+// 2026-12-05：有数据但 fetched_at 不是今天（fresh=false）也要提示——旧 WSL
+// 库抢占 5432 时 has_data=true 却停在 10-29，前端按日期匹配不到就静默留白，
+// 用户以为没天气功能。宁可多一句「数据过期」，不再无声失败。
 async function wxSync() {
   try {
     const res = await api("/api/weather/sync", { cities: [] }, "POST");
-    const missing = (res.cities || []).filter(c => !c.has_data).map(c => c.city);
-    if (!missing.length) return;
-    toast(I18N.tf("flow.wx.pending", "🌤 部分城市天气等每日管线生成（08:10 后自动补齐）· ")
-      + missing.map(c => I18N.city(c)).join(I18N.tf("flow.wx.sep", "、")));
+    const cities = res.cities || [];
+    const missing = cities.filter(c => !c.has_data).map(c => c.city);
+    const stale = cities.filter(c => c.has_data && !c.fresh).map(c => c.city);
+    if (missing.length) {
+      toast(I18N.tf("flow.wx.pending", "🌤 部分城市天气等每日管线生成（08:10 后自动补齐）· ")
+        + missing.map(c => I18N.city(c)).join(I18N.tf("flow.wx.sep", "、")));
+    }
+    if (stale.length) {
+      toast(I18N.tf("flow.wx.stale", "🌤 部分城市天气数据已过期（今日管线未写入，可能抓取失败）· ")
+        + stale.map(c => I18N.city(c)).join(I18N.tf("flow.wx.sep", "、")));
+    }
   } catch (err) { /* 巡检失败不影响首开 */ }
 }
 
@@ -2533,7 +2543,11 @@ function planCard(plan) {
         // 订完把确认邮件转给我们，行程会自动更新。」卡底指路行——文案挪到预订页 🏨 分区
         // （bk.hotel.note 常驻提示）；酒店名链接（data-action=hotelbook）仍是入口。
         // 回城段独立成卡后，景区卡只留一行提示（2026-11-16 用户拍板「回程卡应该是独立卡」）
-        if (it.return_hint) blk.appendChild(el('<div class="muted" style="margin:0 2px 6px ' + ind + '">' + esc(it.return_hint) + "</div>"));
+        // 只有当日无 independent access-return-* 卡时，才显示景区卡 return_hint
+        const hasReturnCardInDay = (d.items || []).some(function (x) {
+          return String((x && x.item_id) || "").startsWith("access-return-");
+        });
+        if (it.return_hint && !hasReturnCardInDay) blk.appendChild(el('<div class="muted" style="margin:0 2px 6px ' + ind + '">' + esc(it.return_hint) + "</div>"));
         // 2026-12-04 用户令：酒店信息缺失的上限腿（next_leg_hotel_missing，公里数
         // 未知）也要出统一腿行——「最多约 1 小时（酒店信息缺失，按上限估算）」。
         const hasKm = typeof it.distance_to_next_km === "number" || !!it.next_leg_hotel_missing;
@@ -2572,7 +2586,7 @@ function planCard(plan) {
           }
           return false;
         })();
-        if (hasKm && !isBridgeCard && !isTaxiCard && !bridgeFollows && !trivialLeg(it)) {
+        if (hasKm && !isBridgeCard && !isTaxiCard && !bridgeFollows && !trivialLeg(it) && !hasReturnCardInDay) {
           const rowParts = legRowParts(it, d.items, idx);
           // R39b：与站点卡同一 .row 栅格——隐藏把手占位对齐时间列（R41c：按钮已下线，行内只留时刻与文字）。
           // R39d：下一站若嵌在卡内（午饭 12:00 落在 13:32 收尾的游览里），出发

@@ -152,6 +152,9 @@ class PlanSession(BaseModel):
     # 天气/地理重排」）：keep=site_days 天钉喂引擎（C-25）与 legacy（forced_days）；
     # replan=两边都不吃 site_days；None=旧口径（legacy 吃、引擎不吃）。
     sequence_choice: str | None = None
+    # 2026-12-05 用户手排锁：move/retime 落标后不再被交付前地理自愈重排
+    # （_user_order_locked 读此字段；模型缺省 False = 旧会话零行为变化）。
+    order_locked: bool = False
     # R25d both：同一贴文另存一份「引擎自排版」行程的会话号（用户一键查看/对比）
     alt_session_id: str | None = None
     # R28：双趋切换——引擎版会话标 alt_role="engine"，

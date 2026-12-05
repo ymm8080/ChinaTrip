@@ -18,6 +18,11 @@ rem shutdown in PG log). A live wsl.exe sleep holds it for the whole run.
 start "wx-keepalive" /min cmd /c "wsl.exe -d Ubuntu -e sleep 420"
 echo [%date% %time%] === weather fetch start === >> "%LOG%"
 call "%~dp0db_up.cmd"
+rem 2026-12-05: db_up 返回非 0 = 指纹判定旧库/不可达，绝不能继续抓写错库
+if errorlevel 1 (
+  echo [%date% %time%] ABORT weather fetch: db_up fingerprint failed (rc=%errorlevel%) >> "%LOG%"
+  exit /b 2
+)
 "%PY%" -m app.jobs.fetch_weather >> "%LOG%" 2>&1
 rem 2026-10-30: echo resets errorlevel, so schtasks showed Result=0 even on
 rem job failure (10-30 08:10 died on AMAP_API_KEY empty but looked green).

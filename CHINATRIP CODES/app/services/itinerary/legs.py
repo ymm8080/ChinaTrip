@@ -206,7 +206,7 @@ def resolve_meal_anchors(plan: ItineraryPlan) -> ItineraryPlan:
             )
             if (
                 str(item.item_id or "").startswith("food-lunch-ph")
-                and (anchor is None and prev_loc is None or remote_next)
+                and (anchor is None and prev_loc is None or remote_next) and prev_loc is None
                 and next_loc is not None
                 and item.start_time is not None
                 and next_loc.start_time is not None

@@ -1,14 +1,21 @@
 # -*- coding: utf-8 -*-
-"""地理不变式（聚族→定天→日内）2026-11-16：去重/簇日/族亲和/晨卡下限。"""
+"""地理不变式（聚族→定天→日内）2026-11-16：去重/簇日/族亲和/晨卡下限。
 
+去重/簇日/族亲和/晨卡下限的地理不变式测试。
+2026-12-05：交付前日内地理排序自愈（交付前地理自愈闸），
+用户顺序权威（keep/both/order_locked）豁免口径。
+"""
 from __future__ import annotations
 
 from datetime import time
+from types import SimpleNamespace
 
 from app.services.agent.plan import (
     _apply_geo_invariants,
     _dedupe_visit_keepers,
     _fill_leftover_with_diverse_sights,
+    _geo_sequence_plan,
+    _user_order_locked,
 )
 from app.services.itinerary.models import (
     DayPlan,
@@ -141,3 +148,140 @@ def test_fill_skips_same_place_core_duplicate():
         )
     ]
     assert _fill_leftover_with_diverse_sights(plan, bench=bench) == []
+
+
+# --- 2026-12-05 用户「同日游玩顺序要跟地理就近」：交付前日内地理排序自愈 -------
+
+
+def _d9_items() -> list[object]:
+    """上海南京东路案（2026-12-05 实录）：酒店 → 豫园 → 武康 → 南京东 → 新天地
+    → 酒店夜，用户要「南京东路挨着酒店/晚饭锚」。
+    """
+    return [
+        VisitItem(
+            item_id="hotel-morning-d9",
+            name="Hotel Morning",
+            city="上海",
+            day=9,
+            category="hotel",
+            duration_minutes=30,
+            start_time=time(8, 30),
+            end_time=time(9, 0),
+            anchor_location=GeoPoint(lon=121.4737, lat=31.2304),
+            soft_pin=True,
+        ),
+        VisitItem(
+            item_id="v25",
+            name="Yu Garden",
+            city="上海",
+            day=9,
+            category="park",
+            duration_minutes=120,
+            must=True,
+            best_visit_time="afternoon",
+            start_time=time(9, 30),
+            end_time=time(11, 30),
+            location=GeoPoint(lon=121.4913, lat=31.2271),
+        ),
+        VisitItem(
+            item_id="v26",
+            name="Wukong Road",
+            city="上海",
+            day=9,
+            category="attraction",
+            duration_minutes=90,
+            must=True,
+            best_visit_time="any",
+            start_time=time(12, 9),
+            end_time=time(13, 39),
+            location=GeoPoint(lon=121.451, lat=31.2117),
+        ),
+        VisitItem(
+            item_id="v27",
+            name="Nanjing Road Pedestrian Street",
+            city="上海",
+            day=9,
+            category="attraction",
+            duration_minutes=90,
+            must=True,
+            best_visit_time="any",
+            start_time=time(14, 18),
+            end_time=time(15, 48),
+            location=GeoPoint(lon=121.4823, lat=31.2367),
+        ),
+        VisitItem(
+            item_id="v28",
+            name="Xintiandi",
+            city="上海",
+            day=9,
+            category="historic",
+            duration_minutes=75,
+            must=True,
+            best_visit_time="any",
+            start_time=time(16, 21),
+            end_time=time(17, 36),
+            location=GeoPoint(lon=121.4806, lat=31.2238),
+        ),
+        VisitItem(
+            item_id="hotel-night-d9",
+            name="Hotel Night",
+            city="上海",
+            day=9,
+            category="hotel",
+            duration_minutes=12,
+            start_time=time(21, 18),
+            end_time=time(21, 30),
+            soft_pin=True,
+        ),
+    ]
+
+
+def _d9_plan() -> ItineraryPlan:
+    items = _d9_items()
+    return ItineraryPlan(
+        itinerary_id="it-fc76fdeb4b1c",
+        cities=["上海"],
+        days=[DayPlan(day=9, base_city="上海", items=items)],
+    )
+
+
+def test_geo_sequence_orders_sights_near_hotel_chain():
+    """交付边界日内地理排序：同日游玩顺序跟地理就近，南京东路挨着酒店晨锚。"""
+    plan = _d9_plan()
+    notes = _geo_sequence_plan(plan)
+    names = [
+        i.name
+        for i in plan.days[0].items
+        if isinstance(i, VisitItem) and str(i.category or "") not in ("food", "hotel")
+    ]
+    assert names, "日内重排后至少留下一条观光件"
+    # 南京东路应当位于链的最前方（挨着酒店晨锚）
+    assert names[0] == "Nanjing Road Pedestrian Street", (
+        f"首位应是南京东路步行街，实际是 {names[0]}"
+    )
+
+
+def test_geo_sequence_is_idempotent():
+    """幂等：重跑同一天零改动，不得再排回非地理序。"""
+    plan = _d9_plan()
+    _geo_sequence_plan(plan)
+    first = [
+        (i.item_id, str(i.start_time) if i.start_time else None)
+        for i in plan.days[0].items
+        if isinstance(i, VisitItem)
+    ]
+    notes = _geo_sequence_plan(plan)
+    second = [
+        (i.item_id, str(i.start_time) if i.start_time else None)
+        for i in plan.days[0].items
+        if isinstance(i, VisitItem)
+    ]
+    assert first == second
+    assert notes == []
+
+
+def test_geo_sequence_respects_user_order_lock():
+    """用户手排落锚（拖拽/改时进场锁）豁免交付前地理自愈。"""
+    assert _user_order_locked(SimpleNamespace(order_locked=True))
+    assert _user_order_locked(SimpleNamespace(order_locked=False, sequence_choice="keep"))
+    assert not _user_order_locked(SimpleNamespace(order_locked=False, sequence_choice=None))
