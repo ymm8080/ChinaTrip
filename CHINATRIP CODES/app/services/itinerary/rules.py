@@ -980,12 +980,19 @@ def _check_pace(
             )
         )
     # effective sightseeing ratio: Σ visit duration / day time span.
+    #
+    # 跨城日豁免（2026-12-05）：当天有城际 TransferItem（到达/出发日）时，
+    # 日窗被航班/高铁和两端 90 分钟缓冲吃掉，用整天跨度算「有效游览占比」
+    # 必然误报（it-665d00e2bea1 Day4 落地 12:00、Day7 落地 12:00 两例——
+    # 用户看着「占比 26%/23%」却无法再塞点）。节奏量化只约束真正的市内
+    # 游览日；跨城日的容量由 rule 4/5 的衔接缓冲与生成端容量模型负责。
     timed = [
         i
         for i in day_items
         if i.start_time is not None and _eff_end_minutes(i) is not None
     ]
-    if timed:
+    has_intercity_transfer = any(isinstance(i, TransferItem) for i in day_items)
+    if timed and not has_intercity_transfer:
         span = max(_eff_end_minutes(i) for i in timed) - min(
             _minutes(i.start_time) for i in timed
         )

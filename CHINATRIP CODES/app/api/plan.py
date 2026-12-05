@@ -3045,10 +3045,15 @@ def _sweep_orphan_render_cards(plan):
         drop_orphan_render_cards,
     )
 
-    site_ids = {i.item_id for d in plan.days for i in d.items if i.item_id}
+    site_day = {
+        i.item_id: d.day
+        for d in plan.days
+        for i in d.items
+        if i.item_id and _render_card_owner_id(i.item_id) is None
+    }
     if not any(
         (owner := _render_card_owner_id(i.item_id)) is not None
-        and owner not in site_ids
+        and (owner not in site_day or site_day[owner] != d.day)
         for d in plan.days
         for i in d.items
     ):
@@ -3090,6 +3095,88 @@ def _dedupe_plan_assumptions(plan):
     return plan.model_copy(update={"assumptions": deduped})
 
 
+def _anchor_nested_food_cards(plan) -> None:
+    """把完全嵌在景点窗内的自由餐卡锚到宿主坐标（rule 1 同址豁免）。
+
+    2026-12-05 it-665d00e2bea1 出站副本实录：长安十二时辰（主题街区）
+    18:05-21:05 内嵌 19:05 晚饭，heal_free_meal_cards 只给了时刻没给锚点，
+    validator 按「双订」报 rule 1。街区时间包含餐厅时间是既定口径
+    （fusion_food_nested），出站副本补锚即可，不挪时刻、不拆嵌套。
+    """
+    for day in getattr(plan, "days", ()) or ():
+        timed = [
+            i
+            for i in day.items
+            if isinstance(i, VisitItem) and i.start_time and i.end_time
+        ]
+        hosts = [
+            i
+            for i in timed
+            if (i.category or "") not in ("food", "hotel", "transfer", "transport")
+            and i.location is not None
+        ]
+        for meal in timed:
+            if (meal.category or "") != "food":
+                continue
+            fs = meal.start_time.hour * 60 + meal.start_time.minute
+            fe = meal.end_time.hour * 60 + meal.end_time.minute
+            if fe < fs:
+                continue
+            for host in hosts:
+                hs = host.start_time.hour * 60 + host.start_time.minute
+                he = host.end_time.hour * 60 + host.end_time.minute
+                if hs <= fs and fe <= he:
+                    meal.anchor_location = host.location.model_copy()
+                    meal.anchor_from_prev = True
+                    break
+
+
+def _settle_response_timeline(plan) -> None:
+    """出站副本时间线收口：消除非嵌套卡的时间重叠（rule 1）。
+
+    只跑在响应副本上，兜住自由餐填充/回城卡/桥卡重挂后的时序漂移。钉住卡
+    不动；同址嵌套餐（街区里的餐厅）不拆。引擎/会话本体不受影响。
+    """
+    from app.services.itinerary.solver import fusion_food_nested
+
+    for day in getattr(plan, "days", ()) or ():
+        for _ in range(20):
+            timed = sorted(
+                (
+                    i
+                    for i in day.items
+                    if isinstance(i, VisitItem) and i.start_time and i.end_time
+                ),
+                key=lambda i: (
+                    i.start_time.hour * 60 + i.start_time.minute,
+                    i.end_time.hour * 60 + i.end_time.minute,
+                ),
+            )
+            changed = False
+            for prev, cur in zip(timed, timed[1:]):
+                ps = prev.start_time.hour * 60 + prev.start_time.minute
+                pe = prev.end_time.hour * 60 + prev.end_time.minute
+                cs = cur.start_time.hour * 60 + cur.start_time.minute
+                ce = cur.end_time.hour * 60 + cur.end_time.minute
+                ce_eff = ce + 24 * 60 if ce < cs else ce
+                if pe <= cs or cur.pinned:
+                    continue
+                if fusion_food_nested(prev, cur, (ps, pe), (cs, ce)):
+                    continue
+                dur = ce_eff - cs
+                new_start = pe
+                if new_start >= 24 * 60:
+                    continue
+                cur.start_time = time(new_start // 60, new_start % 60)
+                new_end = new_start + dur
+                cur.end_time = time((new_end // 60) % 24, new_end % 60)
+                cur.duration_minutes = dur
+                changed = True
+                break
+            if not changed:
+                break
+
+
 def _with_free_meal_fill(plan, session):
     """R41h-b：出站计划统一过一遍「自由餐卡 → 就近真餐厅」填充。
 
@@ -3114,6 +3201,9 @@ def _with_free_meal_fill(plan, session):
             _SN(plan=_resp, session_id=getattr(session, "session_id", "?")),
             retime=not _keep_seq,
         )
+        # 街区宿主窗内的自由餐卡补锚（rule 1 同址嵌套豁免），再收口时间线。
+        _anchor_nested_food_cards(_resp)
+        _settle_response_timeline(_resp)
         # 2026-12-05 用户实报 Day2「transportation leg time is not calculated
         # for next site start time」的存量面兜底：老版本 heal 把占位餐卡换成
         # 真店后已落库，出站不再经过 filled 分支——这里对出站副本统一再收口
@@ -3160,6 +3250,17 @@ def _with_free_meal_fill(plan, session):
         reconcile_return_projection(_resp_final)
     except Exception:
         logger.warning("plan: return projection reconcile failed", exc_info=True)
+    # R12 桥卡必须在自由餐卡填充/顺延**之后**重挂（幂等先清后挂）：餐卡会
+    # 占用/移动时间线，按旧形状算出的桥卡会与午晚餐厅卡重叠（it-665d00e2bea1
+    # 出站副本实录：午餐 12:45-13:15 与同窗 leg-bridge 双卡）。重挂后桥卡
+    # 永远只填最终形状的真空档。
+    _settle_response_timeline(_resp_final)
+    try:
+        from app.services.trip_solver.assembly.bridges import attach_gap_bridges
+
+        _resp_final = attach_gap_bridges(_resp_final)
+    except Exception:
+        logger.warning("plan: response gap bridges reattach failed", exc_info=True)
     return _resp_final
 
 
@@ -3898,7 +3999,11 @@ def _plan_turn_body(
         # 清零（scrub 收在 _with_free_meal_fill 内、出站副本交付前）——
         # 所有出站口单点覆盖，fast_turn（alternatives=False）同样生效。
         body["plan"] = _with_free_meal_fill(_resp_plan, session)
-        body["violations"] = current_violations(session)
+        # 校验口径 = 用户实际看到的出站盘（含自由餐推荐/桥卡重挂后的最终
+        # 形状），不再只校验 session.plan：旧口径会漏掉出站副本里餐卡/桥卡
+        # 的重叠，也会把只在内存里临时补卡的 session 报错带出去
+        # （it-665d00e2bea1：正文有 food-dinner-ph-d6 重叠，库里却没有这张卡）。
+        body["violations"] = validate_plan(body["plan"], poi_hours=[]).violations
     if change is not None:
         body["change"] = change
     return body

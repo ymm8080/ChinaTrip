@@ -155,13 +155,24 @@ def drop_orphan_render_cards(plan: ItineraryPlan) -> int:
     只清渲染件不动真站点；返回移除张数。"""
     if plan is None:
         return 0
-    site_ids = {i.item_id for d in plan.days for i in d.items if i.item_id}
+    # 宿主站点所在的天。接驳/打车卡必须与自己宿主同天（2026-12-05
+    # it-665d00e2bea1 实录：上海 Day7 的 access-out-v7 被挪到北京 Day3，
+    # 卡名写着前门发车中心却挂在「第3天·北京」——旧闸只看宿主是否还在
+    # 盘面（在），看不见跨天漂移）。渲染件按天归属，跨天即孤儿。
+    site_day = {
+        i.item_id: d.day
+        for d in plan.days
+        for i in d.items
+        if i.item_id and _render_card_owner_id(i.item_id) is None
+    }
     dropped = 0
     for day in plan.days:
         keep = []
         for i in day.items:
             owner = _render_card_owner_id(i.item_id)
-            if owner is not None and owner not in site_ids:
+            if owner is not None and (
+                owner not in site_day or site_day[owner] != day.day
+            ):
                 dropped += 1
                 continue
             keep.append(i)

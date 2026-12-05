@@ -101,6 +101,35 @@ def test_drop_orphan_keeps_cards_with_live_owner():
     assert drop_orphan_render_cards(plan) == 0
 
 
+def test_drop_orphan_render_card_on_wrong_day():
+    """宿主还在盘面、但接驳卡漂到别的天：按孤儿清掉。
+
+    2026-12-05 it-665d00e2bea1 实录：上海 Day7 的 access-out-v7 落到北京
+    Day3，旧闸只看宿主是否还在（在），跨天漂移漏检。
+    """
+    day1 = DayPlan(
+        day=1,
+        base_city="北京",
+        items=[
+            _visit("access-out-v7", "🚌 去程", start="09:00", minutes=110),
+            _visit("v2", "钟鼓楼", start="10:30", minutes=90),
+        ],
+    )
+    day2 = DayPlan(
+        day=2,
+        base_city="上海",
+        items=[_visit("v7", "外滩", start="09:00", minutes=90)],
+    )
+    plan = ItineraryPlan(
+        itinerary_id="it-test-r93-crossday",
+        cities=["北京", "上海"],
+        days=[day1, day2],
+    )
+    assert drop_orphan_render_cards(plan) == 1
+    assert "access-out-v7" not in [i.item_id for i in day1.items]
+    assert "v7" in [i.item_id for i in day2.items]
+
+
 # ------------------------------------------------- 纯打车回程不重复尾段
 
 
