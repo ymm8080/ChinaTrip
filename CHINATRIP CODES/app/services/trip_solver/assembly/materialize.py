@@ -27,6 +27,7 @@ from ...itinerary.models import (
 )
 from ...itinerary.rules import SHUTTLE_BOARD_BUFFER_MINUTES, TAXI_HAIL_MINUTES
 from ...itinerary.stay_city import apply_stay_cities
+from ...lang_ctx import L
 from ..model.c05_c08 import DEFAULT_GATEWAY_TAXI_MINUTES
 from ..snapshot import snapshot_hash
 
@@ -45,10 +46,103 @@ def _hhmm(minutes: int) -> time:
     return time(minutes // 60 % 24, minutes % 60)
 
 
+def _even_split_windows(cities: list[str], days: int) -> dict[str, tuple[int, int]]:
+    """legacy `_city_day_ranges` 的均分口径（city_days/origin_days 双缺省时）。
+
+    C-17 `city_day_windows` 在无显式分城天数时只给非末位目的地各 1 天（窗仅
+    作约束用），与出行的实际日窗（legacy 均分）不同；派生卡城标必须跟盘面
+    的实际日窗走，所以这里镜像 legacy 均分：开放行程目的地均分、余数给后面
+    的城；闭合行程尾城只作返程标记、末位真实目的地吃满到 days。
+    """
+
+    def _n(city) -> str:
+        return str(city or "").strip().removesuffix("市")
+
+    dests = cities[1:] if len(cities) > 1 else cities
+    if len(dests) <= 1:
+        return {_n(dests[0]): (1, days)} if dests else {}
+    closed = _n(dests[-1]) == _n(cities[0])
+    if not closed:
+        base = days // len(dests)
+        rem = days % len(dests)
+        starts = [1]
+        for k, _city in enumerate(dests[:-1]):
+            stay = base + (1 if k >= len(dests) - rem else 0)
+            starts.append(max(starts[-1] + 1, min(starts[-1] + stay, days)))
+        windows: dict[str, tuple[int, int]] = {}
+        for c, city in enumerate(dests):
+            start = starts[c]
+            end = starts[c + 1] - 1 if c + 1 < len(dests) else days
+            windows[_n(city)] = (start, max(start, end))
+        return windows
+    real = dests[:-1]
+    if not real:
+        return {}
+    activity = max(days - 1, len(real))
+    base = activity // len(real)
+    rem = activity % len(real)
+    starts = [1]
+    for k, _city in enumerate(real[:-1]):
+        stay = base + (1 if k < rem else 0)
+        starts.append(max(starts[-1] + 1, min(starts[-1] + stay, days)))
+    starts.append(days)  # 尾城=归程日起点
+    seq = list(real) + [dests[-1]]
+    windows = {}
+    for c, city in enumerate(seq):
+        start = starts[c]
+        if c + 1 < len(seq) and c + 1 < len(real):
+            end = starts[c + 1] - 1
+        else:
+            end = days  # 末位真实目的地吃满到 days（返程日白天归它）
+        windows[_n(city)] = (start, max(start, end))
+    return windows
+
+
 def _base_city(snapshot: "FactSnapshot", day: int) -> str:
-    cities = list(snapshot.request.cities) or ["?"]
+    """Day → city label for synthetic cards (shuttle out/return, fallbacks).
+
+    2026-12-05 it-35388ff7afd7: the old naive index (cities[day-1]) labelled
+    every synthetic card after the city count with the *last* route city —
+    Day 3 of a 9-day [北京, 西安, 上海] trip got 上海 shuttle cards, so the H5
+    day header (first non-morning card's city) read「第 3 天 · 上海」. Resolve
+    through the same per-city day windows the plan uses (city_days /
+    origin_days aware; legacy even split when both are absent) and keep the
+    naive index only as a last resort.
+    """
+    cities = [c for c in (snapshot.request.cities or ()) if c] or ["?"]
     if len(cities) == 1:
         return cities[0]
+    try:
+        from ..model.c17_city_days import city_day_windows
+
+        days = int(getattr(snapshot.request, "days", 0) or 0) or day
+        city_days = dict(getattr(snapshot.request, "city_days", None) or {})
+        origin_days = int(getattr(snapshot.request, "origin_days", 0) or 0)
+        if city_days or origin_days >= 1:
+            windows = city_day_windows(cities, days, city_days, origin_days=origin_days)
+        else:
+            windows = _even_split_windows(cities, days)
+        if windows:
+            by_key = {}
+            for city in cities:
+                by_key.setdefault(str(city).strip().removesuffix("市"), city)
+            hits = [
+                (lo, hi, city) for city, (lo, hi) in windows.items() if lo <= day <= hi
+            ]
+            if hits:
+                # Narrowest window wins（闭合尾城停留窗与出发点同名时以尾段为准）
+                hits.sort(key=lambda t: (t[1] - t[0], t[0]))
+                return by_key.get(hits[0][2], hits[0][2])
+            if _is_closed_trip(snapshot) and day >= days:
+                return cities[0]  # 纯返程日：回出发城
+            last_hi, last_lo, last_city = -1, -1, None
+            for city, (lo, hi) in windows.items():
+                if (hi, lo) > (last_hi, last_lo):
+                    last_hi, last_lo, last_city = hi, lo, city
+            if last_city is not None:
+                return by_key.get(last_city, last_city)
+    except Exception:  # noqa: BLE001 - 窗口推导失败退旧口径
+        pass
     return cities[min(day - 1, len(cities) - 1)]
 
 
@@ -406,7 +500,11 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
       必去/餐/酒店可顺延到 23:00 硬顶，再超=整日回滚。
     * 改动后夜卡按「末件尾+30」重贴（_clamp_chain_gaps 同口径）。
     幂等：间隔已合法即零动作。"""
-    from ...itinerary.rules import travel_gap_needed
+    from ...itinerary.rules import (
+        gap_point,
+        morning_hotel_missing_gap,
+        travel_gap_needed,
+    )
 
     notes: list[str] = []
     day_end_soft = 21 * 60 + 30
@@ -422,8 +520,14 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
         timed.sort(key=lambda i: (i.start_time, i.end_time))
         orig = {id(i): (i.start_time, i.end_time) for i in timed}
         dropped: list = []
-        moved: list[str] = []
+        # (zh 名, en 名) 双份：顺延披露要跟请求语言（EN 会话不能吐中文）。
+        moved: list[tuple[str, str]] = []
         aborted = False
+        # 酒店信息缺失晨卡出发腿（legs._attach_hotel_gap_legs 同口径）：
+        # 晨卡无真坐标、未挂班次链 → 出发腿按「最多约 1 小时」上限计入
+        # 排期——首站不得早于「离店时刻 + 该上限分钟」，不能显示 1 小时
+        # 车程却仍排在离店 +0。pending 跨过无坐标渲染卡，到首个真落点生效。
+        pending_morning_missing: tuple[VisitItem, int] | None = None
 
         def _revert() -> None:
             for it in timed:
@@ -435,7 +539,6 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
             dropped.clear()
 
         last_real: VisitItem | None = None  # 校验器同口径：上一张已定位卡
-        any_prev_end = 0
         for cur in timed:
             cat = cur.category or ""
             if cat in ("transfer", "transport"):
@@ -445,11 +548,26 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                 or max(0, _end_hhmm_of(cur) - _hhmm_of(cur))
                 or 60
             )
-            required = any_prev_end
-            if cur.location is not None and last_real is not None:
+            # 铁律 7 只看「已定位卡链」：与 travel_gap_violations 同口径，
+            # 无坐标非换乘卡（餐占位等）断链后不再把它的收尾当作下一张
+            # 已定位卡的开工下限。旧口径带 any_prev_end（全卡最大收尾），
+            # 会把引擎刻意嵌套/并窗的餐卡与景点按「重叠」硬推开——keep/
+            # both（R39c 引擎盘）交付时刻被重排、嵌套午饭被顶出宿主窗
+            # （2026-12-05 收口前置后暴露）。
+            required = 0
+            cur_pt = gap_point(cur)
+            if cur_pt is not None and last_real is not None:
                 _g = travel_gap_needed(last_real, cur)
                 if _g:
                     required = max(required, _end_hhmm_of(last_real) + int(_g))
+            if pending_morning_missing is not None and (
+                cur.location is not None
+                or getattr(cur, "anchor_location", None) is not None
+            ):
+                _pm_morning, _pm_gap = pending_morning_missing
+                # 离店时刻 + 1h 上限车程 → 首站不早于此（8:30 + 60 = 9:30）
+                required = max(required, _hhmm_of(_pm_morning) + int(_pm_gap))
+                pending_morning_missing = None
             if _hhmm_of(cur) < required:
                 if (
                     cur.pinned
@@ -458,8 +576,33 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                 ) or getattr(cur, "fixed_sessions", None):
                     aborted = True  # 钉/场次锚不挪——整日回滚，交校验点名
                     break
-                _set_hhmm(cur, required, dur)
-                moved.append(str(cur.name or cur.item_id))
+                show_sessions = _show_session_anchor_starts(cur)
+                if show_sessions:
+                    # 演出场次锚（R?-演出真场次不让位）：演出必须落真场次点
+                    # ——场次信息在场（opening_hours「约11:00/14:00/17:00」/
+                    # 以当日公告为准）时，车程顺延不得把演出顶到非场次时刻
+                    # （实录《秦俑情》11/14/17 被顺延到 16:24）。改吸附到
+                    # >=required 的下一个真场次；无可行场次=整日回滚保留原
+                    # 场次点，交校验器诚实点名车程冲突，不制造更差的时刻表。
+                    snap = next((s for s in show_sessions if s >= required), None)
+                    if snap is None or snap + dur > day_end_hard:
+                        aborted = True
+                        break
+                    _set_hhmm(cur, snap, dur)
+                    moved.append(
+                        (
+                            str(cur.name or cur.item_id),
+                            str(getattr(cur, "name_en", "") or cur.name or cur.item_id),
+                        )
+                    )
+                else:
+                    _set_hhmm(cur, required, dur)
+                    moved.append(
+                        (
+                            str(cur.name or cur.item_id),
+                            str(getattr(cur, "name_en", "") or cur.name or cur.item_id),
+                        )
+                    )
             end = _hhmm_of(cur) + dur
             orig_start = orig[id(cur)][0].hour * 60 + orig[id(cur)][0].minute
             if end > day_end_soft and _hhmm_of(cur) != orig_start:
@@ -480,17 +623,23 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                 if end > day_end_hard:
                     aborted = True
                     break
-            if cur.location is not None:
+            if cur_pt is not None:
                 last_real = cur
             else:
                 last_real = None
-            any_prev_end = max(any_prev_end, end)
+            # 当前卡是酒店信息缺失的晨卡 → 为后续首个真落点挂上 1h 上限腿
+            _pm = morning_hotel_missing_gap(day.items, cur)
+            pending_morning_missing = (
+                (cur, _pm) if _pm is not None else pending_morning_missing
+            )
         if aborted:
             _revert()
             continue
         if not moved and not dropped:
             continue
-        # 夜卡按「末件尾 +30」重贴（与 _clamp_chain_gaps 同口径）
+        # 夜卡按「末件尾 +30」重贴，但**只往后、不往前**（2026-12-05 实报：
+        # Day2 末件收在 13:54 时，无条件重贴把「回酒店·夜间休息」拽到
+        # 14:24——白天就标夜宿）。末件晚于夜卡才顺延；夜卡本就够晚则原样。
         rests = [
             i
             for i in timed
@@ -501,18 +650,53 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
             for card in timed:
                 if any(card is d for d in dropped) or not _is_night_card(card):
                     continue
-                _set_hhmm(card, min(last_end + 30, day_end_hard), 60)
-        shown = "、".join(moved[:3])
+                target = min(last_end + 30, day_end_hard)
+                if target > _hhmm_of(card):
+                    _set_hhmm(card, target, 60)
+        shown_zh = "、".join(n for n, _ in moved[:3])
+        shown_en = ", ".join(n for _, n in moved[:3])
+        rest = len(moved) - 1
         notes.append(
-            f"第{day.day}天 {shown} 等 {len(moved)} 处已按车程间隔顺延"
+            L(
+                f"第{day.day}天 {shown_zh} 等 {len(moved)} 处已按车程间隔顺延",
+                f"Day {day.day}: {shown_en} and {rest} more shifted to keep travel legs"
+                if rest > 0
+                else f"Day {day.day}: {shown_en} shifted to keep travel legs",
+            )
             if moved
-            else f"第{day.day}天 {len(dropped)} 张卡按车程间隔收口"
+            else L(
+                f"第{day.day}天 {len(dropped)} 张卡按车程间隔收口",
+                f"Day {day.day}: {len(dropped)} card(s) trimmed to keep travel legs",
+            )
         )
     return notes
 
 
 def _is_night_card(item) -> bool:
     return str(getattr(item, "item_id", "") or "").startswith("hotel-night")
+
+
+def _show_session_anchor_starts(item) -> list[int]:
+    """演出场次锚分钟表（唯一真值源 itinerary.solver.effective_show_sessions）：
+
+    演出条目（best_visit_time=show 或 category=entertainment，与 solver._is_show
+    同口径）且带真场次（opening_hours「约11:00/14:00/17:00」/「xx:xx场」）或
+    「以当日公告/现场为准」回落默认晚场 → 当日场次起点升序表；用户自钉
+    （pinned）不参与（铁律 19 由上方钉住分支管）；非演出/无场次回 []。
+
+    车程顺延（enforce_travel_gaps）据此把演出吸附回真场次点，不得把演出顶到
+    非场次时刻。
+    """
+    if getattr(item, "pinned", False):
+        return []
+    from ...itinerary.solver import _is_show, effective_show_sessions
+
+    if not _is_show(item):
+        return []
+    return effective_show_sessions(
+        getattr(item, "best_visit_time", None),
+        getattr(item, "opening_hours", None),
+    )
 
 
 def _apply_flag_anchors(days, snapshot: "FactSnapshot") -> None:
@@ -679,6 +863,10 @@ def materialize_plan(
                 city=cand.city or _base_city(snapshot, day_no),
                 location=_location(cand),
                 opening_hours=cand.opening_hours,
+                # R28：地址/双语地址随候选——card 此前全缺，前端
+                # `it.address ? "📍 " + ...` 判空直接不画地址行。
+                address=getattr(cand, "address", None),
+                address_en=getattr(cand, "address_en", None),
                 day=day_no,
                 start_time=_hhmm(sol_item.start_min),
                 end_time=_hhmm(sol_item.end_min),
@@ -776,51 +964,80 @@ def materialize_plan(
                     else:
                         name = "🚌 去程 · 班车约%d分" % ride
                         name_en = "🚌 Outbound shuttle (~%d min)" % ride
-                    out = VisitItem(
-                        item_id="%s%s" % (OUTBOUND_CARD_PREFIX, card.item_id),
-                        name=name,
-                        name_en=name_en,
+                    # R13-#1：同一卡片仅生成一个去程班次——防止重复生成
+                    # 检查当天是否已有相同item_id的去程班次
+                    existing_outbound = None
+                    for item in items:
+                        if (
+                            getattr(item, "item_id", None)
+                            == OUTBOUND_CARD_PREFIX + card.item_id
+                            and item.category == "transfer"
+                            and "去程" in (getattr(item, "name", "") or "")
+                        ):
+                            existing_outbound = item
+                            break
+
+                    if existing_outbound is None:
+                        out = VisitItem(
+                            item_id="%s%s" % (OUTBOUND_CARD_PREFIX, card.item_id),
+                            name=name,
+                            name_en=name_en,
+                            category="transfer",
+                            city=_base_city(snapshot, day_no),
+                            day=day_no,
+                            start_time=_hhmm(int(depart)),
+                            end_time=_hhmm(int(arrive_poi)),
+                            duration_minutes=ride,
+                            synthetic=True,
+                            access_mode="access",
+                            address=gateway or None,
+                        )
+                        items.append(out)
+                        # R15：记下当天去程班次与打车分钟（晨卡离店=班次−打车同源）
+                        day_outbounds.append(
+                            (
+                                int(depart),
+                                int(getattr(card, "access_taxi_minutes", 0) or 0)
+                                or DEFAULT_GATEWAY_TAXI_MINUTES,
+                            )
+                        )
+                    # else: already has outbound leg, skip creating duplicate
+            items.append(card)
+            if leg is not None and leg.get("return_depart_min") is not None:
+                # R13-#3：同一卡片仅生成一个回城腿——防止重复生成
+                # 检查当天是否已有相同item_id的回城腿
+                existing_return = None
+                for item in items:
+                    if (
+                        getattr(item, "item_id", None)
+                        == RETURN_CARD_PREFIX + card.item_id
+                        and item.category == "transfer"
+                        and "回城" in (getattr(item, "name", "") or "")
+                    ):
+                        existing_return = item
+                        break
+
+                if existing_return is None:
+                    arrive_city = leg.get("arrive_city_min")
+                    ret = VisitItem(
+                        item_id="%s%s" % (RETURN_CARD_PREFIX, card.item_id),
+                        name="回城",
+                        name_en="Return to city",
                         category="transfer",
                         city=_base_city(snapshot, day_no),
                         day=day_no,
-                        start_time=_hhmm(int(depart)),
-                        end_time=_hhmm(int(arrive_poi)),
-                        duration_minutes=ride,
+                        start_time=_hhmm(int(leg["return_depart_min"])),
+                        end_time=(
+                            _hhmm(int(arrive_city)) if arrive_city is not None else None
+                        ),
+                        duration_minutes=(
+                            int(arrive_city) - int(leg["return_depart_min"])
+                            if arrive_city is not None
+                            else None
+                        ),
                         synthetic=True,
-                        access_mode="access",
-                        address=gateway or None,
                     )
-                    items.append(out)
-                    # R15：记下当天去程班次与打车分钟（晨卡离店=班次−打车同源）
-                    day_outbounds.append(
-                        (
-                            int(depart),
-                            int(getattr(card, "access_taxi_minutes", 0) or 0)
-                            or DEFAULT_GATEWAY_TAXI_MINUTES,
-                        )
-                    )
-            items.append(card)
-            if leg is not None and leg.get("return_depart_min") is not None:
-                arrive_city = leg.get("arrive_city_min")
-                ret = VisitItem(
-                    item_id="%s%s" % (RETURN_CARD_PREFIX, card.item_id),
-                    name="回城",
-                    name_en="Return to city",
-                    category="transfer",
-                    city=_base_city(snapshot, day_no),
-                    day=day_no,
-                    start_time=_hhmm(int(leg["return_depart_min"])),
-                    end_time=(
-                        _hhmm(int(arrive_city)) if arrive_city is not None else None
-                    ),
-                    duration_minutes=(
-                        int(arrive_city) - int(leg["return_depart_min"])
-                        if arrive_city is not None
-                        else None
-                    ),
-                    synthetic=True,
-                )
-                items.append(ret)
+                    items.append(ret)
         # R13o⑤⑥（R13n 审计）：C-13 酒店锚物化——求解器每天早就算好
         # morning/night 酒店窗（c09 hotel_vars），extract_hotel_anchors 已
         # 带出 solution.hotel_anchors，materialize 此前直接丢弃=引擎计划

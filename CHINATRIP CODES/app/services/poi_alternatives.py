@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import logging
 import re
+from functools import lru_cache
 
 from app.services.itinerary.models import (
     GeoPoint,
@@ -306,23 +307,65 @@ _CORE_TAILS = (
 )
 
 
+# 2026-12-05 生成/交付墙钟：备选装配对每个主点 × 池行 × 档/类/时长做
+# 同体判定，_name_core 被调 100 万次、每次还重算 20 个词尾的 translate
+# （生产实测 _plan_with_alternatives 44s，纯 CPU）。词尾先算一次，函数
+# 结果按名字缓存——同名重复判定零重复计算。
+_CORE_TAIL_KEYS = tuple(tail.translate(_NAME_STRIP) for tail in _CORE_TAILS)
+
+
+@lru_cache(maxsize=16384)
 def _name_core(name: str) -> str:
     n = name.strip().lower().translate(_NAME_STRIP)
     changed = True
     while changed:
         changed = False
-        for tail in _CORE_TAILS:
-            t = tail.translate(_NAME_STRIP)
+        for t in _CORE_TAIL_KEYS:
             if n.endswith(t) and len(n) > len(t) + 1:
                 n = n[: -len(t)]
                 changed = True
     return n
 
 
+@lru_cache(maxsize=65536)
 def _is_subseq(short: str, long: str) -> bool:
-    """short 是否为 long 的子序列（保序删字）：秦始皇陵 ⊂ 秦始皇帝陵。"""
+    """short 是否为 long 的子序列（保序删字）：秦始皇陵 ⊂ 秦始皇帝陵。
+
+    2026-12-05：同一名字对在档/类/时长多条判定路径上被重复调用 240 万次
+    （生产实测备选装配纯 CPU 44s 的次热段），同对只算一次。"""
     it = iter(long)
     return all(ch in it for ch in short)
+
+
+def _prepare_excludes(exclude_names: set[str]) -> list[tuple[str, str]]:
+    """排除名一次性归一（2026-12-05）：备选装配对同一排除集做 160 万次
+    同体判定，旧实现每对都重算排除名 translate/_name_core。选出/选点
+    回合内排除集固定，预归一一次即可。"""
+    out: list[tuple[str, str]] = []
+    for ex in exclude_names:
+        ex_s = ex.translate(_NAME_STRIP)
+        out.append((ex_s, _name_core(ex_s)))
+    return out
+
+
+def _overlap_any_prepared(name: str, prepared: list[tuple[str, str]]) -> bool:
+    """``_overlap_any`` 的预归一版（热路径）：prepared = _prepare_excludes。"""
+    from app.services.poi_details import _name_overlap
+
+    n = name.translate(_NAME_STRIP)
+    if not n:
+        return False
+    core_n = _name_core(n)
+    core_n_long = len(core_n) >= 3
+    for ex_s, core_ex in prepared:
+        if _name_overlap(n, ex_s):
+            return True
+        if core_n_long and len(core_ex) >= 3:
+            if core_n in core_ex or core_ex in core_n:
+                return True
+            if _is_subseq(core_n, core_ex) or _is_subseq(core_ex, core_n):
+                return True
+    return False
 
 
 def _overlap_any(name: str, exclude_names: set[str]) -> bool:
@@ -330,35 +373,7 @@ def _overlap_any(name: str, exclude_names: set[str]) -> bool:
     变体后，头/尾互含（_name_overlap）或同核包含任一命中即同体；≥3 字
     核再做子序列同体（2026-11-06 活库探针实录：5A 主点卡亮同实体别名行
     ——插字变体逃过互含/同核包含）。"""
-    from app.services.poi_details import _name_overlap
-
-    n = name.translate(_NAME_STRIP)
-    if not n:
-        return False
-    core_n = _name_core(n)
-    for ex in exclude_names:
-        ex_s = ex.translate(_NAME_STRIP)
-        if _name_overlap(n, ex_s):
-            return True
-        core_ex = _name_core(ex_s)
-        # ≥3 字核互含即同体（短核 ⊂ 长核带前缀名；2026-11-17 由 ≥2 收紧
-        # ——「上海博物馆」核「上海」曾把全库「上海*」行当同体整批排除
-        # （活库实测 exclude 550 行），上海中心大厦卡永远亮不出环球金融
-        # 中心实录；2 字核同体交给 _name_overlap 头/尾互含与子序列闸）
-        if (
-            len(core_n) >= 3
-            and len(core_ex) >= 3
-            and (core_n in core_ex or core_ex in core_n)
-        ):
-            return True
-        # ≥3 字核子序列同体（秦始皇陵 ⊂ 秦始皇帝陵）；过短误伤面大不认
-        if (
-            len(core_n) >= 3
-            and len(core_ex) >= 3
-            and (_is_subseq(core_n, core_ex) or _is_subseq(core_ex, core_n))
-        ):
-            return True
-    return False
+    return _overlap_any_prepared(name, _prepare_excludes(exclude_names))
 
 
 # 演出场馆名守卫：类别缺失的剧场/影院行不得当观光点备选（成都文殊坊
@@ -417,6 +432,7 @@ def pick_alternatives(
         # 主点自身自锚进排除集（同体变体闸的对照锚；attach 层本就传全行
         # 程名，这里兜住直调场景——2026-11-06 5A 主点卡亮同实体别名行探针实录）
         exclude_names.add(mn)
+    excludes_prepared = _prepare_excludes(exclude_names)
     want = plan_tier_to_pool(tier)
     is_show = want == SHOW_LEVEL
     want_level = level_class(None if is_show else want)  # show 无池档类
@@ -456,7 +472,7 @@ def pick_alternatives(
         name = _norm_name(h.get("name"))
         if not name:
             return "no_name"
-        if _overlap_any(name, exclude_names):
+        if _overlap_any_prepared(name, excludes_prepared):
             return "exclude"
         if _JUNK_NAME_RE.search(name):
             return "junk_name"  # 描述性短语行（看成都附近的水利工程实录）不是点位

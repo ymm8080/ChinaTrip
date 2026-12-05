@@ -4228,6 +4228,154 @@ def test_start_seam_serves_plain_shape_when_cpsat(monkeypatch):
     assert body["plan"]["days"]
 
 
+class _PreconfirmStore:
+    """生成前候选卡用的最小候选池（top_pois_in_city 同源）。"""
+
+    _rows = [
+        {
+            "name": name,
+            "city": "上海",
+            "category": "attraction",
+            "source": "tripadvisor",
+            "tags": ["lp"],
+            "_tier": 0,
+            "rating": 4.7,
+        }
+        for name in (
+            "上海博物馆",
+            "豫园",
+            "南京路步行街",
+            "外滩",
+            "田子坊",
+            "城隍庙",
+        )
+    ]
+
+    def top_pois_in_city(self, city, limit=30, *, exclude_food=True):
+        return [dict(r) for r in self._rows][:limit]
+
+    def display_names_en(self, names):
+        return {}
+
+    def nonactive_names(self, city):
+        return set()
+
+    def candidate_by_name(self, city, name):
+        return None
+
+    def match_text_names(self, city, name, limit=1):
+        return []
+
+
+def _preconfirm_agent() -> PlanningAgent:
+    agent = PlanningAgent(StubAdapter([V0_JSON]))
+    agent._poi_details = _PreconfirmStore()
+    agent._trip_items = None
+    agent._wish_bindings = {}
+    agent._wish_bind_misses = {}
+    return agent
+
+
+def test_start_preconfirm_fast_path_skips_generation(monkeypatch):
+    """2026-12-05「initial planning take too long」：纯表单 + confirm_sites
+    开局必须秒级出候选卡——首枪不许跑 CP-SAT 缝 / legacy 完整生成。"""
+    monkeypatch.setenv("TRIP_SOLVER", "cpsat")
+    agent = _preconfirm_agent()
+
+    def _boom(*a, **k):
+        raise AssertionError("generation must not run before site confirmation")
+
+    monkeypatch.setattr(
+        "app.services.trip_solver.live.generate_session_via_trip_solver", _boom
+    )
+    monkeypatch.setattr(agent, "start", _boom)
+    client = TestClient(make_app(agent))
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", _PreconfirmStore)
+    resp = start(
+        client,
+        {"cities": ["上海"], "days": 1, "confirm_sites": True},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "site_confirm"
+    assert body["sites_source"] == "plan"
+    assert body["sites"] == ["上海博物馆", "豫园", "南京路步行街", "外滩"]
+    assert "plan" not in body  # 生成前卡不伪装成行程首屏
+    assert body["site_groups"][0]["city"] == "上海"
+    assert body["site_capacity"] == {"上海": 4}
+    assert "各城市可安排的景点候选" in body["reply"]
+    session = _session(client, agent, body["session_id"])
+    assert session.plan is None
+    assert session.site_list_preconfirm is True
+    assert session.confirm_sites is True
+    assert session.cities == ["上海"]
+    assert session.days == 1
+    assert session.start_date == "2026-11-25"
+
+
+def test_start_preconfirm_confirm_generates_once(monkeypatch):
+    """确认后只跑一次完整生成，picks 进必去、未勾预选进排除项。"""
+    monkeypatch.setenv("TRIP_SOLVER", "cpsat")
+    agent = _preconfirm_agent()
+    client = TestClient(make_app(agent))
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", _PreconfirmStore)
+    resp = start(
+        client,
+        {"cities": ["上海"], "days": 1, "confirm_sites": True},
+    )
+    assert resp.status_code == 200
+    sid = resp.json()["session_id"]
+
+    calls: list[tuple[list[str], list[str]]] = []
+
+    async def _fake_generate(session, *a, **k):
+        calls.append((list(session.must_visits), list(session.avoid_sites)))
+        session.plan = ItineraryPlan(
+            itinerary_id="it-pre",
+            cities=["上海"],
+            days=[DayPlan(day=1, base_city="上海", items=[])],
+        )
+        session.state = "ready"
+        return session
+
+    monkeypatch.setattr(agent, "_generate_v0", _fake_generate)
+    confirm = client.post(
+        f"/api/v1/plan/{sid}/sites/confirm",
+        json={"mandatory": ["上海博物馆", "城隍庙"]},
+        headers=DEVICE_HEADERS,
+    )
+    assert confirm.status_code == 200
+    assert len(calls) == 1
+    assert calls[0][0] == ["上海博物馆", "城隍庙"]
+    assert calls[0][1] == ["豫园", "南京路步行街", "外滩"]
+    session = _session(client, agent, sid)
+    assert session.site_list_preconfirm is False
+    assert session.sites_confirmed is True
+    assert session.plan is not None
+
+
+def test_start_preconfirm_excluded_for_brief_or_link(monkeypatch):
+    """brief/链接读点轮有自己的确认卡，开局 fast path 不能抢卡。"""
+    monkeypatch.setenv("TRIP_SOLVER", "cpsat")
+    agent = _preconfirm_agent()
+    client = TestClient(make_app(agent))
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", _PreconfirmStore)
+    resp = start(
+        client,
+        {
+            "cities": ["上海"],
+            "days": 1,
+            "confirm_sites": True,
+            "brief": "朱家角",
+        },
+    )
+    assert resp.status_code == 200
+    # 不让 brief 读点轮抢卡：本轮不属于生成前候选卡轮。
+    session = _session(client, agent, resp.json()["session_id"])
+    assert session.site_list_preconfirm is False
+    assert session.pending_sites_source != "plan" or session.plan is not None
+
+
 def test_start_seam_absorbs_wishlist_into_musts(monkeypatch):
     """2026-11-21 成都环球中心案：全量切引擎后纯开局走引擎缝，此前 musts=[]
     硬编码把心愿单吞掉——成都行程规划结果里没有「成都环球中心」也无披露。

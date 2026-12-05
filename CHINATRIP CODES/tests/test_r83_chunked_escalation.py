@@ -339,9 +339,16 @@ def test_solve_prepared_abandons_wall_capped_block_without_placement(monkeypatch
 
 
 def test_block_budget_keeps_total_within_two_single_raises():
-    assert chunked._block_budget(2, 3.0) == 45.0
-    assert chunked._block_budget(3, 3.0) == 30.0
-    assert chunked._block_budget(8, 3.0) == chunked.CHUNK_MIN_BUDGET_S
+    """不变量：整次分块重解的预算 ≤ 两次单次升级（2×CHUNK_BUDGET_S）。
+
+    原断言写死 45.0 / 30.0——那是 12-05 前 CHUNK_BUDGET_S=45 的算术结果，
+    预算一调（45→20s 收敛延迟）整条门就红，守的不变量却没人看。改成对着
+    常量算，调数字不再误伤；三块/八块的分配与下限仍然钉住。
+    """
+    ceiling = chunked.CHUNK_BUDGET_S
+    assert chunked._block_budget(2, 3.0) == ceiling  # 2 块：每块吃满天花板
+    assert chunked._block_budget(3, 3.0) == 2.0 * ceiling / 3.0  # 3 块：总量仍 ≤ 2×
+    assert chunked._block_budget(8, 3.0) == chunked.CHUNK_MIN_BUDGET_S  # 块多：落到下限
 
 
 def test_chunked_escalation_real_path_fills_empty_days(monkeypatch):

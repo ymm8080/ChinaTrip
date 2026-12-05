@@ -75,6 +75,13 @@ def apply_diffs(plan: ItineraryPlan, diffs: list[DiffOp]) -> ItineraryPlan:
         elif op.op == "remove":
             item = _find_item(new_plan, op.item_id)
             day_by_no[item.day].items.remove(item)
+            # R93 级联（2026-12-04 圆明园重复腿案）：站点被移除时，它的去程/
+            # 回城/打车接驳渲染卡（access-out-<id> / access-return-<id> /
+            # taxi-board-<id>）必须随卡带走——否则留下幽灵班车卡（1520 会话
+            # 实录：八达岭已删、Day1 仍挂 09:00「去程·前门发车中心→班车约
+            # 110 分」），腿链跨幽灵卡重算 → 同一段回程打车三处显示、交通
+            # 时长重复计入。
+            _drop_dependent_render_cards(new_plan, op.item_id)
         elif op.op == "move":
             if op.new_day is None:
                 raise PipelineError(
@@ -109,6 +116,106 @@ def apply_diffs(plan: ItineraryPlan, diffs: list[DiffOp]) -> ItineraryPlan:
             raise PipelineError(L(f"未知 op: {op.op}", f"unknown op: {op.op}"))
     _recompute_end_times(new_plan)
     return new_plan
+
+
+_RENDER_CARD_PREFIXES = ("access-out-", "access-return-", "taxi-board-")
+
+
+def _render_card_owner_id(item_id: str | None) -> str | None:
+    """'access-out-v1' / 'access-return-v1' / 'taxi-board-v1' → 'v1'。"""
+    iid = str(item_id or "")
+    for prefix in _RENDER_CARD_PREFIXES:
+        if iid.startswith(prefix) and len(iid) > len(prefix):
+            return iid[len(prefix) :]
+    return None
+
+
+def _drop_dependent_render_cards(plan: ItineraryPlan, owner_id: str | None) -> int:
+    """站点 remove 的级联：删掉挂在该站点 id 上的接驳渲染卡。"""
+    if not owner_id:
+        return 0
+    tails = {
+        f"access-out-{owner_id}",
+        f"access-return-{owner_id}",
+        f"taxi-board-{owner_id}",
+    }
+    dropped = 0
+    for day in plan.days:
+        keep = [i for i in day.items if str(i.item_id or "") not in tails]
+        dropped += len(day.items) - len(keep)
+        day.items = keep
+    return dropped
+
+
+def drop_orphan_render_cards(plan: ItineraryPlan) -> int:
+    """R93 孤儿接驳卡终闸（2026-12-04 圆明园重复腿案）：access-out- /
+    access-return- / taxi-board- 卡的宿主站点已不在盘面（任何一天）即整卡
+    移除。覆盖两类来源：①升级前旧 remove 链留下的幽灵卡（1520 会话实录：
+    八达岭已删、Day1 仍挂 09:00 去程班车 110 分）；②任何旁路删除。幂等，
+    只清渲染件不动真站点；返回移除张数。"""
+    if plan is None:
+        return 0
+    site_ids = {i.item_id for d in plan.days for i in d.items if i.item_id}
+    dropped = 0
+    for day in plan.days:
+        keep = []
+        for i in day.items:
+            owner = _render_card_owner_id(i.item_id)
+            if owner is not None and owner not in site_ids:
+                dropped += 1
+                continue
+            keep.append(i)
+        day.items = keep
+    return dropped
+
+
+def _day_city_label(day) -> str:
+    """Day 的实际活动城市：非渲染卡、非晨卡条目的多数城；空日回落 base_city。
+
+    渲染卡（access-out-/access-return-/taxi-board-）本身是派生件，不能参与
+    投票——恰恰是它们可能带着错的城标。
+    """
+    counts: dict[str, int] = {}
+    for item in getattr(day, "items", None) or []:
+        iid = str(getattr(item, "item_id", "") or "")
+        if _render_card_owner_id(iid) is not None:
+            continue
+        if iid.startswith("hotel-morning-"):
+            continue
+        city = str(getattr(item, "city", "") or "").strip()
+        if city:
+            counts[city] = counts.get(city, 0) + 1
+    if counts:
+        return max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    return str(getattr(day, "base_city", "") or "").strip()
+
+
+def align_render_card_cities(plan: ItineraryPlan) -> int:
+    """接驳渲染卡的城标对齐当天实际城市（2026-12-05 it-35388ff7afd7）。
+
+    症状：9 天 [北京, 西安, 上海] 行程 Day 3 的「去程/回城」班车卡城标是
+    上海——H5 天头按「当天首张非晨卡的城市」出「第 3 天 · 上海」，用户看到
+    北京行程被标成上海（day 3 上海 / day 4 西安 / day 7 上海）。根因是
+    materialize._base_city 的朴素日-城索引（已改走 city_day_windows）；已
+    入库的旧盘在这里读时自愈。
+
+    只改 access-out-/access-return-/taxi-board- 卡的 city，不动站点/时刻；
+    幂等，返回改动的卡数。
+    """
+    if plan is None:
+        return 0
+    changed = 0
+    for day in plan.days:
+        label = _day_city_label(day)
+        if not label:
+            continue
+        for item in day.items:
+            if _render_card_owner_id(item.item_id) is None:
+                continue
+            if str(getattr(item, "city", "") or "").strip() != label:
+                item.city = label
+                changed += 1
+    return changed
 
 
 def _item_name(item: VisitItem | TransferItem) -> str:

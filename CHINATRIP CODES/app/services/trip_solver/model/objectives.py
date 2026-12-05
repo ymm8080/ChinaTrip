@@ -35,8 +35,10 @@ def _near_colocate_pairs(snapshot) -> list:
     """R1 拆簇镜像选对面（R3a 剪枝同源口径）：requested 参与 + 同城 +
     直线 ≤NEAR_SAMEDAY_KM + 双坐标在场。
 
-    先剪枝后建式——CP 成本钉在存活对数上，与候选总数无关。返回
-    [(a, b, km)]，按距离升序、封顶 MAX_NEAR_COLOCATE_PAIRS。
+    2026-12-05 用户令「candidate sites cluster on geographic at the first
+    place」：候选在快照装配期已打 `geo_cluster`（同城 `cluster_days` 分片），
+    同簇候选即使双方都是 fill 也进选对面——地理聚类从候选阶段就参与求解，
+    而不是装配后再补。仍按距离升序、封顶 MAX_NEAR_COLOCATE_PAIRS。
     """
     from app.services.itinerary.solver import NEAR_SAMEDAY_KM as _near_km
 
@@ -45,17 +47,19 @@ def _near_colocate_pairs(snapshot) -> list:
     cands = list(snapshot.candidates)
     pairs = []
     for i, a in enumerate(cands):
+        ga = getattr(a, "geo_cluster", None)
         for b in cands[i + 1 :]:
-            # requested-involved pruning (R3a): fill×fill colocate is
-            # secondary — keeps the pair count provable at trip scale
+            # requested-involved（R3a 剪枝）；同簇只放宽距离闸——填充之间
+            # 不加奖励（会把整簇 fill 挤到一天、破坏日平衡，2026-12-05 实测）。
             if not (a.rid or b.rid):
                 continue
+            same_cluster = bool(ga and ga == getattr(b, "geo_cluster", None))
             if a.lon is None or a.lat is None or b.lon is None or b.lat is None:
                 continue
             if a.city and b.city and a.city != b.city:
                 continue  # C-07 已禁跨城同日，不必奖励
             km = _hk(a.lon, a.lat, b.lon, b.lat)
-            if km > _near_km:
+            if km > _near_km and not same_cluster:
                 continue
             pairs.append((a, b, km))
     pairs.sort(key=lambda p: p[2])
@@ -159,38 +163,129 @@ class ObjectiveTier:
     sense: str  # min | max
 
 
+def access_remote_rids(candidates, access_by_poi) -> set[str]:
+    """「远郊必去」rid 集：POI 挂接驳档案，或候选自带 remote 标。
+
+    R19（2026-11-23 兵马俑案）：带接驳档案的远郊必去只要进盘就占掉小半天，
+    容量只够一张时求解器会拿它换城内必去——用户实报「兵马俑没排」正是此形。
+    这些点不参与城内优先梯的比较（见 must_coverage_weights 的 remote_rids）。
+    """
+    rids: set[str] = set()
+    for c in candidates:
+        rid = str(getattr(c, "rid", "") or "")
+        if not rid:
+            continue
+        key = getattr(c, "poi_id", None) or getattr(c, "cid", None)
+        if getattr(c, "remote", False) or (key and key in access_by_poi):
+            rids.add(rid)
+    return rids
+
+
+def must_coverage_weights(request, candidates, remote_rids=None) -> dict[str, int]:
+    """Priority-preserving must coverage weights (2026-12-05 用户令：容量不够
+    时「keep most prioritized sites」——慕田峪/兵马俑这类头档必去不得被几张
+    低优先点合力挤掉）。
+
+    删点序（用户拍板层级，全部在 CP-SAT 覆盖层内完成）：
+      ① user inputs —— 只认真人确认的必去（coverage 里 fills 无 rid 不计），
+         即「用户输入的点先于任何自动填充」；
+      ② site priority / tier —— 名录秩 site_rank（UNESCO 本体 < curated/国际
+         精选 < unesco 串号子项 < 5A < 其它）；
+      ③ rate —— 库内数据分 quality；
+      ④ rate number —— 点评数 rating_count；
+      ⑤ 片单行序（同档同分同评的最终 tie-break）。
+    同一城市内沿此序赋**严格超递增权重**（`weight[i] > Σ 更低优先级权重`），
+    于是求解器宁可放弃任意数量的后排点，也不会为它们放弃一个更靠前的点。
+    不能退化成「求和权重」——那让 234 分的慕田峪扛不住南锣(138)+798(135)=273
+    的组合，被「两张低优」换走（it-daa30ed6db57 实锤）。
+
+    城市之间互不比较（各有自己的天窗），故超递增只在城内建梯；跨城不会
+    出现北京点与西安点抢档。绑定不到城市的骨架必去（无坐标，本就排不进）
+    与「想去」愿望统一给地板权重 1，不参与优先级梯。
+    """
+    musts = list(getattr(request, "musts", ()) or [])
+    # rid → (city, site_rank, quality, rating_count)。排序层级（2026-12-05
+    # 用户令「user inputs → priority/tier → rate → rate number」）：
+    # site_rank=名录秩（UNESCO 本体 0 < curated/intl 10 < 串号 20 < 5A 30 <
+    # 其它 40），quality=库内数据分（名录+评分，名录缺评 4.8 地板），
+    # rating_count=点评数，list_pos=片单行序（最终 tie-break）。
+    info_by_rid: dict[str, tuple[str, int, float, int]] = {}
+    city_by_rid: dict[str, str] = {}
+    for c in candidates:
+        if not c.rid or c.kind != "requested":
+            continue
+        rid = str(c.rid)
+        if rid not in city_by_rid and c.city:
+            city_by_rid[rid] = str(c.city)
+        if rid not in info_by_rid:
+            try:
+                q = float(getattr(c, "quality", None) or 0.0)
+            except (TypeError, ValueError):
+                q = 0.0
+            try:
+                rc = int(getattr(c, "rating_count", None) or 0)
+            except (TypeError, ValueError):
+                rc = 0
+            try:
+                sr = int(getattr(c, "site_rank", 40))
+            except (TypeError, ValueError):
+                sr = 40
+            info_by_rid[rid] = (str(c.city or ""), sr, q, rc)
+    by_city: dict[str, list[str]] = {}
+    pos_by_rid: dict[str, int] = {}
+    unknown: list[str] = []
+    for pos, m in enumerate(musts):
+        rid = str(m.rid)
+        pos_by_rid[rid] = pos
+        city = city_by_rid.get(rid)
+        if city:
+            by_city.setdefault(city, []).append(rid)
+        else:
+            unknown.append(rid)
+    weights: dict[str, int] = {}
+    for rids in by_city.values():
+        # 2026-12-05 用户令「user inputs → priority/tier → rate → rate number」：
+        # 城内按库内数据分（名录档+评分）降序，点评数降序，片单行序兜底——
+        # 再沿此序建严格超递增权重。于是「更高档/更受评的点」永远压过任意
+        # 数量更低档的点：不会出现「两张低优先点合力挤掉一张头档必去」。
+        def _key(rid: str) -> tuple:
+            _city, sr, q, rc = info_by_rid.get(rid, ("", 40, 0.0, 0))
+            return (sr, -q, -rc, pos_by_rid.get(rid, 0))
+
+        ordered = sorted(rids, key=_key)
+        n = len(ordered)
+        for rank, rid in enumerate(ordered):
+            # 序首=最高优先级（权重最高）；1<< 保证严格超递增。
+            weights[rid] = 1 << (n - 1 - rank)
+    for rid in unknown:
+        weights[rid] = 1
+    for w in getattr(request, "wishes", ()) or []:
+        weights[str(w.rid)] = 1
+    # R19 兜底（2026-11-23 兵马俑案）：远郊必去（有接驳档案 / remote 标）不参与
+    # 城内优先梯——容量只够一张时，它是「用户明确要的整块半天」，不能为了
+    # 保住一张城内必去被换掉。抬到其余必去最高权重之上（严格高于任何其它点）。
+    # 骨架必去（无坐标、无接驳档案）不是 remote，不在此列。
+    if remote_rids:
+        others_top = max(
+            (w for rid, w in weights.items() if rid not in remote_rids), default=0
+        )
+        for rid in remote_rids:
+            if rid in weights:
+                weights[rid] = max(weights[rid], others_top + 1)
+    return weights
+
+
 def _coverage(bundle: "VarBundle", enriched: "EnrichedSnapshot") -> ObjectiveTier:
     request = enriched.snapshot.request
-    # R12-H10（2026-11-20 用户拍板「是你应该按照库里的数据来排。。
-    # 不是我给的」）：删点序=库内数据分（live 绑定落 quality：名录
-    # tags/来源+真值评分[名录缺评 4.8 地板]+时长档）；语料/旧快照
-    # quality 空=零漂移，importance 仍为乘子。
-    weights = {r.rid: max(1, r.importance) for r in request.musts}
-    weights.update({r.rid: 1 for r in request.wishes})
-    _q_by_rid: dict[str, int] = {}
-    for c in enriched.snapshot.candidates:
-        if c.rid and c.kind == "requested" and getattr(c, "quality", None):
-            try:
-                _q_by_rid[c.rid] = max(_q_by_rid.get(c.rid, 0), int(float(c.quality)))
-            except Exception:
-                pass
-    for rid, q in _q_by_rid.items():
-        if rid in weights:
-            weights[rid] *= max(1, q)
-    # R12-H10b：先排长城（用户算法第一步先排的远郊=锚）——锚不参与
-    # 删点序（权重抬到城内最高之上）；真排不下仍诚实弃排+披露。
-    _remote_rids = {
-        c.rid
-        for c in enriched.snapshot.candidates
-        if c.rid and (c.poi_id or c.cid) in enriched.access_by_poi
-    }
-    if _remote_rids:
-        _city_ws = [w for rid, w in weights.items() if rid not in _remote_rids]
-        if _city_ws:
-            _top = max(_city_ws)
-            for rid in _remote_rids:
-                if rid in weights:
-                    weights[rid] = max(weights[rid], _top + 1)
+    # 2026-12-05：删点序=清单位序（行序即优先级），城内超递增——高优先级必去
+    # 不再被多张低优先级点合力挤掉（清单卡「行序即优先级」的兑现）。
+    weights = must_coverage_weights(
+        request,
+        enriched.snapshot.candidates,
+        remote_rids=access_remote_rids(
+            enriched.snapshot.candidates, getattr(enriched, "access_by_poi", None) or {}
+        ),
+    )
     expression = sum(
         bundle.unplaced[rid] * weights.get(rid, 1) for rid in bundle.unplaced
     )

@@ -76,7 +76,7 @@ class _Session:
 
 
 def test_fill_scrubs_board_day_taxi_on_response_copy(monkeypatch):
-    monkeypatch.setattr(planmod, "heal_free_meal_cards", lambda sn: None)
+    monkeypatch.setattr(planmod, "heal_free_meal_cards", lambda sn, **kwargs: None)
     plan = _plan()
     out = planmod._with_free_meal_fill(plan, _Session())
     m = out.days[0].items[0]

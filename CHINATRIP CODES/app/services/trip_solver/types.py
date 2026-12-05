@@ -40,6 +40,16 @@ class CandidateItem:
     category: Optional[str] = None
     tier: Optional[int] = None
     quality: Optional[float] = None
+    # 2026-12-05 用户令「user inputs → priority/tier → rate → rate number」：
+    # 名录秩（app.services.agent.plan._site_rank 同口径：0 UNESCO 本体 / 10
+    # curated·国际精选 / 20 unesco 串号子项 / 30 5A / 40 其它）。删点序第一
+    # 键——UNESCO 本体（兵马俑/慕田峪）永远压过串号子项/5A/其它，不被低档
+    # 点合力挤掉。纯排序键，不进快照哈希/装配出口。
+    site_rank: Optional[int] = None
+    # 删点序在 objectives.must_coverage_weights 里按 (quality, rating_count,
+    # 清单位序) 建城内超递增梯。rating_count = 点评数，仅作同档同分 tie-break；
+    # 不进快照哈希/装配出口，纯模型侧排序键。
+    rating_count: Optional[int] = None
     lon: Optional[float] = None
     lat: Optional[float] = None
     opening_hours: Optional[str] = None
@@ -50,6 +60,10 @@ class CandidateItem:
     remote: bool = False
     city: Optional[str] = None  # C-07 city coherence (multi-city requests)
     diversity_group: Optional[str] = None  # C-16 optional-fill diversity cap
+    # 2026-12-05：候选地理簇键（city#cid，快照装配期由 inputs.geo_clusters
+    # 计算）。派生量（坐标+城市+天数确定性得出），不进 snapshot_hash；
+    # CP-SAT `_near_colocate_pairs` 用它给同簇 requested 对放宽同日奖励半径。
+    geo_cluster: Optional[str] = None
     family_id: Optional[str] = None  # C-12 explicit must-family binding
     meal_slot: Optional[str] = None  # C-09 real restaurant → lunch/dinner card
     # R12-D 菜系键（同菜系不重样罚项用；None=识别不出/非餐馆）

@@ -28,6 +28,49 @@ from app.services.trip_orchestrator.session import PlanSession
 from app.services.web_reader import find_urls
 
 
+def _norm_city_key(name: str) -> str:
+    try:
+        from app.services.agent.plan import _norm_city  # lazy: avoid import cycle
+
+        k = _norm_city(name)
+        return k if k else str(name or "").strip().lower()
+    except Exception:
+        return str(name or "").strip().lower()
+
+
+def _sanitize_route_cities(cities: list[str]) -> list[str]:
+    """Drop malformed duplicate cities while preserving legitimate round-trips.
+
+    A valid route is either an open-jaw with all-unique cities, or a round trip
+    whose only duplicate is first==last.  A non-closure duplicate (e.g.
+    [BJ, Shanghai, Xi'an, Shanghai]) is almost always a scrambled route; prefer
+    the last occurrence so the tail destination wins over an accidental middle
+    insertion.
+    """
+    if not cities:
+        return cities
+    out: list[str] = []
+    for i, city in enumerate(cities):
+        if not str(city or "").strip():
+            continue
+        key = _norm_city_key(city)
+        seen_keys = [_norm_city_key(c) for c in out]
+        if key not in seen_keys:
+            out.append(city)
+            continue
+        is_round_trip_closure = (
+            len(out) > 1 and key == seen_keys[0] and i == len(cities) - 1
+        )
+        if is_round_trip_closure:
+            out.append(city)
+            continue
+        if i == len(cities) - 1:
+            out = [c for c in out if _norm_city_key(c) != key]
+            out.append(city)
+        # else: skip accidental middle duplicate
+    return out
+
+
 class StartNluMixin:
     # --- public API -------------------------------------------------------
 
@@ -56,6 +99,7 @@ class StartNluMixin:
         departure_no_override: str | None = None,
         images: list[tuple[bytes, str]] | None = None,
         account_id: str | None = None,
+        confirm_sites_first: bool = False,
     ) -> PlanSession:
         # legacy 共享名：顶层反向 import agent.plan 会循环——运行时取同一对象
         from app.services.agent.plan import (
@@ -84,7 +128,9 @@ class StartNluMixin:
             # owner_account_id 取到别的设备建的心愿行（此前 API 层在
             # 会话生成后才补 account_id，吸收早已跑完）。
             account_id=account_id,
-            cities=[_normalize_city(c) for c in cities if c and c.strip()],
+            cities=_sanitize_route_cities(
+                [_normalize_city(c) for c in cities if c and c.strip()]
+            ),
             days=days if days and days > 0 else 0,
             preferences=preferences or "",
             start_date=start_date or None,
@@ -135,7 +181,9 @@ class StartNluMixin:
                 brief_days = typed_days
         if brief_cities:
             form_cities = list(session.cities)
-            resolved = _resolve_brief_cities(brief_cities, form_cities)
+            resolved = _sanitize_route_cities(
+                _resolve_brief_cities(brief_cities, form_cities)
+            )
             if {_normalize_city(c) for c in resolved} != {
                 _normalize_city(c) for c in form_cities
             }:
@@ -146,6 +194,9 @@ class StartNluMixin:
             elif brief_days and not session.city_days:
                 # 同城但只给了整趟天数（表单没填分城天数）：文本为准
                 session.days = brief_days
+        # Defensive: keep route cities as an open-jaw or a clean round trip.
+        # Prevents scrambled sequences like [BJ, Shanghai, Xi'an, Shanghai].
+        session.cities = _sanitize_route_cities(session.cities)
         # 差异确认选边覆写（2026-11-14 用户拍板）：天数/班次号以用户在确认卡上
         # 选定的为准——在简报解析之后应用，盖过一切自动解析。
         if days_override:
@@ -262,6 +313,18 @@ class StartNluMixin:
                 return session
             if notes:
                 session.brief_notes = [*session.brief_notes, *notes]
+        # 生成前清单确认轮（2026-12-04 用户令「PLANNING ENGINE RUNS 3
+        # MINUTES TO RESPOND SITE CANDIDATES LIST FOR EACH CITY — FIX」）：
+        # confirm_sites_first=True 时不再先跑 ~3 分钟的完整生成才弹各城
+        # 景点候选卡——候选直接取引擎候选主池秒级出卡；用户确认后由
+        # _confirm_plan_sites 的 plan=None 分支按确认结果跑完整生成。
+        # 开轮失败（库不可用/无候选/信息不全）回落原路径：先出首版行程。
+        if confirm_sites_first and session.plan is None:
+            try:
+                if self.open_site_list_preconfirm(session):
+                    return session
+            except Exception:
+                logger.warning("plan: preconfirm site list open failed", exc_info=True)
         session = await self._generate_v0(session)
         # R11（intake 双重应用守卫，2026-11-19）：引擎服务的会话不再跑
         # legacy 落位——引擎快照已含到达/离开时刻与日序，

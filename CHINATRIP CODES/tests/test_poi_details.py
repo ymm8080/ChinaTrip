@@ -826,3 +826,41 @@ def test_match_text_names_english_core_matches_proper_noun():
     assert "上海植物园" not in names
     # 老街类名字不削（削完只剩城市词 Shanghai → 任何句子都会命中）
     assert "上海老街(人民路)" not in names
+
+
+# --- 回归：下线行不得经内存 _memory 在 status 闸后复活 ----------------------
+class _PidsQuery:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def filter(self, *a, **k):
+        return self
+
+    def all(self):
+        return self._rows
+
+
+class _PidsSession:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def query(self, *cols):
+        return _PidsQuery(self._rows)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_nonactive_pids_force_refresh_bypasses_ttl_cache():
+    """force_refresh=True 跳过 300s 缓存重查（朱家角大清邮局：刚置
+    inactive 后旧 active 快照 + _memory 不能复活）。"""
+    rows = {"box": []}
+    store = PoiDetailStore(session_factory=lambda: _PidsSession(rows["box"]))
+    rows["box"] = []  # 先热缓存：库里无下线行
+    assert store._nonactive_pids() == set()
+    rows["box"] = [("ct_上海_356",)]  # 用户随后置 inactive
+    assert store._nonactive_pids() == set()  # TTL 缓存仍旧空
+    assert store._nonactive_pids(force_refresh=True) == {"ct_上海_356"}

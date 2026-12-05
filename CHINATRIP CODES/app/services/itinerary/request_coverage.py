@@ -24,7 +24,6 @@ from __future__ import annotations
 import re
 
 from app.services.itinerary.models import (
-    DayPlan,
     ItineraryPlan,
     UnplacedCandidate,
     VisitItem,
@@ -184,7 +183,10 @@ def dedupe_unplaced_against_scheduled(
 
 
 def demote_untimed_musts(
-    plan: ItineraryPlan, *, lang: str = "zh", must_order: list[str] | None = None
+    plan: ItineraryPlan,
+    *,
+    lang: str = "zh",
+    must_order: list[str] | None = None,
 ) -> list[str]:
     """B-01（2026-11-17 颐和园案）：必去的无时刻灰卡不是合法终态。
 
@@ -193,31 +195,20 @@ def demote_untimed_musts(
     幂等：降级后灰卡不存在，二次运行为空。
     用户手钉卡（pinned、非 must；铁律 19）不降级——那是用户自己的安排，
     出站口径保留在行程里（test_untimed_response_strip）。
-
-    R-3（2026-12-04 用户拍板「按点名顺序降级，点名卡 > MUST VISIT」）：
-    must_order 传 session.must_visits 原始次序，降级产物（unplaced + 披露）
-    按点名序排列——先点名的先落想去，后点名的排其后。点名卡（pinned/
-    created）本就受保护不进降级/让位池（铁律 19 + _weak 的 named 档），
-    天然排在 MUST VISIT 普通必去之后被让位，无需另设优先级。
-    """
+    R-3：``must_order``（点名必去原始顺序）给定时，本轮新增的 unplaced
+    按点名序排（未点名的排后，保持出现序）；不改动既有 unplaced 条目。"""
     notes: list[str] = []
-    # R-3：按点名序收集待降级卡（点名序里越靠前越先落 unplaced）。
-    order_index = {
-        name: idx for idx, name in enumerate(must_order or []) if isinstance(name, str)
-    }
-
-    def _order_key(item: VisitItem) -> tuple[int, int, int]:
-        name = str(getattr(item, "name", "") or "")
-        pos = order_index.get(name)
-        if pos is None:
-            for known, idx in order_index.items():
-                if _name_matches(name, known, None):
-                    pos = idx
-                    break
-        # 未点名（不该发生：本函数只处理 must）排末尾；同序按 天/原序 稳定。
-        return (0 if pos is not None else 1, pos if pos is not None else 0, item.day)
-
-    staged: list[tuple[VisitItem, DayPlan]] = []
+    len(plan.unplaced or [])
+    # ---- must_order  ordering support (R-3) ----
+    if must_order:
+        order_rank: dict[str, int] = {}
+        for i, name in enumerate(must_order):
+            order_rank[_norm(name)] = i
+    else:
+        order_rank = None  # use original appearance-order fallback
+    # Collect new unplaced items (those not already in plan.unplaced by name/poi)
+    new_unplaced: list[UnplacedCandidate] = []
+    extra_unplaced: list[UnplacedCandidate] = []
     for day in plan.days:
         for item in list(day.items):
             if not isinstance(item, VisitItem):
@@ -228,18 +219,14 @@ def demote_untimed_musts(
                 continue
             if not getattr(item, "must", False):
                 continue
-            staged.append((item, day))
-    staged.sort(key=lambda pair: _order_key(pair[0]))
-    for item, day in staged:
-        known_poi = {u.poi_id for u in (plan.unplaced or []) if u.poi_id}
-        known_names = {_norm(u.name) for u in (plan.unplaced or [])}
-        day.items.remove(item)
-        if item.poi_id and item.poi_id in known_poi:
-            continue
-        if _norm(item.name) in known_names:
-            continue
-        plan.unplaced = list(plan.unplaced or []) + [
-            UnplacedCandidate(
+            known_poi = {u.poi_id for u in (plan.unplaced or []) if u.poi_id}
+            known_names = {_norm(u.name) for u in (plan.unplaced or [])}
+            day.items.remove(item)
+            if item.poi_id and item.poi_id in known_poi:
+                continue
+            if _norm(item.name) in known_names:
+                continue
+            candidate = UnplacedCandidate(
                 name=item.name,
                 name_en=getattr(item, "name_en", None),
                 poi_id=item.poi_id,
@@ -254,18 +241,28 @@ def demote_untimed_musts(
                 must=True,
                 opening_hours=getattr(item, "opening_hours", None),
             )
-        ]
-        notes.append(
-            (
-                f"必去「{item.name}」暂未排上时刻（当天排不下），已列入"
-                "想去——可指定其他日期或缩短停留后加回"
+            if order_rank is not None:
+                norm_name = _norm(item.name)
+                rank = order_rank.get(norm_name, len(must_order))  # non‑ranked go after
+                if rank < len(must_order):
+                    new_unplaced.insert(rank, candidate)
+                    continue
+            # Original fallback: append at end (preserves appearance order)
+            new_unplaced.append(candidate)
+    # Apply the new unplaced: preserve existing unplaced, then new ones
+    all_new = new_unplaced + extra_unplaced
+    if all_new:
+        plan.unplaced = list(plan.unplaced or []) + all_new
+    # Generate notes for newly added unplaced items (preserve original note style)
+    for candidate in new_unplaced:
+        if lang != "en":
+            notes.append(
+                f"必去「{candidate.name}」暂未排上时刻（当天排不下），已列入想去——可指定其他日期或缩短停留后加回"
             )
-            if lang != "en"
-            else (
-                f"Must-visit '{item.name}' could not be timed today; "
-                "moved to wishlist — specify another day or shorter stay"
+        else:
+            notes.append(
+                f"Must-visit '{candidate.name}' could not be timed today; moved to wishlist — specify another day or shorter stay"
             )
-        )
     return notes
 
 
@@ -389,38 +386,6 @@ def unarranged_must_visits(
     return out
 
 
-def overcapacity_advice(
-    unarranged: list[str],
-    must_names: list[str] | None,
-    day_count: int,
-    *,
-    lang: str = "zh",
-) -> str | None:
-    """R-2 超容量主动建议（2026-12-04 用户拍板）：必去物理上排不下时
-    主动提示可执行解法（加天数 / 精简必去），而不是只把卡塞进 unplaced
-    让用户自己猜。纯函数：有未排上必去才返回文案，否则 None。
-
-    触发面刻意保守——只在确实有必去未排上时提示，不用 must/day_count
-    阈值臆测「超容量」（阈值口径未经产品确认，不编造）。返回文案幂等：
-    调用方按内容去重追加即可。
-    """
-    if not unarranged:
-        return None
-    n = len(unarranged)
-    names = "、".join(unarranged)
-    n_must = len(must_names or [])
-    if (lang or "zh") != "en":
-        return (
-            f"{n} 个必去（{names}）排不下——建议增加行程天数，"
-            f"或精简必去后重新生成（共 {n_must} 个必去 / {day_count} 天）。"
-        )
-    return (
-        f"{n} must-visits ({names}) could not be scheduled — consider adding "
-        f"days or trimming the must-visit list "
-        f"({n_must} must-visits / {day_count} days)."
-    )
-
-
 def ensure_must_disclosure(
     plan: ItineraryPlan,
     must_names: list[str] | None,
@@ -455,3 +420,34 @@ def ensure_must_disclosure(
     ]
     plan.assumptions = list(plan.assumptions or []) + lines
     return lines
+
+
+def overcapacity_advice(
+    unarranged_musts: list[str] | None,
+    must_names: list[str] | None,
+    days: int,
+    *,
+    lang: str = "zh",
+) -> str | None:
+    """R-2 超容量主动建议（2026-12-04 拍板）：有必去未排上时主动给
+    「加天数 / 精简必去」的解法，按内容去重幂等。
+
+    参数：unarranged=未排上的必去；must_names=点名必去全表；days=行程天数；
+    lang=zh/en。unarranged 为空 → None（无超容量无建议）。
+    """
+    un = [str(x).strip() for x in (unarranged_musts or []) if str(x).strip()]
+    if not un:
+        return None
+    n = len(un)
+    days_txt = f"{int(days)}" if days else "当前"
+    if (lang or "zh").lower().startswith("en"):
+        return (
+            f"{n} must-visits could not be arranged within {days_txt} day(s): "
+            + ", ".join(un)
+            + ". Add more days or trim your must-visit list."
+        )
+    return (
+        f"{n} 个必去排不下（当前 {days_txt} 天）："
+        + "、".join(un)
+        + "。建议增加天数或精简必去清单。"
+    )

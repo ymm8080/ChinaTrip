@@ -26,11 +26,13 @@ from __future__ import annotations
 
 import datetime
 import logging
+import time
 from dataclasses import replace
 from typing import Any, Callable, Optional
 
 from app.services.itinerary.models import canonical_city
 
+from .inputs.same_venue import SAME_VENUE_KM, same_venue_host_map
 from .types import (
     AccessProfile,
     CandidateItem,
@@ -49,10 +51,16 @@ logger = logging.getLogger(__name__)
 #: （[1,4,1,2,3]，实测 ~14s 墙钟）。升级只发生在本来要回落 legacy 的盘上：
 #: 搜不到更好就保留原 outcome（回落语义不变），搜到就由引擎承接。
 #: 6 天以上单次升级仍搜不满（需按日窗分解求解，另案）——此处不硬撑。
+#: 预算已收紧（45s→20s，dtime 4.0→1.5）避免整体规划链超时；升级收益
+#: 低于延迟代价时保留原 outcome，回落语义不变。
 LIVE_ESCALATION_MAX_DAYS = 5
-LIVE_ESCALATION_TIER_DET = 4.0
-LIVE_ESCALATION_TIER2_DET = 4.0
-LIVE_ESCALATION_BUDGET_S = 45.0
+LIVE_ESCALATION_TIER_DET = 1.5
+LIVE_ESCALATION_TIER2_DET = 1.5
+LIVE_ESCALATION_BUDGET_S = 20.0
+
+# 整体规划链（snapshot 构建 + 求解 + 恢复重解 + 升级重解）的总墙钟上限。
+# 超过即放弃后续重解/升级，保留当前 outcome，避免单次规划拖数分钟。
+TOTAL_PLAN_BUDGET_S = 30.0
 
 
 POOL_LIMIT_PER_CITY = 30
@@ -124,6 +132,31 @@ def _data_priority_score(row) -> int:
         rating = 4.8  # 无评分名录行≈裸 4.8（top_pois 同哲学）
 
     return max(1, int((30 if heritage else 0) + rating * 10))
+
+
+def _row_site_rank(row) -> int:
+    """名录秩（与 app.services.agent.plan._site_rank 同口径，单点实现）。
+
+    2026-12-05 用户令「sites' priority and tier」：删点序第一键。
+    0 = UNESCO 世界遗产本体（兵马俑/慕田峪这类裸 unesco+5a）
+    10 = curated / 国际精选（华清宫、钟楼这类带 intl/curated 的行）
+    20 = unesco_* 串号子项（丝路等，大雁塔/兴教寺塔）
+    30 = 5A 本体（城墙·碑林、恭王府）
+    40 = 其它
+    时长绝不参与（沿用 plan._site_rank 拍板）。
+    """
+    tags = {str(t).strip().lower() for t in (row.get("tags") or [])}
+    src = str(row.get("source") or "").strip().lower()
+    serial = any(t.startswith("unesco_") for t in tags)
+    if ("unesco" in tags or src == "unesco") and not serial:
+        return 0
+    if src == "curated" or tags & {"curated", "intl"}:
+        return 10
+    if serial:
+        return 20
+    if src == "5a" or "5a" in tags:
+        return 30
+    return 40
 
 
 def _row_to_candidate(
@@ -200,6 +233,14 @@ def _row_to_candidate(
         # 见 objectives.FILL_QUALITY_REWARD_CAP），选点序与 legacy
         # 同源；无评分/无标签行保持 0（旧快照行为不变）。
         quality=quality,
+        # 2026-12-05：名录秩 + 点评数随候选（删点序第一键「tier」与
+        # tie-break「rate number」；纯排序键，不进哈希/装配）。
+        site_rank=_row_site_rank(row),
+        rating_count=(
+            int(row["rating_count"])
+            if str(row.get("rating_count") or "").strip().isdigit()
+            else None
+        ),
         lon=lon,
         lat=lat,
         opening_hours=row.get("opening_hours"),
@@ -220,6 +261,33 @@ def _row_to_candidate(
         address=row.get("address"),
         address_en=row.get("address_en"),
     )
+
+
+#: 同址体验硬绑（2026-12-05）：与 legacy `_bind_block_family` / solver
+#: `SAME_VENUE_KM` 同口径。引擎侧 `CandidateItem.same_venue` 此前无生产者，
+#: C-09 同址约束恒空——引擎能把同址体验拆到两天（it-daa30ed6db57 街区/唐宴；
+#: it-35388ff7afd7 兵马俑/《秦俑情》）。快照装配时给体验打宿主锚，求解期
+#: `presence(guest,day) <= presence(host,day)` 保证同日（宴秀再嵌进街区窗）。
+SAME_VENUE_BIND_KM = SAME_VENUE_KM
+
+
+def _bind_block_family_candidates(
+    candidates: list[CandidateItem],
+) -> list[CandidateItem]:
+    """同址体验 → 候选打 `same_venue` 宿主锚。
+
+    判据收敛在 `trip_solver.inputs.same_venue`（引擎唯一口径）：街区宿主 +
+    声明场次宴秀（≤0.5km，同日+嵌套），景区宿主 + 演出/场馆（≤2km，同日）；
+    普通餐厅/普通景点不参与（避免把午餐硬嵌进博物馆窗）。幂等：已带
+    same_venue 的候选保持原锚。
+    """
+    host_map = same_venue_host_map(candidates)
+    if not host_map:
+        return candidates
+    return [
+        replace(cand, same_venue=host_map[cand.cid]) if cand.cid in host_map else cand
+        for cand in candidates
+    ]
 
 
 def _reservation_hint_for_row(row: dict[str, Any]) -> Optional[str]:
@@ -573,16 +641,40 @@ def snapshot_from_request(
 
     bound_poi_keys: set[str] = set()
 
+    # 2026-12-05 用户令「user inputs → priority/tier → rate → rate number」：
+    # importance 取库内数据分（名录档+评分），供选天层（_remote_first）按
+    # 优先级挑天；删点序在 coverage 层按 (quality, rating_count, 清单位序)
+    # 建城内超递增梯（objectives.must_coverage_weights）。绑定不到库的骨架
+    # 必去给地板 1。
+    # 2026-12-05 生成墙钟（用户令「GENERATE PLANNING 超过 2 分钟」）：必去
+    # 精确绑定此前逐条逐城查库——40 条必去实测 13-60s（name_zh 无索引的
+    # 整表扫 × 每条），是 /sites/confirm 首版生成的最大单段。一次批量
+    # name_zh IN (...) 取回全部行；批量不可用（假 store/旧桩）时逐条回退，
+    # 行为不变。
+    _batch_rows: dict[str, dict] = {}
+    try:
+        _batch_fn = getattr(store, "candidates_by_names", None)
+
+        if callable(_batch_fn):
+            _batch_rows = _batch_fn(list(cities), list(musts)) or {}
+
+    except Exception:
+        logger.warning("trip_solver: batch must lookup failed", exc_info=True)
+
+        _batch_rows = {}
+
+    _must_total = len(musts)
     for i, name in enumerate(musts, start=1):
         rid = "r%d" % i
 
-        row = None
+        row = _batch_rows.get(str(name or "").strip())
 
-        for city in cities:
-            row = store.candidate_by_name(city, name)
+        if row is None:
+            for city in cities:
+                row = store.candidate_by_name(city, name)
 
-            if row:
-                break
+                if row:
+                    break
 
         if row is None:
             # text-match fallback (exact-name miss: 别名/简称)
@@ -608,6 +700,8 @@ def snapshot_from_request(
             if _poi_key:
                 bound_poi_keys.add(_poi_key)
 
+            importance = _data_priority_score(row)
+
             request_musts.append(
                 RequestedItem(
                     rid=rid,
@@ -626,7 +720,7 @@ def snapshot_from_request(
                         )
                     ),
                     kind="must",
-                    importance=3,
+                    importance=importance,
                     day_hint=(
                         _day_of.get(str(name))
                         or _day_of.get(str(row.get("name") or ""))
@@ -660,7 +754,7 @@ def snapshot_from_request(
                     rid=rid,
                     name=name,
                     kind="must",
-                    importance=3,
+                    importance=1,
                     day_hint=_day_of.get(str(name)) or None,
                 )
             )
@@ -1227,6 +1321,41 @@ def snapshot_from_request(
     except Exception:
         logger.warning("trip_solver: headliner wish promotion skipped", exc_info=True)
 
+    # 同址街区 + 声明场次宴秀同日硬绑（2026-12-05）：引擎侧 same_venue 无
+    # 生产者时 C-09 嵌套约束恒空，同址宴秀可被拆到两天；装配末尾统一打锚，
+    # 求解期即保证同日同窗（与 legacy _bind_block_family 同语义）。
+    candidates = _bind_block_family_candidates(candidates)
+
+    # 候选站点地理聚类（2026-12-05 用户令「candidate sites cluster on
+    # geographic at the first place, not last step」）：求解前给每个候选
+    # 打 `geo_cluster`（同城 + cluster_days 分片，k=该城停留天数）。
+    # CP-SAT 的 near-colocate 同日奖励用它给同簇 requested 对放宽半径，
+    # 地理聚类从候选阶段就参与求解，而不是装配后再修补。
+    _geo_spans: dict[str, int] = {}
+    try:
+        from .model.c17_city_days import city_day_windows as _cdw_geo
+
+        _wins_geo = _cdw_geo(
+            city_list, days, dict(city_days or {}), origin_days=int(origin_days or 0)
+        )
+        _geo_spans = {c: max(1, w[1] - w[0] + 1) for c, w in _wins_geo.items()}
+    except Exception:
+        _geo_spans = {}
+    for _c in city_list:
+        _geo_spans.setdefault(
+            _c, max(1, round(float(days or 1) / max(1, len(city_list))))
+        )
+    from .inputs.geo_clusters import assign_geo_clusters as _assign_geo
+
+    _geo_map = _assign_geo(candidates, _geo_spans)
+    if _geo_map:
+        candidates = [
+            replace(cand, geo_cluster=_geo_map[cand.cid])
+            if cand.cid in _geo_map
+            else cand
+            for cand in candidates
+        ]
+
     weather: list[tuple] = []
 
     if weather_lookup is not None and start_date:
@@ -1690,6 +1819,28 @@ def _recover_outcome(snapshot, outcome, budget_s):
 
     plan = getattr(outcome, "plan", None)
 
+    # 2026-12-05 生成墙钟（用户令「GENERATE PLANNING 超过 2 分钟」）：
+    # 无盘 CP-SAT 的恢复重解只在「快速失败」时有意义（瞬态坏池，R24）。
+    # 实测 40 必去/9 天这类超大模型：第一次求解跑满 tier 时间窗仍
+    # UNKNOWN，冷启动重解会把同一条确定性阶梯再跑 10-24s 依旧 UNKNOWN，
+    # 之后还是回落 legacy——纯浪费。判定：已跑过真实搜索（wall_ms≥1.5s）
+    # 仍无盘的 UNKNOWN/INFEASIBLE = 硬模型形状，直接交回落。
+    _sol = getattr(outcome, "solution", None)
+    _status = getattr(_sol, "status", None)
+    _wall_ms = getattr(_sol, "wall_ms", None) or 0
+    if (
+        plan is None
+        and getattr(outcome, "engine", "") == ENGINE_CPSAT
+        and _status in ("UNKNOWN", "INFEASIBLE")
+        and _wall_ms >= 1500
+    ):
+        logger.info(
+            "R24 recovery skipped: planless %s after %sms (hard model shape)",
+            _status,
+            int(_wall_ms),
+        )
+        return outcome
+
     shrunk = _plan_shrunk(plan, snapshot)
 
     # R32：3s 墙帽下 tier① 可能只拿到 FEASIBLE 的次优覆盖值；solve.py 会把
@@ -1753,8 +1904,13 @@ def _recover_outcome(snapshot, outcome, budget_s):
     retry_budget = (
         max(float(budget_s or 3.0) * 3.0, 12.0)
         if coverage_retry
-        else max(float(budget_s or 20.0), 20.0) * 2.0
+        else max(float(budget_s or 3.0) * 2.0, 10.0)
     )
+    # 2026-12-05 回归：这里曾追加「retry_budget = min(retry_budget, budget_s)」
+    # 想把重解也按调方预算收紧，结果把「加倍重解」压成「同预算重解」——同预算
+    # 重解几乎不可能翻盘，R24/R32 的恢复语义整体失效（r24 三例 + r32 一例转红）。
+    # 总墙钟约束由调用方统一承担（generate_session_via_trip_solver 里按
+    # _remaining_budget() 传 min(budget_s, 剩余总预算)），不需要在这里二次截断。
 
     # R34: warm-start the coverage retry with the first (suboptimal) solution.
 
@@ -2055,9 +2211,25 @@ def generate_session_via_trip_solver(
     if errors:
         return None, _disclosed_fallback()
 
+    # 总墙钟计时：整条规划链（求解→恢复重解→升级重解）不得超过
+    # TOTAL_PLAN_BUDGET_S，超出即放弃后续重解，保留当前 outcome。
+    _plan_t0 = time.perf_counter()
+
+    def _remaining_budget() -> float:
+        return max(0.0, TOTAL_PLAN_BUDGET_S - (time.perf_counter() - _plan_t0))
+
     outcome = solve_trip(snapshot, flag=ENGINE_CPSAT, budget_s=budget_s)
 
-    outcome = _recover_outcome(snapshot, outcome, budget_s)
+    # 恢复重解：剩余总预算不足时跳过，避免单条规划拖数分钟。
+    _rb = _remaining_budget()
+    if _rb <= 1.0:
+        logger.info(
+            "trip_solver: total plan budget exhausted after first solve "
+            "(%.1fs), skipping recovery retry",
+            time.perf_counter() - _plan_t0,
+        )
+    else:
+        outcome = _recover_outcome(snapshot, outcome, min(budget_s, _rb))
 
     # R80：引擎盘退化（整天空白或无景点）→ 一次确定性升级重解（胜过回落 legacy）。
 
@@ -2065,10 +2237,18 @@ def generate_session_via_trip_solver(
         _degenerate_plan(getattr(outcome, "plan", None))
         and getattr(outcome, "plan", None) is not None
     ):
-        escalated = _escalate_degenerate(snapshot, outcome, budget_s)
+        _rb2 = _remaining_budget()
+        if _rb2 <= 1.0:
+            logger.info(
+                "trip_solver: total plan budget exhausted before escalation "
+                "(%.1fs), keeping current outcome",
+                time.perf_counter() - _plan_t0,
+            )
+        else:
+            escalated = _escalate_degenerate(snapshot, outcome, min(budget_s, _rb2))
 
-        if escalated is not None:
-            outcome = escalated
+            if escalated is not None:
+                outcome = escalated
 
     if _engine_declines(outcome, snapshot):
         # R24：只有引擎真解不出/必去不全时才回落（安全网；F-35 披露语义不变）。
@@ -3241,7 +3421,11 @@ def _escalate_degenerate(snapshot, outcome, budget_s):
         from .inputs.enrich import enrich
         from .model.solve import solve_snapshot
 
-        raised = max(float(budget_s or 0.0), LIVE_ESCALATION_BUDGET_S)
+        # 2026-12-05 回归：原式 max(budget, min(天花板, 3×budget)) 在 budget
+        # 很小时（3s）只给升级 9s，20s 天花板形同虚设——退化盘的最后一次
+        # 翻盘机会被削掉（r80 test_escalation_rejected_when_not_better 转红）。
+        # 升级重解是回落 legacy 前的最后一手，预算不低于升级天花板。
+        raised = max(LIVE_ESCALATION_BUDGET_S, float(budget_s or 0.0))
 
         enriched = enrich(snapshot, flag_times=_flag_times_for(snapshot))
 

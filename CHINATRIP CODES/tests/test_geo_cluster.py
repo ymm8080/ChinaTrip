@@ -61,6 +61,52 @@ def test_cluster_days_cap_boundary_just_under():
     assert cluster_days(cands, 1) == [0, 0, None]
 
 
+def test_cluster_days_merges_same_area_forced_k_split():
+    # 2026-12 用户实录（上海 2 日案）：上海中心大厦 / 东方明珠广播电视塔
+    # 同属陆家嘴、约 3km——k=2（当日窗口天数）不应把同片区簇硬拆成两簇，
+    # 否则分到两天（「一天不去同一片」）。强制补足 k 簇后的同片区合并。
+    cands = [
+        _c("上海中心大厦", 121.508, 31.234, "陆家嘴"),
+        _c("东方明珠广播电视塔", 121.533, 31.222, "陆家嘴"),
+    ]
+    assert cluster_days(cands, 1) == [0, 0]
+    assert cluster_days(cands, 2) == [0, 0]
+    assert cluster_days(cands, 3) == [0, 0]
+    assert area_labels(cands, cluster_days(cands, 2))[0] == "陆家嘴"
+
+
+def test_cluster_days_merges_tight_group_split_by_seed_count():
+    # 6 个紧凑相连点（~0.5km 间隔）+ k=2：强制 2 簇后同片区合并回一簇。
+    cands = [_c(f"陆家嘴景{i}", 121.50 + 0.005 * i, 31.23, "陆家嘴") for i in range(6)]
+    assert cluster_days(cands, 2) == [0] * 6
+    assert cluster_days(cands, 3) == [0] * 6
+
+
+def test_cluster_days_co_located_pair_beyond_seed_cap_stays_together():
+    # 2026-12-05 长安十二时辰案：k 个种子都落在远端锚附近，一对同址点
+    # （≈0.1km）双双超 10km 归属上限——旧实现双双 None、各自走无归属
+    # 路径被拆到不同天。同址/相连的 None 点必须自成一簇（同日）。
+    cands = [
+        _c("远端锚", 104.06, 30.66),  # 种子在这里
+        _c("长安十二时辰主题街区", 104.55, 30.72),  # ~48km，超种子覆盖
+        _c("长安十二时辰·唐宴", 104.5501, 30.7201),  # 与街区 ≈0.13km
+    ]
+    clusters = cluster_days(cands, 1)
+    assert clusters[0] == 0
+    assert clusters[1] is not None
+    assert clusters[1] == clusters[2], "同址点不得各自 None 漂到不同天"
+
+
+def test_cluster_days_lone_far_point_still_unassigned():
+    # 距离上限语义不变：孤零零的超限点（10km 内没有同类 None 点）仍 None。
+    cands = [
+        _c("锚", 104.06, 30.66),
+        _c("近", 104.06, 30.74),  # ~8.9km，正常归属
+        _c("独立远点", 104.55, 30.66),  # ~47km，附近无相邻点
+    ]
+    assert cluster_days(cands, 1) == [0, 0, None]
+
+
 def test_area_labels_fallback_to_index():
     cands = [_c("a", 121.5, 31.2), _c("b", 121.5, 31.21)]
     clusters = cluster_days(cands, 1)

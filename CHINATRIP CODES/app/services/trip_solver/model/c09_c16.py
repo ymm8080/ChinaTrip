@@ -86,8 +86,16 @@ def _add_same_venue_nesting(bundle: VarBundle, enriched: "EnrichedSnapshot") -> 
     snapshot = enriched.snapshot
     by_key = {c.cid: c for c in snapshot.candidates}
     by_key.update({c.poi_id: c for c in snapshot.candidates if c.poi_id})
+    # 引擎唯一口径（2026-12-05）：同址家族直接从坐标推导，不依赖
+    # `CandidateItem.same_venue` 是否被上游赋值——输入缝漏打锚时模型仍
+    # 会强制同日；显式锚优先（尊重测试/上游的定向绑定）。
+    from ..inputs.same_venue import same_venue_host_map
+
+    geometric_hosts = same_venue_host_map(snapshot.candidates)
     for guest in snapshot.candidates:
-        target_key = getattr(guest, "same_venue", None)
+        target_key = getattr(guest, "same_venue", None) or geometric_hosts.get(
+            guest.cid
+        )
         host = by_key.get(target_key)
         if host is None or host.cid == guest.cid:
             continue
@@ -95,10 +103,11 @@ def _add_same_venue_nesting(bundle: VarBundle, enriched: "EnrichedSnapshot") -> 
             pg = bundle.presence[(guest.cid, day)]
             ph = bundle.presence[(host.cid, day)]
             bundle.model.Add(pg <= ph)
-            if (
-                guest.category == "food"
-                and (host.poi_id or host.cid) in enriched.access_by_poi
-            ):
+            # 只有「宴秀嵌进街区窗」需要时间包住；演出/场馆体验只需同日
+            # （场次自有窗口，硬塞进宿主窗反而把它顶成不可行）。
+            if str(guest.category or "") != "food":
+                continue
+            if (host.poi_id or host.cid) in enriched.access_by_poi:
                 # Remote real food uses the F-22 solution-location anchor;
                 # its lunch/dinner may precede/follow the visit, not nest.
                 continue
@@ -301,6 +310,17 @@ def add_c09_meals(bundle: VarBundle, enriched: "EnrichedSnapshot") -> None:
 
             if meal["hosts"]:
                 model.Add(sum(meal["hosts"].values()) <= 1)
+            # R96（2026-12-05 用户令「LUNCH START CAN BE ADJUSTED FROM 11:30
+            # TO 12:30, OR LUNCH ARRANGED IN SITE PERIOD, BUT NOT 3PM」）：
+            # 远郊日占位午餐此前只有 11:00 到达地板、无上沿——游览晚收
+            # （如 13:30–15:30）时午饭被甩到 15:30 独立成卡。嵌套在景区
+            # 游览窗内（hosts=1，「游览途中用餐」）仍不受钟点限制；绑定真
+            # 餐馆（营业时间驱动）同豁免。仅独立占位卡必须 12:30 前开席。
+            hosted_any = model.NewBoolVar("mhost_%s_%d" % (slot, day))
+            if meal["hosts"]:
+                model.AddMaxEquality(hosted_any, list(meal["hosts"].values()))
+            else:
+                model.Add(hosted_any == 0)
 
             # R12 流式餐卡（2026-11-19 用户拍板「烤鸭店算景点，不是一定
             # 11:30；天安门后应该在去下一个景点的路上，不空等午餐卡」）：
@@ -314,6 +334,11 @@ def add_c09_meals(bundle: VarBundle, enriched: "EnrichedSnapshot") -> None:
                 model.Add(meal["bound_any"] == 0)
             if slot == "lunch":
                 model.Add(st >= REMOTE_LUNCH_EARLIEST).OnlyEnforceIf(remote_day)
+                # R96：远郊独立占位午餐仍受午饭开席上沿 12:30；嵌套景区
+                # （hosted_any）或绑定真餐馆才可越过（用户两条例外口径）。
+                model.Add(st <= MEAL_WINDOWS["lunch"][1]).OnlyEnforceIf(
+                    [remote_day, lit, meal["bound_any"].Not(), hosted_any.Not()]
+                )
                 model.Add(st >= lo).OnlyEnforceIf(
                     [remote_day.Not(), meal["bound_any"].Not()]
                 )

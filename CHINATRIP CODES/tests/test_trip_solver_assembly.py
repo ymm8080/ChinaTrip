@@ -338,7 +338,17 @@ def test_disclosures_bilingual_and_no_fallback_wording():
     assert any("want" in line for line in en)
     assert not any("未收敛" in line for line in zh + en)
     plan = assemble(solution, snapshot)
-    assert plan.assumptions == zh
+    # 装配期除了 render_disclosures，还会追加两类留痕：intake 腿注释与
+    # R87 车程间隔顺延/收口注释（enforce_travel_gaps）。原先断言「逐条相等」
+    # 只在没有顺延发生时成立，一有顺延就红——改成「披露前缀一致 + 追加行
+    # 只允许是已知装配注释」，披露仍必须逐条对上。
+    assert plan.assumptions[: len(zh)] == zh
+    extra = plan.assumptions[len(zh) :]
+    assert all(
+        line.startswith("第")
+        and ("已按车程间隔顺延" in line or "按车程间隔收口" in line)
+        for line in extra
+    ), extra
 
 
 def test_disclosures_all_placed_line():
