@@ -155,6 +155,7 @@ from app.services.task_queue import TaskStore, get_task_store
 from app.services.trains import get_train_service
 from app.services.translate import TranslationService
 from app.services.trip_orchestrator.nlu import (
+    _norm_site_name,
     _restart_named_musts,
     _restart_route_only,
 )
@@ -1479,6 +1480,46 @@ def _next_monday_beijing_iso() -> str:
     return (today + timedelta(days=ahead)).isoformat()
 
 
+def _plan_start_site_confirm_body(session: PlanSession) -> dict:
+    """景点清单确认轮的 /plan/start 响应体——生成前候选卡与生成后确认卡共用。
+
+    生成前卡（site_list_preconfirm）还没排行程，这里不能碰 plan 字段；H5
+    只按 state + sites + site_groups 出卡（planRenderReply 先于行程卡分支）。
+    """
+    body: dict = {"session_id": session.session_id, "state": session.state}
+    gated_sites = _site_status_gate(session, session.pending_sites)
+    body["sites"] = gated_sites
+    body["sites_source"] = session.pending_sites_source
+    body["site_cities"] = {
+        n: _canonical_city((getattr(session, "site_cities", None) or {}).get(n, ""))
+        for n in _site_card_names(session)
+    }
+    body["site_kinds"] = {
+        n: (getattr(session, "site_kinds", None) or {}).get(n, "sight")
+        for n in _site_card_names(session)
+    }
+    body["site_names_en"] = _site_names_en_payload(session)
+    if session.pending_sites_source == "plan":
+        # 按城市分组 + 心愿单面 + 每城「未纳入」备选 + 每城容量。
+        body["site_groups"] = _site_groups_payload(session)
+        body["site_capacity"] = _site_capacity_payload(session)
+    # R25：文字日程（site_days 非空）→ 同一张卡上问顺序选边
+    _sd = {
+        str(n): int(d)
+        for n, d in (getattr(session, "site_days", None) or {}).items()
+        if str(n) in set(gated_sites) and isinstance(d, int) and d > 0
+    }
+    if _sd:
+        body["sequence_ask"] = {
+            "days": _sd,
+            "options": ["keep", "replan", "both"],
+        }
+    if session.history and session.history[-1].role == "assistant":
+        body["reply"] = session.history[-1].content
+    body["clarify"] = clarify_questions(session)
+    return body
+
+
 @router.post("/plan/start")
 async def start_plan(
     request: PlanStartRequest,
@@ -1853,6 +1894,102 @@ async def start_plan(
         and not _no_route_info
     ):
         return {"state": "intake", "start_date_hint": text_date}
+    # 2026-12-05（用户令「initial planning take too long. fix」）：纯表单
+    # + confirm_sites 开局此前必进 CP-SAT 缝先跑完整生成（生产 /plan/start
+    # 实测 90.7s），完了才由 _save_session 开生成后确认卡。这里复用 legacy
+    # agent.start(confirm_sites_first=True) 同款 fast path：plan-less 会话
+    # → open_site_list_preconfirm 从候选主池秒级出卡，用户确认后由
+    # _confirm_preplan 才跑一次完整生成（legacy / 引擎缝各自按既有口径收口）。
+    # 链接 / 带图 / brief 读点轮要先跑自己的确认卡，不能抢它们的卡，故排除。
+    preconfirm_session: PlanSession | None = None
+    if (
+        request.confirm_sites
+        and not request.images
+        and not _has_link
+        and not _will_mine_sites_via_llm
+        and not (start_brief or "").strip()
+        and start_cities
+        and ts_days > 0
+        and request.start_date
+    ):
+        try:
+            from app.services.lang_ctx import SUPPORTED
+
+            _cand = PlanSession(
+                session_id=uuid.uuid4().hex,
+                device_id=x_device_id,
+                account_id=account,
+                cities=[_normalize_city(c) for c in start_cities if c and c.strip()],
+                days=ts_days,
+                preferences=request.preferences or "",
+                start_date=request.start_date,
+                city_days={
+                    _normalize_city(k): v
+                    for k, v in (ts_city_days or {}).items()
+                    if isinstance(v, int) and v >= 1
+                },
+                origin_days=max(0, int(start_origin_days or 0)),
+                intercity_mode=(
+                    request.intercity_mode
+                    if request.intercity_mode in ("train", "flight")
+                    else "auto"
+                ),
+                lang=request.lang if request.lang in SUPPORTED else None,
+                arrival_no=(ts_arrival_no or "").strip().upper() or None,
+                arrival_time=(request.arrival_time or "").strip() or None,
+                departure_no=(ts_departure_no or "").strip().upper() or None,
+                departure_time=(request.departure_time or "").strip() or None,
+                arrival_date=(request.arrival_date or "").strip() or None,
+                departure_date=(request.departure_date or "").strip() or None,
+                intake_done=bool(request.intake),
+                confirm_sites=True,
+            )
+            _cand.history.append(
+                ChatMessage(
+                    role="user",
+                    content=(
+                        f"帮我规划行程：{_cand.days} 天，"
+                        f"城市：{'、'.join(_cand.cities) or '（城市未定）'}；"
+                        f"偏好：{_cand.preferences or '无'}"
+                    ),
+                )
+            )
+            if agent.open_site_list_preconfirm(_cand):
+                preconfirm_session = _cand
+            else:
+                logger.info(
+                    "plan/start: preconfirm declined; seam/legacy serves "
+                    "(dev=%s cities=%s days=%s)",
+                    x_device_id,
+                    start_cities,
+                    ts_days,
+                )
+        except Exception:
+            logger.warning(
+                "plan/start preconfirm site list open failed; seam/legacy serves",
+                exc_info=True,
+            )
+    if preconfirm_session is not None:
+        if _defaulted_start:
+            # 默认下周一不是用户给的日期；卡片不显 assumptions，落会话随
+            # 确认后的首版行程一起披露（与正常生成首屏同口径）。
+            preconfirm_session.assumptions.append(
+                L(
+                    f"表单未提供出发日期，已按下周一 {request.start_date} 起排；"
+                    "要换日期，改表单「开始日期」重新规划即可。",
+                    f"No start date was supplied, so the trip starts "
+                    f"{request.start_date} (next Monday) by default — change the "
+                    "start date in the form to re-plan.",
+                )
+            )
+        _save_session(agent, store, preconfirm_session)
+        logger.info(
+            "plan/start: preconfirm served in fast path (dev=%s sid=%s sites=%s)",
+            x_device_id,
+            preconfirm_session.session_id,
+            len(preconfirm_session.pending_sites),
+        )
+        return _plan_start_site_confirm_body(preconfirm_session)
     # P3 seam (F-35/F-42, default legacy = zero behavior change): when
     # TRIP_SOLVER=cpsat and the serving stack is ready, generate through
     # the model engine in a worker thread; any failure falls back to the
@@ -2262,37 +2399,7 @@ async def start_plan(
         body["clarify"] = clarify_questions(session)
         return body
     if session.state == "site_confirm":
-        body["sites"] = session.pending_sites
-        body["sites_source"] = session.pending_sites_source
-        body["site_cities"] = {
-            n: _canonical_city((getattr(session, "site_cities", None) or {}).get(n, ""))
-            for n in _site_card_names(session)
-        }
-        body["site_kinds"] = {
-            n: (getattr(session, "site_kinds", None) or {}).get(n, "sight")
-            for n in _site_card_names(session)
-        }
-        body["site_names_en"] = _site_names_en_payload(session)
-        if session.pending_sites_source == "plan":
-            # 景点清单确认轮（2026-11-29）：按城市分组 + 心愿单面 + 每城
-            # 「未纳入」备选 + 每城容量（2026-12-03 超选扣减口径）。
-            body["site_groups"] = _site_groups_payload(session)
-            body["site_capacity"] = _site_capacity_payload(session)
-        # R25：文字日程（site_days 非空）→ 同一张卡上问顺序选边
-        _sd = {
-            str(n): int(d)
-            for n, d in (getattr(session, "site_days", None) or {}).items()
-            if str(n) in set(session.pending_sites) and isinstance(d, int) and d > 0
-        }
-        if _sd:
-            body["sequence_ask"] = {
-                "days": _sd,
-                "options": ["keep", "replan", "both"],
-            }
-        if session.history and session.history[-1].role == "assistant":
-            body["reply"] = session.history[-1].content
-        body["clarify"] = clarify_questions(session)
-        return body
+        return _plan_start_site_confirm_body(session)
     # R25d：both 选边后的引擎自排版会话号（H5 据此渲染「查看引擎版」）
     if getattr(session, "alt_session_id", None):
         body["alt_session_id"] = session.alt_session_id
@@ -3381,22 +3488,77 @@ def _site_list_round_open(session) -> bool:
     )
 
 
+def _site_status_gate(session, names: list[str]) -> list[str]:
+    """确认卡 proposal 前 status 闸：库里明确下线/退役的名字不进卡。
+
+    2026-12-05 用户令「we should hv status gate」。口径：
+    - 只按「城市 + 精确名/别名」判下线，不做包含匹配——同城 active 的
+      「北外滩国客中心」不能被 inactive 的「…沙滩嘉年华」带下去。
+    - 库里查不到 / 有 active 同名行 / store 不可达时都保留（用户自建点与
+      故障降级不误杀）；只静默剔除，不改写会话结构。
+    """
+    names = [n for n in names if n]
+    if not names:
+        return []
+    try:
+        store = get_poi_detail_store()
+        city_of = getattr(session, "site_cities", None) or {}
+        default_cities = [
+            _canonical_city(c) for c in (getattr(session, "cities", None) or []) if c
+        ]
+        default_city = default_cities[0] if len(default_cities) == 1 else ""
+        kept: set[str] = set()
+        for name in names:
+            city = _canonical_city(city_of.get(name)) or default_city
+            if not city:
+                # 多城会话里没标城的点无法安全判重名，宁可保留。
+                kept.add(name)
+                continue
+            retired = {
+                _norm_site_name(n) for n in (store.nonactive_names(city) or set()) if n
+            }
+            if _norm_site_name(name) not in retired:
+                kept.add(name)
+                continue
+            try:
+                alive = store.candidate_by_name(city, name)
+            except Exception:
+                alive = None
+            if alive is None:
+                logger.info("plan: site status gate dropped %s / %s", city, name)
+                continue
+            kept.add(name)
+        return [n for n in names if n in kept]
+    except Exception:
+        logger.warning(
+            "plan: site status gate unavailable; keeping names", exc_info=True
+        )
+        return names
+
+
 def _site_card_names(session) -> list[str]:
     """确认卡上的全部地名：待确认清单 + 「未纳入」备选 + 心愿单面（英文名/
-    城市/类别映射同样覆盖备选与心愿）。"""
-    return [
-        *session.pending_sites,
-        *(
-            name
-            for names in (getattr(session, "pending_site_wishes", None) or {}).values()
-            for name in names
-        ),
-        *(
-            name
-            for names in (getattr(session, "pending_site_alts", None) or {}).values()
-            for name in names
-        ),
-    ]
+    城市/类别映射同样覆盖备选与心愿）。status 闸在出卡前统一过一遍。"""
+    return _site_status_gate(
+        session,
+        [
+            *session.pending_sites,
+            *(
+                name
+                for names in (
+                    getattr(session, "pending_site_wishes", None) or {}
+                ).values()
+                for name in names
+            ),
+            *(
+                name
+                for names in (
+                    getattr(session, "pending_site_alts", None) or {}
+                ).values()
+                for name in names
+            ),
+        ],
+    )
 
 
 def _site_groups_payload(session) -> list[dict]:
@@ -3422,10 +3584,6 @@ def _site_groups_payload(session) -> list[dict]:
     def _from_wishlist(name: str) -> bool:
         return any(_same_site(name, w) for w in absorbed)
 
-    groups: dict[str, list[str]] = {}
-    for name in session.pending_sites:
-        city = _canonical_city((getattr(session, "site_cities", None) or {}).get(name))
-        groups.setdefault(city, []).append(name)
     # 备选/心愿键同样归一——存量会话/旧写入的键可能带「市」尾，按规范键对上
     alts: dict[str, list[str]] = {}
     for key, names in (getattr(session, "pending_site_alts", None) or {}).items():
@@ -3433,6 +3591,26 @@ def _site_groups_payload(session) -> list[dict]:
     wishes: dict[str, list[str]] = {}
     for key, names in (getattr(session, "pending_site_wishes", None) or {}).items():
         wishes.setdefault(_canonical_city(key), []).extend(names)
+    # 卡面四面共用同一道 status 闸：inactive 的名字一律不 proposal（含旧会话
+    # 快照、用户点名/心愿/备选各面），active 同名与库外自建点照常保留。
+    allowed = set(
+        _site_status_gate(
+            session,
+            [
+                *session.pending_sites,
+                *[n for names in wishes.values() for n in names],
+                *[n for names in alts.values() for n in names],
+            ],
+        )
+    )
+    alts = {k: [n for n in v if n in allowed] for k, v in alts.items()}
+    wishes = {k: [n for n in v if n in allowed] for k, v in wishes.items()}
+    groups: dict[str, list[str]] = {}
+    for name in session.pending_sites:
+        if name not in allowed:
+            continue
+        city = _canonical_city((getattr(session, "site_cities", None) or {}).get(name))
+        groups.setdefault(city, []).append(name)
     out: list[dict] = []
     for city, names in groups.items():
         # 心愿面与已排面互斥：清单轮开着时用户加了点、sync 重写清单后，
@@ -3532,7 +3710,8 @@ def _plan_turn_body(
         "session_id": session.session_id,
     }
     if session.state == "site_confirm":
-        body["sites"] = session.pending_sites
+        gated_sites = _site_status_gate(session, session.pending_sites)
+        body["sites"] = gated_sites
         body["sites_source"] = session.pending_sites_source
         body["site_cities"] = {
             n: _canonical_city((getattr(session, "site_cities", None) or {}).get(n, ""))
@@ -3552,7 +3731,7 @@ def _plan_turn_body(
         _sd = {
             str(n): int(d)
             for n, d in (getattr(session, "site_days", None) or {}).items()
-            if str(n) in set(session.pending_sites) and isinstance(d, int) and d > 0
+            if str(n) in set(gated_sites) and isinstance(d, int) and d > 0
         }
         if _sd:
             body["sequence_ask"] = {
