@@ -719,3 +719,203 @@ def test_bundle_cross_city_days_untouched():
     assert notes == []
     assert bj["day"] == 3
     assert anchor["day"] == 2
+
+
+# --- ⑧ 慕田峪↔八达岭长城替代组（2026-12-05 用户拍板「两段长城应该互斥，
+#     不能排在一起」）--------------------------------------------------------
+# 同城两段长城是同一「登长城」体验的两个选址（直线 ~60km，远超泛化 30km
+# 闸），用户未指定优先正主：组内按评分/梯队/先到先得裁决，一次行程只留一处。
+
+
+def _great_wall_cards():
+    from app.services.itinerary.models import GeoPoint, VisitItem
+
+    mutianyu = VisitItem(
+        item_id="v-mty",
+        name="慕田峪长城",
+        category="historic",
+        city="北京",
+        location=GeoPoint(lon=116.568, lat=40.432),
+        day=2,
+    )
+    badaling = VisitItem(
+        item_id="v-bdl",
+        name="八达岭长城",
+        category="historic",
+        city="北京",
+        location=GeoPoint(lon=116.016, lat=40.356),
+        day=3,
+    )
+    return mutianyu, badaling
+
+
+def test_substitute_great_wall_pair_is_twin():
+    """慕田峪 vs 八达岭 ~60km：替代组无地理闸，候选层/行程层都判孪生。"""
+    a = _cs("慕田峪长城", 116.568, 40.432, "北京", cat="historic")
+    b = _cs("八达岭长城", 116.016, 40.356, "北京", cat="historic")
+    assert _substitute_dup(a["name"], b["name"], "北京", "北京") is True
+    assert _cand_twin(a, b) is True
+
+    from app.services.agent.plan import _dedupe_visit_keepers, _same_visit
+
+    mutianyu, badaling = _great_wall_cards()
+    assert _same_visit(mutianyu, badaling) is True
+    keepers, dropped = _dedupe_visit_keepers([mutianyu, badaling])
+    assert len(keepers) == 1
+    assert dropped == ["八达岭长城"]  # 平手先到先得：慕田峪 selection 序先行
+
+
+def test_substitute_great_wall_suffix_variants():
+    """带「景区/旅游区」尾缀的挂牌行归一后同样命中组内互斥。"""
+    assert _substitute_dup("慕田峪长城旅游区", "八达岭长城景区", "北京", "北京")
+
+
+def test_substitute_great_wall_cross_city_not_blocked():
+    """异地同名不误伤（城市闸先行）。"""
+    a = _cs("慕田峪长城", 116.568, 40.432, "北京", cat="historic")
+    other = _cs("八达岭长城", 116.016, 40.356, "河北", cat="historic")
+    assert _substitute_dup(a["name"], other["name"], "北京", "河北") is False
+    assert _cand_twin(a, other) is False
+
+
+def test_substitute_great_wall_only_exact_sites_in_group():
+    """其余长城段/附属场馆/餐住行不入组——用户只点名这两段，不扩张。"""
+    from app.services.agent.plan import _substitute_group
+
+    a = _cs("慕田峪长城", 116.568, 40.432, "北京", cat="historic")
+    assert _substitute_group("慕田峪长城") == "greatwall"
+    assert _substitute_group("八达岭长城") == "greatwall"
+    for name, cat in [
+        ("八达岭古长城(残长城)", "historic"),
+        ("八达岭水关长城景区", "historic"),
+        ("八达岭野生动物世界", "theme_park"),
+        ("慕田峪长城索道滑道", "attraction"),
+        ("北京慕田峪长城酒店", "hotel"),
+        ("居庸关长城", "historic"),
+        ("司马台长城", "historic"),
+        ("箭扣长城", "historic"),
+        ("黄花城水长城", "historic"),
+        ("长城", "historic"),
+    ]:
+        assert _substitute_group(name, cat) is None, name
+        assert _cand_twin(a, _cs(name, 116.2, 40.4, "北京", cat=cat)) is False, name
+
+
+def test_substitute_great_wall_delivery_dedupe_across_days():
+    """交付闸：两段长城同排两天时 dedupe_plan_visits 必合并掉后一段。"""
+    from app.services.agent.plan import dedupe_plan_visits
+    from app.services.itinerary.models import DayPlan, ItineraryPlan
+
+    mutianyu, badaling = _great_wall_cards()
+    plan = ItineraryPlan(
+        itinerary_id="it_greatwall_test",
+        cities=["北京"],
+        days=[
+            DayPlan(day=2, base_city="北京", items=[mutianyu]),
+            DayPlan(day=3, base_city="北京", items=[badaling]),
+        ],
+    )
+    assert dedupe_plan_visits(plan) == ["八达岭长城"]
+    remaining = [i.name for d in plan.days for i in d.items]
+    assert remaining == ["慕田峪长城"]
+
+
+# --- ⑨ 景点确认卡互斥闸（2026-12-05 二令「site card 同时挂慕田峪/八达岭/
+#     长城」）：生成前秒级候选卡、备选面、心愿面、已排面统一走
+#     _site_card_exclusive，替代组不再只在站级/交付级生效。---------------
+
+
+def _wall_card_store():
+    class Store:
+        ROWS = [
+            {"name": n, "city": "北京", "category": "historic"}
+            for n in (
+                "慕田峪长城",
+                "八达岭长城",
+                "长城",
+                "八达岭慕田峪长城旅游区",
+                "居庸关长城",
+            )
+        ]
+
+        def top_pois_in_city(self, city, limit=30, *, exclude_food=True):
+            return [dict(r) for r in self.ROWS if r["city"] == city][:limit]
+
+        def display_names_en(self, names):
+            return {}
+
+        def candidate_by_name(self, city, name):
+            return None
+
+        def match_text_names(self, city, text, *, limit=8):
+            return []
+
+        def nonactive_names(self, city):
+            return set()
+
+    return Store()
+
+
+def test_site_card_exclusive_predicate():
+    """同实体/同具名替代组互斥；异地、其余长城段不误伤。"""
+    from app.services.agent.plan import _site_card_exclusive
+
+    def x(a, b, ca="北京", cb="北京"):
+        return _site_card_exclusive(a, b, city_a=ca, city_b=cb)
+    assert x("慕田峪长城", "八达岭长城") is True
+    assert x("慕田峪长城", "八达岭慕田峪长城旅游区") is True
+    assert x("慕田峪长城", "长城") is True
+    assert x("慕田峪长城", "八达岭长城", cb="河北") is False
+    assert x("慕田峪长城", "居庸关长城") is False
+
+
+def test_preconfirm_site_card_great_wall_only_one():
+    """生成前卡：三段长城 + 合并挂牌行只留首位的慕田峪，备选面也不冒其余。"""
+    from app.services.agent.plan import PlanningAgent, PlanSession
+
+    agent = PlanningAgent(None, poi_details=_wall_card_store())
+    agent._trip_items = None
+    session = PlanSession(
+        session_id="s-greatwall-card",
+        device_id="d",
+        cities=["北京"],
+        days=2,
+        confirm_sites=True,
+    )
+    assert agent.open_site_list_preconfirm(session) is True
+    walls = {"慕田峪长城", "八达岭长城", "长城", "八达岭慕田峪长城旅游区"}
+    assert [n for n in session.pending_sites if n in walls] == ["慕田峪长城"]
+    alts = session.pending_site_alts.get("北京", [])
+    assert not (set(alts) & walls)
+    assert "居庸关长城" in session.pending_sites  # 未点名的其它长城段照常可亮
+
+
+def test_site_list_alts_great_wall_exclusive_against_planned():
+    """备选面：已排慕田峪时八达岭/泛行/合并挂牌全不出 chip。"""
+    from app.services.agent.plan import PlanningAgent, PlanSession
+
+    agent = PlanningAgent(None, poi_details=_wall_card_store())
+    agent._trip_items = None
+    session = PlanSession(
+        session_id="s-greatwall-alts", device_id="d", cities=["北京"], days=1
+    )
+    assert agent._site_list_alts(session, {"北京": ["慕田峪长城"]}) == {
+        "北京": ["居庸关长城"]
+    }
+
+
+def test_plan_site_card_group_merges_great_wall():
+    """已排面（老会话/引擎残留）：同卡只亮一处长城。"""
+    from app.services.itinerary.models import DayPlan, ItineraryPlan
+    from app.services.trip_orchestrator.rounds import _plan_site_names_by_city
+
+    mutianyu, badaling = _great_wall_cards()
+    plan = ItineraryPlan(
+        itinerary_id="it-greatwall-card",
+        cities=["北京"],
+        days=[
+            DayPlan(day=1, base_city="北京", items=[mutianyu]),
+            DayPlan(day=2, base_city="北京", items=[badaling]),
+        ],
+    )
+    assert _plan_site_names_by_city(plan) == {"北京": ["慕田峪长城"]}

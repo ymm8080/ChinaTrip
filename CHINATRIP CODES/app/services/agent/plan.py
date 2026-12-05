@@ -3891,6 +3891,31 @@ def _same_site(a: str, b: str) -> bool:
     return len(fa) >= 4 and sorted(fa) == sorted(fb)
 
 
+def _site_card_exclusive(
+    a: str,
+    b: str,
+    *,
+    city_a: object = None,
+    city_b: object = None,
+    cat_a: object = None,
+    cat_b: object = None,
+) -> bool:
+    """景点确认卡候选互斥判据（2026-12-05 用户令「site card 同时挂了
+    慕田峪/八达岭/长城」）：同一实体（_same_site）或同一**具名**体验组
+    （_substitute_group 同名，同城）都只留一个。卡面候选按此逐位过滤，
+    修的是生成前秒级候选卡只按精确名去重的缺口；不改 _same_site /
+    _name_dup 语义，心愿点名仍不被已排替代点冒充（站级去重照旧走
+    _substitute_dup 全通道）。只走具名组、不带泛化品类组——候选卡无坐标，
+    泛化通道缺坐标退同城判定会误伤普通同类点。"""
+    if _same_site(a, b):
+        return True
+    ga, gb = _substitute_group(a, cat_a), _substitute_group(b, cat_b)
+    if ga is None or ga != gb:
+        return False
+    ca, cb = _norm_city_key(city_a), _norm_city_key(city_b)
+    return not (ca and cb and ca != cb)
+
+
 def _contained_twin_pair(a: str, b: str) -> tuple[str, str] | None:
     """严格包含对（2026-11-17 用户「万国建筑博览群 IS DUPLICATE OF THE
     BUND…任何有包含关系的景点 EXCLUSIVE IN THE PLANNING PAGE」）：归一后
@@ -4199,6 +4224,31 @@ def _palace_park_group(name: object, category: object = None) -> str | None:
     return None
 
 
+# 长城替代组（2026-12-05 用户拍板「慕田峪长城和八达岭长城应该互斥，不能
+# 排在一起」）：同城两段长城是同一「登长城」体验的不同选址（相距 ~60km，
+# 远超市内 30km 泛化闸，靠地理闸拦不住），一次行程只取其一。名字走归一后
+# 精确匹配（慕田峪长城 / 八达岭长城，带「景区/旅游区」尾缀的挂牌行归一后
+# 同样命中），不做子串——「八达岭古长城(残长城)」「八达岭水关长城景区」
+# 「八达岭野生动物世界」「慕田峪长城索道滑道」「北京慕田峪长城酒店」等是
+# 不同点，不入组；其余长城段（居庸关/司马台/箭扣/黄花城水长城）用户未点名
+# 不扩张。餐住行豁免。组内无正主（用户未指定优先），按评分/梯队正常裁决。
+# 2026-12-05 二令（site card 同时挂三段长城）：补收「八达岭慕田峪长城
+# 旅游区」合并挂牌行——归一后「八达岭慕田峪长城」，它与八达岭长城不是
+# 子串关系，不补收就会绕过互斥再冒一张卡。
+_GREAT_WALL_NAMES: frozenset[str] = frozenset(
+    {"慕田峪长城", "八达岭长城", "八达岭慕田峪长城"}
+)
+
+
+def _great_wall_group(name: object, category: object = None) -> str | None:
+    if str(category or "").strip().lower() in ("food", "hotel"):
+        return None
+    s = _norm_site_name(str(name or "").strip())
+    if s in _GREAT_WALL_NAMES:
+        return "greatwall"
+    return None
+
+
 def _substitute_group(name: object, category: object = None) -> str | None:
     """具名体验组匹配：名字命中组词素返回组id（熊猫组/宫宴餐秀组/浦江
     游览组/双塔组）；未命中 None。具名组用于「词素即体验本体、相距再远
@@ -4215,6 +4265,9 @@ def _substitute_group(name: object, category: object = None) -> str | None:
     palace = _palace_park_group(s, category)
     if palace is not None:
         return palace
+    great_wall = _great_wall_group(s, category)
+    if great_wall is not None:
+        return great_wall
     return _tower_pair_group(s, category)
 
 

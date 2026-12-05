@@ -161,16 +161,26 @@ def _canonical_city(name: str) -> str:
 
 
 def _plan_site_names_by_city(plan) -> dict[str, list[str]]:
-    """行程里的景点卡（按天/时刻顺序）→ 城市（规范形）→ 景点名（行程序，去重）。"""
+    """行程里的景点卡（按天/时刻顺序）→ 城市（规范形）→ 景点名（行程序，去重）。
+
+    2026-12-05：卡面也吃互斥闸——老会话/引擎残留若把两段长城都排进
+    行程，确认卡只亮先到的那处，避免「互斥组在卡上并存」。"""
+    from app.services.agent.plan import _site_card_exclusive
+
     groups: dict[str, list[str]] = {}
     for day in plan.days:
         for item in day.items:
             if not _is_site_card(item):
                 continue
             name = str(item.name).strip()
-            names = groups.setdefault(_canonical_city(getattr(item, "city", "")), [])
-            if name not in names:
-                names.append(name)
+            city = _canonical_city(getattr(item, "city", ""))
+            names = groups.setdefault(city, [])
+            if any(
+                _site_card_exclusive(name, prev, city_a=city, city_b=city)
+                for prev in names
+            ):
+                continue
+            names.append(name)
     return groups
 
 
@@ -367,7 +377,7 @@ class RoundsMixin:
         store = self._poi_details
         if store is None or not hasattr(store, "top_pois_in_city"):
             return False
-        from app.services.agent.plan import _same_site
+        from app.services.agent.plan import _site_card_exclusive
 
         cap = self._site_capacity_by_city(session)
         blocked_named = [*(session.must_visits or []), *(session.avoid_sites or [])]
@@ -379,22 +389,48 @@ class RoundsMixin:
                 rows = store.top_pois_in_city(city, limit=_SITE_LIST_ALT_POOL) or []
             except Exception:
                 rows = []
-            head: list[str] = []
-            rest: list[str] = []
+            head: list[tuple[str, str]] = []
+            rest: list[tuple[str, str]] = []
             for row in rows:
                 name = str(row.get("name") or "").strip()
-                if not name or (row.get("category") or "") == "food":
+                category = str(row.get("category") or "")
+                if not name or category == "food":
                     continue
-                if name in head or name in rest:
+                if any(name == n for n, _ in [*head, *rest]):
                     continue
-                if any(_same_site(name, b) for b in blocked_named if b):
+                if any(
+                    _site_card_exclusive(name, b, city_a=key, cat_a=category)
+                    for b in blocked_named
+                    if b
+                ):
                     continue
                 is_head = self._is_headliner_row(store, row)
-                (head if is_head else rest).append(name)
-            take = (head + rest)[:limit]
+                (head if is_head else rest).append((name, category))
+            # 互斥闸（2026-12-05 用户令「site card 同时挂慕田峪/八达岭/长城」）：
+            # 头部行先、池序次之，逐位只留首个；同实体/同具名体验组的其余行
+            # （「长城」泛行、「八达岭慕田峪长城旅游区」合并挂牌、八达岭长城）
+            # 整条出候选，不再挤进「未纳入」面。
+            accepted: list[str] = []
+            cat_of: dict[str, str] = {}
+            for name, category in [*head, *rest]:
+                if any(
+                    _site_card_exclusive(
+                        name,
+                        prev,
+                        city_a=key,
+                        city_b=key,
+                        cat_a=category,
+                        cat_b=cat_of[prev],
+                    )
+                    for prev in accepted
+                ):
+                    continue
+                accepted.append(name)
+                cat_of[name] = category
+            take = accepted[:limit]
             if not take:
                 continue
-            alt_take = (head + rest)[limit : limit + _SITE_LIST_MAX_ALTS]
+            alt_take = accepted[limit : limit + _SITE_LIST_MAX_ALTS]
             for name in take:
                 if name in pending:
                     continue
@@ -479,7 +515,7 @@ class RoundsMixin:
         行程里、已是必去（未排上的必去另有「想去」面）、心愿单面（
         extra_blocked）或用户已排除的不列；行程里没有该城的景点就不列
         （无可对比）。"""
-        from app.services.agent.plan import _same_site
+        from app.services.agent.plan import _site_card_exclusive
 
         store = self._poi_details
         if store is None or not hasattr(store, "top_pois_in_city"):
@@ -501,21 +537,47 @@ class RoundsMixin:
                 rows = store.top_pois_in_city(city, limit=_SITE_LIST_ALT_POOL) or []
             except Exception:
                 rows = []
-            head: list[str] = []
-            rest: list[str] = []
+            key = _canonical_city(city)
+            head: list[tuple[str, str]] = []
+            rest: list[tuple[str, str]] = []
             for row in rows:
                 name = str(row.get("name") or "").strip()
-                if not name or (row.get("category") or "") == "food":
+                category = str(row.get("category") or "")
+                if not name or category == "food":
                     continue
-                if name in head or name in rest:
+                if any(name == n for n, _ in [*head, *rest]):
                     continue
-                if any(_same_site(name, b) for b in blocked if b):
+                if any(
+                    _site_card_exclusive(name, b, city_a=key, cat_a=category)
+                    for b in blocked
+                    if b
+                ):
                     continue
                 is_head = self._is_headliner_row(store, row)
-                (head if is_head else rest).append(name)
-            picked = (head + rest)[:_SITE_LIST_MAX_ALTS]
+                (head if is_head else rest).append((name, category))
+            # 备选面同样吃互斥闸：已排慕田峪时八达岭/「长城」泛行/两地合并
+            # 挂牌都不作 chip（2026-12-05 用户令），备选之间也不互撞。
+            picked: list[str] = []
+            cat_of: dict[str, str] = {}
+            for name, category in [*head, *rest]:
+                if any(
+                    _site_card_exclusive(
+                        name,
+                        prev,
+                        city_a=key,
+                        city_b=key,
+                        cat_a=category,
+                        cat_b=cat_of[prev],
+                    )
+                    for prev in picked
+                ):
+                    continue
+                picked.append(name)
+                cat_of[name] = category
+                if len(picked) >= _SITE_LIST_MAX_ALTS:
+                    break
             if picked:
-                out[_canonical_city(city)] = picked
+                out[key] = picked
         return out
 
     def _site_list_wishes(
@@ -528,7 +590,7 @@ class RoundsMixin:
         列。空城行：单城行程归该城，多城行程定不出城就不猜（宁缺不错排）。"""
         if self._trip_items is None:
             return {}
-        from app.services.agent.plan import _same_site, logger
+        from app.services.agent.plan import _site_card_exclusive, logger
 
         cur_itin = session.plan.itinerary_id if session.plan else None
         account = getattr(session, "account_id", None)
@@ -544,6 +606,9 @@ class RoundsMixin:
             if r.get("itinerary_id") != cur_itin
         ]
         planned = [n for names in groups.values() for n in names]
+        city_of_planned = {
+            n: _canonical_city(c) for c, names in groups.items() for n in names
+        }
         planned_cities = {_canonical_city(c) for c in groups}
         single_city = next(iter(planned_cities)) if len(planned_cities) == 1 else ""
         out: dict[str, list[str]] = {}
@@ -553,17 +618,31 @@ class RoundsMixin:
                 continue
             if row.get("exclusion_flag"):
                 continue
-            if any(_same_site(name, b) for b in planned if b):
-                continue
-            if any(_same_site(name, a) for a in (session.avoid_sites or []) if a):
-                continue
             city = _canonical_city(str(row.get("city") or ""))
             if city not in planned_cities:
                 if city or not single_city:
                     continue
                 city = single_city
+            # 心愿面同样吃互斥闸：已排慕田峪时心愿里的八达岭不在卡上并列。
+            if any(
+                _site_card_exclusive(
+                    name, b, city_a=city, city_b=city_of_planned.get(b)
+                )
+                for b in planned
+                if b
+            ):
+                continue
+            if any(
+                _site_card_exclusive(name, a, city_a=city)
+                for a in (session.avoid_sites or [])
+                if a
+            ):
+                continue
             bucket = out.setdefault(city, [])
-            if any(_same_site(name, b) for b in bucket):
+            if any(
+                _site_card_exclusive(name, b, city_a=city, city_b=city)
+                for b in bucket
+            ):
                 continue
             bucket.append(name)
         return {
