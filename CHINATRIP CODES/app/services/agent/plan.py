@@ -6219,22 +6219,37 @@ def _meal_anchor(
     limit = _minutes_of(at) if at is not None else 24 * 60
     anchor: VisitItem | None = None
     anchor_end: int | None = None
+    containing: VisitItem | None = None
     for item in day_plan.items:
         if isinstance(item, TransferItem):
             anchor, anchor_end = None, None
+            containing = None
             continue
         if not isinstance(item, VisitItem) or item.location is None:
             continue
         if is_lunch_placeholder(item) or is_dinner_placeholder(item):
             continue
+        start = _minutes_of(item.start_time)
         end = _item_end_minutes(item)
-        if end is None or end > limit:
+        if end is None:
+            continue
+        # 铁律 1 同址餐饮融合嵌套（2026-11-14 拍板，餐卡不独占景点时间）：
+        # 嵌套餐位落在某观光/开放卡窗内时，锚回「容纳本卡的那一张」而非
+        # 只认 end<=at 的前一站——此前容纳卡因 end>limit 被跳过，
+        # anchor_location 落空，rules.is_same_venue_food_pair 无坐标可证，
+        # 时间已完全包含的嵌套餐仍被判规则 1 双订。酒店不作锚宿主
+        # （同址判据本就不认 hotel），不影响既有 last-end 回退。
+        if start is not None and start <= limit < end and item.category != "hotel":
+            containing = item
+            continue
+        if end > limit:
             continue
         if anchor_end is None or end >= anchor_end:
             anchor, anchor_end = item, end
-    if anchor is None:
+    chosen = containing or anchor
+    if chosen is None:
         return None, None, None
-    return anchor.address, anchor.address_en, anchor.location
+    return chosen.address, chosen.address_en, chosen.location
 
 
 def _plan_lunch_slot(
