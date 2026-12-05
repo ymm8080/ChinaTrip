@@ -87,8 +87,7 @@ def test_meal_slot_by_card_identity_not_clock():
     )
     assert meal_slot_for_detail(_meal("晚饭", "meal-dinner-3", "16:15")) == "dinner"
     assert (
-        meal_slot_for_detail(_meal("Dinner", "food-dinner-ph-d3", "14:00"))
-        == "dinner"
+        meal_slot_for_detail(_meal("Dinner", "food-dinner-ph-d3", "14:00")) == "dinner"
     )
 
 
@@ -101,8 +100,7 @@ def test_meal_slot_unnamed_restaurant_falls_back_to_clock():
     )
     assert meal_slot_for_detail(_meal("某茶馆", "v43", "15:00", poi_id="p2")) == "tea"
     assert (
-        meal_slot_for_detail(_meal("某店", "v44", "09:00", poi_id="p3"))
-        == "breakfast"
+        meal_slot_for_detail(_meal("某店", "v44", "09:00", poi_id="p3")) == "breakfast"
     )
 
 

@@ -5433,7 +5433,7 @@ def _geo_sequence_plan(plan: ItineraryPlan) -> list[str]:
     if not changed:
         return notes
     # 保留 _geo_reorder_day 产生的地理重序顺序不被 _fallback_sequence_times 重排
-    #（2026-12-05 用户「同日游玩顺序要跟地理就近」：交付前地理自愈需保持地理邻近性）
+    # （2026-12-05 用户「同日游玩顺序要跟地理就近」：交付前地理自愈需保持地理邻近性）
     # 直接使用重序后的项已有 start_time，无需再次兜底排期
     for idx, day, snap, moved, names in changed:
         landed = True
@@ -14541,9 +14541,7 @@ def _retime_meal_placeholders(
             # 占住、回正失败时被原样交付（ meal_slot 还按小时标成
             # breakfast/tea，与卡面「午餐/晚饭」自相矛盾）。窗外一律走下方
             # 重排；窗内且不撞阻挡才保留原时刻。
-            in_window = (
-                current_start is not None and lo <= current_start <= hi
-            )
+            in_window = current_start is not None and lo <= current_start <= hi
             if (
                 current_start is not None
                 and current_end is not None

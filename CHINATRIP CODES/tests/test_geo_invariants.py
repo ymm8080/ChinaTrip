@@ -5,6 +5,7 @@
 2026-12-05：交付前日内地理排序自愈（交付前地理自愈闸），
 用户顺序权威（keep/both/order_locked）豁免口径。
 """
+
 from __future__ import annotations
 
 from datetime import time
@@ -248,7 +249,7 @@ def _d9_plan() -> ItineraryPlan:
 def test_geo_sequence_orders_sights_near_hotel_chain():
     """交付边界日内地理排序：同日游玩顺序跟地理就近，南京东路挨着酒店晨锚。"""
     plan = _d9_plan()
-    notes = _geo_sequence_plan(plan)
+    _geo_sequence_plan(plan)
     names = [
         i.name
         for i in plan.days[0].items
@@ -283,5 +284,9 @@ def test_geo_sequence_is_idempotent():
 def test_geo_sequence_respects_user_order_lock():
     """用户手排落锚（拖拽/改时进场锁）豁免交付前地理自愈。"""
     assert _user_order_locked(SimpleNamespace(order_locked=True))
-    assert _user_order_locked(SimpleNamespace(order_locked=False, sequence_choice="keep"))
-    assert not _user_order_locked(SimpleNamespace(order_locked=False, sequence_choice=None))
+    assert _user_order_locked(
+        SimpleNamespace(order_locked=False, sequence_choice="keep")
+    )
+    assert not _user_order_locked(
+        SimpleNamespace(order_locked=False, sequence_choice=None)
+    )
