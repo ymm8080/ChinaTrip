@@ -143,9 +143,7 @@ def test_get_plan_response_never_delivers_jingshan_at_1900():
     assert resp.status_code == 200
     body = resp.json()
     cards = {
-        item["name"]: item
-        for day in body["plan"]["days"]
-        for item in day["items"]
+        item["name"]: item for day in body["plan"]["days"] for item in day["items"]
     }
     assert cards.get("景山公园", {}).get("start_time") != "19:00:00"
     assumptions = body["plan"].get("assumptions") or []

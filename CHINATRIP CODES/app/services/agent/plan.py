@@ -23,9 +23,9 @@ import os
 import re
 import uuid
 from collections.abc import Callable
-from itertools import permutations
 from datetime import date as _date
 from datetime import datetime, time, timedelta, timezone
+from itertools import permutations
 from time import monotonic, perf_counter
 from typing import Literal
 
@@ -5349,7 +5349,9 @@ def _geo_best_sequence(
         min(
             movables,
             key=lambda v: _geo_leg_km(
-                _geo_item_loc(start), _geo_item_loc(v), str(getattr(start, "city", None) or "")
+                _geo_item_loc(start),
+                _geo_item_loc(v),
+                str(getattr(start, "city", None) or ""),
             ),
         )
     ]
@@ -5425,9 +5427,7 @@ def _geo_sequence_plan(plan: ItineraryPlan) -> list[str]:
         if moved is None:
             continue
         names = [
-            i.name
-            for i in day.items
-            if isinstance(i, VisitItem) and i.item_id in moved
+            i.name for i in day.items if isinstance(i, VisitItem) and i.item_id in moved
         ]
         changed.append((idx, day, day.model_copy(deep=True), moved, names))
     if not changed:
@@ -5436,7 +5436,11 @@ def _geo_sequence_plan(plan: ItineraryPlan) -> list[str]:
     for idx, day, snap, moved, names in changed:
         landed = True
         for it in day.items:
-            if isinstance(it, VisitItem) and it.item_id in moved and it.start_time is None:
+            if (
+                isinstance(it, VisitItem)
+                and it.item_id in moved
+                and it.start_time is None
+            ):
                 landed = False
         if landed:
             notes.append(

@@ -77,9 +77,7 @@ def test_cluster_days_merges_same_area_forced_k_split():
 
 def test_cluster_days_merges_tight_group_split_by_seed_count():
     # 6 个紧凑相连点（~0.5km 间隔）+ k=2：强制 2 簇后同片区合并回一簇。
-    cands = [
-        _c(f"陆家嘴景{i}", 121.50 + 0.005 * i, 31.23, "陆家嘴") for i in range(6)
-    ]
+    cands = [_c(f"陆家嘴景{i}", 121.50 + 0.005 * i, 31.23, "陆家嘴") for i in range(6)]
     assert cluster_days(cands, 2) == [0] * 6
     assert cluster_days(cands, 3) == [0] * 6
 
