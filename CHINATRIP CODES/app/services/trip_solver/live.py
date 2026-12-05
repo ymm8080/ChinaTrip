@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import time
 from dataclasses import replace
 from typing import Any, Callable, Optional
 
@@ -49,10 +50,16 @@ logger = logging.getLogger(__name__)
 #: （[1,4,1,2,3]，实测 ~14s 墙钟）。升级只发生在本来要回落 legacy 的盘上：
 #: 搜不到更好就保留原 outcome（回落语义不变），搜到就由引擎承接。
 #: 6 天以上单次升级仍搜不满（需按日窗分解求解，另案）——此处不硬撑。
+#: 预算已收紧（45s→20s，dtime 4.0→1.5）避免整体规划链超时；升级收益
+#: 低于延迟代价时保留原 outcome，回落语义不变。
 LIVE_ESCALATION_MAX_DAYS = 5
-LIVE_ESCALATION_TIER_DET = 4.0
-LIVE_ESCALATION_TIER2_DET = 4.0
-LIVE_ESCALATION_BUDGET_S = 45.0
+LIVE_ESCALATION_TIER_DET = 1.5
+LIVE_ESCALATION_TIER2_DET = 1.5
+LIVE_ESCALATION_BUDGET_S = 20.0
+
+# 整体规划链（snapshot 构建 + 求解 + 恢复重解 + 升级重解）的总墙钟上限。
+# 超过即放弃后续重解/升级，保留当前 outcome，避免单次规划拖数分钟。
+TOTAL_PLAN_BUDGET_S = 30.0
 
 
 POOL_LIMIT_PER_CITY = 30
@@ -1751,10 +1758,12 @@ def _recover_outcome(snapshot, outcome, budget_s):
         return outcome
 
     retry_budget = (
-        max(float(budget_s or 3.0) * 3.0, 12.0)
+        max(float(budget_s or 3.0) * 3.0, 8.0)
         if coverage_retry
-        else max(float(budget_s or 20.0), 20.0) * 2.0
+        else max(float(budget_s or 3.0) * 2.0, 10.0)
     )
+    # 绝不超出调方已按总预算收紧后的 budget_s，防止重解本身拖累整体延迟。
+    retry_budget = min(retry_budget, float(budget_s or 0.0))
 
     # R34: warm-start the coverage retry with the first (suboptimal) solution.
 
@@ -2055,9 +2064,26 @@ def generate_session_via_trip_solver(
     if errors:
         return None, _disclosed_fallback()
 
+    # 总墙钟计时：整条规划链（求解→恢复重解→升级重解）不得超过
+    # TOTAL_PLAN_BUDGET_S，超出即放弃后续重解，保留当前 outcome。
+    _plan_t0 = time.perf_counter()
+
+    def _remaining_budget() -> float:
+        return max(0.0, TOTAL_PLAN_BUDGET_S - (time.perf_counter() - _plan_t0))
+
     outcome = solve_trip(snapshot, flag=ENGINE_CPSAT, budget_s=budget_s)
 
-    outcome = _recover_outcome(snapshot, outcome, budget_s)
+    # 恢复重解：剩余总预算不足时跳过，避免单条规划拖数分钟。
+    _rb = _remaining_budget()
+    if _rb <= 1.0:
+        logger.info(
+            "trip_solver: total plan budget exhausted after first solve "
+            "(%.1fs), skipping recovery retry", time.perf_counter() - _plan_t0
+        )
+    else:
+        outcome = _recover_outcome(
+            snapshot, outcome, min(budget_s, _rb)
+        )
 
     # R80：引擎盘退化（整天空白或无景点）→ 一次确定性升级重解（胜过回落 legacy）。
 
@@ -2065,10 +2091,20 @@ def generate_session_via_trip_solver(
         _degenerate_plan(getattr(outcome, "plan", None))
         and getattr(outcome, "plan", None) is not None
     ):
-        escalated = _escalate_degenerate(snapshot, outcome, budget_s)
+        _rb2 = _remaining_budget()
+        if _rb2 <= 1.0:
+            logger.info(
+                "trip_solver: total plan budget exhausted before escalation "
+                "(%.1fs), keeping current outcome",
+                time.perf_counter() - _plan_t0,
+            )
+        else:
+            escalated = _escalate_degenerate(
+                snapshot, outcome, min(budget_s, _rb2)
+            )
 
-        if escalated is not None:
-            outcome = escalated
+            if escalated is not None:
+                outcome = escalated
 
     if _engine_declines(outcome, snapshot):
         # R24：只有引擎真解不出/必去不全时才回落（安全网；F-35 披露语义不变）。
@@ -3241,7 +3277,7 @@ def _escalate_degenerate(snapshot, outcome, budget_s):
         from .inputs.enrich import enrich
         from .model.solve import solve_snapshot
 
-        raised = max(float(budget_s or 0.0), LIVE_ESCALATION_BUDGET_S)
+        raised = max(float(budget_s or 0.0), min(LIVE_ESCALATION_BUDGET_S, float(budget_s or 0.0) * 3))
 
         enriched = enrich(snapshot, flag_times=_flag_times_for(snapshot))
 

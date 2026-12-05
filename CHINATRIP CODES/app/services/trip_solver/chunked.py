@@ -21,16 +21,15 @@ logger = logging.getLogger(__name__)
 
 CHUNK_MAX_DAYS = 4
 # R83 墙帽悬崖（2026-12-04 实测）：每块的墙钟是 max_time_in_seconds，而搜索量
-# 由 dtime 定档；块预算 45s/块（2 块）对 4.0 dtime 只有 ~2–3× 余量，机器一忙
-# 墙帽就先于 dtime 触发，同一快照在空载/满载下解出不同行程。要彻底消掉这个
-# 悬崖只有两条路，且都有代价——抬墙帽（最坏延迟翻倍）或降 dtime（少搜一点、
-# 排得更松）。此处暂不动数字：先把「被墙帽啃掉一半的块」拦在承接之外
-# （见 _solve_prepared），让负载只影响「能不能拿到增益」，不影响「拿到的增益
-# 是不是残缺」。若线上 wall-capped 占比不可忽略，再按代价最低的那条调。
-CHUNK_BUDGET_S = 45.0  # same ceiling as the single-solve escalation
-CHUNK_MIN_BUDGET_S = 20.0
-CHUNK_TIER_DET = 4.0
-CHUNK_TIER2_DET = 4.0
+# 由 dtime 定档；块预算 20s/块对 1.5 dtime 有余量，机器忙时墙帽可能先于 dtime
+# 触发，同一快照在空载/满载下可能解出不同行程。此处暂不动数字：先把「被
+# 墙帽啃掉一半的块」拦在承接之外（见 _solve_prepared），让负载只影响「能
+# 不能拿到增益」，不影响「拿到的增益是不是残缺」。若线上 wall-capped 占
+# 比不可忽略，再按代价最低的那条调（抬墙帽或降 dtime）。
+CHUNK_BUDGET_S = 20.0  # was 45.0；单块上限收紧，避免分块重解拖垮整体延迟
+CHUNK_MIN_BUDGET_S = 10.0
+CHUNK_TIER_DET = 1.5
+CHUNK_TIER2_DET = 1.5
 
 #: 与 live._empty_plan_days 同口径：这些类别的行不算「当天有内容」。
 _NON_PLACEMENT_CATEGORIES = ("food", "hotel", "transport", "transfer")
