@@ -6884,142 +6884,6 @@ def _normalize_meal_card_windows(plan: ItineraryPlan, notes: list[str]) -> None:
             )
 
 
-def _lunch_in_site_period(day: DayPlan, item: VisitItem, start: int, end: int) -> bool:
-    """午餐整段落在某观光件的游览窗内 = 「游览途中用餐」（用户允许的就地
-    解决形态），不按钟点收紧（2026-12-05 拍板「OR LUNCH ARRANGED IN SITE
-    PERIOD」）。演出/餐/酒店不算观光宿主。"""
-    for other in day.items:
-        if other is item or not isinstance(other, VisitItem):
-            continue
-        if (other.category or "") in ("food", "hotel", "transport", "transfer"):
-            continue
-        if _is_show_item(other):
-            continue
-        if other.start_time is None:
-            continue
-        os_ = _minutes_of(other.start_time)
-        oe = _item_end_minutes(other)
-        if oe is None:
-            oe = os_ + int(other.duration_minutes or 60)
-        if os_ <= start and end <= oe:
-            return True
-    return False
-
-
-def _nest_lunch_in_site(
-    day: DayPlan, item: VisitItem, dur: int
-) -> tuple[int, VisitItem] | None:
-    """午饭无可放的正餐档时，按用户口径并入景区游览时段（「游览途中用
-    餐」）：挑一个容得下 `dur` + 30 分钟余量的观光件，开席取原时刻夹回
-    该件窗内（尽量贴近原时刻/正午）。返回 (开席分钟, 宿主)。"""
-    hint = _minutes_of(item.start_time) if item.start_time is not None else 12 * 60
-    best: tuple[int, VisitItem] | None = None
-    for other in day.items:
-        if other is item or not isinstance(other, VisitItem):
-            continue
-        if (other.category or "") in ("food", "hotel", "transport", "transfer"):
-            continue
-        if _is_show_item(other):
-            continue
-        if other.start_time is None:
-            continue
-        os_ = _minutes_of(other.start_time)
-        oe = _item_end_minutes(other)
-        if oe is None:
-            oe = os_ + int(other.duration_minutes or 60)
-        if oe - os_ < dur + 30:
-            continue
-        t = min(max(hint, os_), oe - dur)
-        if best is None or abs(t - 12 * 60) < abs(best[0] - 12 * 60):
-            best = (t, other)
-    return best
-
-
-def _clamp_lunch_window(plan: ItineraryPlan, notes: list[str]) -> None:
-    """午餐占位卡开席收口（2026-12-05 用户令「LUNCH START CAN BE ADJUSTED
-    FROM 11:30 TO 12:30. OR LUNCH ARRANGED IN SITE PERIOD. BUT NOT OTHERS
-    LIKE 3PM. FIX」）。
-
-    `it-35388ff7afd7` Day4（西安）实报：午餐 15:30-16:30 独立成卡——不在
-    午饭钟点、也没嵌进任何景区游览窗。口径：
-    1) 开席 11:30–12:30 = 合法正餐档，不动；
-    2) 整段嵌在某观光件游览窗内 = 游览途中用餐，合法，不动；
-    3) 其余（如 3 点的独立午餐）先找不挪景点的真空档（11:30–12:30）；
-       午档被城际腿缓冲全挡住时并入某景区游览窗（「游览途中用餐」）；
-       仍无位 → 收起占位并披露。绝不把「3 点的午饭」留在交付盘/库里。
-    只动占位卡（is_lunch_placeholder）；真餐厅按自身营业窗与绑定落位。
-    """
-    lo, hi = MEAL_CARD_SLOT_WINDOWS["lunch"]
-    for day in plan.days:
-        for item in list(day.items):
-            if not isinstance(item, VisitItem) or not is_lunch_placeholder(item):
-                continue
-            if item.start_time is None:
-                continue
-            start = _minutes_of(item.start_time)
-            dur = int(item.duration_minutes or 60)
-            if lo <= start <= hi:
-                continue
-            if _lunch_in_site_period(day, item, start, start + dur):
-                continue
-            slot = _place_meal_card(day, item, "lunch", allow_move=False)
-            if slot is None:
-                nested = _nest_lunch_in_site(day, item, dur)
-                if nested is not None:
-                    t, host = nested
-                    old = (item.start_time, item.end_time)
-                    item.start_time = _time_of(t)
-                    item.end_time = _time_of(t + dur)
-                    item.duration_minutes = dur
-                    _reanchor_meal_to_host(item, host)
-                    notes.append(
-                        L(
-                            f"第{day.day}天「{item.name}」原开席不在午饭时段"
-                            f"（{_fmt_range(old)}），已并入「{host.name}」游览"
-                            f"时段 {item.start_time.strftime('%H:%M')}-"
-                            f"{item.end_time.strftime('%H:%M')}（游览途中用餐）",
-                            f"Day {day.day}: '{item.name}' opened outside the "
-                            f"lunch window ({_fmt_range(old)}); nested into "
-                            f"'{host.name}' "
-                            f"{item.start_time.strftime('%H:%M')}-"
-                            f"{item.end_time.strftime('%H:%M')} (eat during the visit)",
-                        )
-                    )
-                    continue
-                if not item.pinned:
-                    day.items.remove(item)
-                    notes.append(
-                        L(
-                            f"第{day.day}天「{item.name}」原 "
-                            f"{_fmt_range((item.start_time, item.end_time))} "
-                            "不在午饭时段且当天无空档，已收起（建议游览途中"
-                            "就地解决）",
-                            f"Day {day.day}: '{item.name}' was outside the "
-                            "lunch window "
-                            f"({_fmt_range((item.start_time, item.end_time))}) "
-                            "with no free slot — dropped (eat during the visit)",
-                        )
-                    )
-                continue
-            t, new_dur = slot
-            old = (item.start_time, item.end_time)
-            item.start_time = _time_of(t)
-            item.end_time = _time_of(t + new_dur)
-            item.duration_minutes = new_dur
-            notes.append(
-                L(
-                    f"第{day.day}天「{item.name}」原开席不在午饭时段"
-                    f"（{_fmt_range(old)}），已改到 "
-                    f"{item.start_time.strftime('%H:%M')}-"
-                    f"{item.end_time.strftime('%H:%M')}",
-                    f"Day {day.day}: '{item.name}' opened outside the lunch "
-                    f"window ({_fmt_range(old)}); moved to "
-                    f"{item.start_time.strftime('%H:%M')}-"
-                    f"{item.end_time.strftime('%H:%M')}",
-                )
-            )
-
-
 def repair_meal_overlaps(plan: ItineraryPlan) -> list[str]:
     """铁律 1 餐卡收口（2026-12-05 it-35388ff7afd7 Day2/Day9 实报）：
 
@@ -35038,7 +34902,11 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         return moves, base.total, cur_score.total
 
     async def _backfill_locations(
-        self, plan: ItineraryPlan, *, limit: int = 12
+        self,
+        plan: ItineraryPlan,
+        *,
+        limit: int = 12,
+        deadline: float | None = None,
     ) -> None:
         """条目缺坐标时回填（2026-10-28 线上实例：旧行程条目 loc=None，
         annotate/legs 全空——删/拖后「距离与步行」无从谈起）。顺序=POI 库
@@ -35077,6 +34945,8 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             miss_key = (item.city or "", item.name)
             if miss_key in self._loc_misses:
                 return
+            if deadline is not None and monotonic() >= deadline:
+                return
             poi = None
             if self._poi_details is not None:
                 try:
@@ -35089,11 +34959,25 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 isinstance(loc, dict)
                 or (isinstance(loc, (tuple, list)) and len(loc) == 2)
             ):
-                poi = (
-                    await self._lookup_poi(item.name, item.city)
-                    if self._amap is not None
-                    else None
-                )
+                if self._amap is None:
+                    poi = None
+                else:
+                    # 2026-12-05：坐标兜底也在生成预算内——高德断网时单点
+                    # 检索链（3 源×5s）会把 12 个缺坐标点拖成 30s+；单次
+                    # 再压 4s，超时不记 miss（下次打开继续补）。
+                    rem = None if deadline is None else min(4.0, deadline - monotonic())
+                    if rem is not None and rem <= 0:
+                        return
+                    try:
+                        poi = await (
+                            self._lookup_poi(item.name, item.city)
+                            if rem is None
+                            else asyncio.wait_for(
+                                self._lookup_poi(item.name, item.city), timeout=rem
+                            )
+                        )
+                    except asyncio.TimeoutError:
+                        return
                 loc = poi.get("location") if isinstance(poi, dict) else None
             point: GeoPoint | None = None
             if isinstance(loc, dict):
@@ -35114,6 +34998,12 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
 
         todo = missing[:limit]
         for i in range(0, len(todo), 6):
+            if deadline is not None and monotonic() >= deadline:
+                logger.info(
+                    "plan: location backfill budget hit, %d item(s) left",
+                    len(todo) - i,
+                )
+                break
             await asyncio.gather(
                 *[fill(item) for item in todo[i : i + 6]],
                 return_exceptions=True,
@@ -35477,7 +35367,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             await asyncio.to_thread(self._hours_db_pass, session.plan)
         except Exception:
             logger.warning("plan: refresh details pass failed", exc_info=True)
-        await self._backfill_locations(session.plan)
+        await self._backfill_locations(session.plan, deadline=deadline)
         # 旧行程自愈（2026-11-13 空餐卡案）：上线前落库的午/晚饭占位卡没有
         # anchor_from_prev 标记，补标后本回合 annotate 即按前一站地址回填
         self._adopt_legacy_meal_anchors(session.plan)
@@ -35905,8 +35795,10 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         if deadline is None:
             deadline = monotonic() + budget
         amap_slots = asyncio.Semaphore(AMAP_CONCURRENCY)
-        # 条目缺坐标先回填（旧行程/占位 POI 无 location 时 legs 全空）
-        await self._backfill_locations(plan)
+        # 条目缺坐标先回填（旧行程/占位 POI 无 location 时 legs 全空）——
+        # 2026-12-05：坐标兜底同样受生成预算约束（高德断网时这一段的
+        # 3 源检索链实测吃掉 34s，比腿/营业时间两段加起来还多）。
+        await self._backfill_locations(plan, deadline=deadline)
         await asyncio.gather(
             self._enrich_legs(plan, amap_slots=amap_slots, deadline=deadline),
             self._enrich_hours(plan, amap_slots=amap_slots, deadline=deadline),
