@@ -15,6 +15,7 @@ import logging
 import re
 import time
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from uuid import uuid4
 
 from geoalchemy2 import Geometry
@@ -241,10 +242,15 @@ _GENERIC_TAILS = (
 )
 
 
+@lru_cache(maxsize=65536)
 def _name_overlap(a: str | None, b: str | None) -> bool:
     """名单互含匹配,仅认头/尾相接:尾接多余段须为通用类尾词(灵隐飞来峰↔
     灵隐飞来峰景区),头接多余段须 ≤3 字地市前缀(北京颐和园);中段嵌含
-    不再认——挡「颐和园-船坞」类子设施借本体世遗牌升档。"""
+    不再认——挡「颐和园-船坞」类子设施借本体世遗牌升档。
+
+    2026-12-05：备选装配对 1.9M 次同名对里重复调用（同主点 × 同池行在
+    档/类/时长多条判定路径上反复比），纯字符串函数加缓存——同名对只算
+    一次。"""
     a, b = (a or "").strip(), (b or "").strip()
     if len(a) < 3 or len(b) < 3:
         return False

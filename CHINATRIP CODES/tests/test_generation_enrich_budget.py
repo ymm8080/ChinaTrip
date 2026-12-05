@@ -150,6 +150,77 @@ def test_enrich_hours_stops_at_budget():
     assert stub.search_hours_calls >= 1, "预算开始时应该已发首批回源"
 
 
+class _SlowSearchChain:
+    vendor = "stub"
+
+    def __init__(self):
+        self.calls = 0
+
+    async def search_poi(self, keywords, *, city=None):
+        self.calls += 1
+        await asyncio.sleep(5)
+        return []
+
+
+def test_collect_candidates_stops_at_deadline():
+    chain = _SlowSearchChain()
+    agent = PlanningAgent(None, search_chain=[chain], auto_restaurants=False)
+
+    started = monotonic()
+    candidates, assumptions = run(
+        agent._collect_candidates(
+            ["上海"],
+            ["外滩"],
+            deadline=monotonic() + 0.2,
+        )
+    )
+    elapsed = monotonic() - started
+
+    assert elapsed < 2.0, f"候选检索预算 0.2s 却跑了 {elapsed:.1f}s"
+    assert chain.calls >= 1, "预算开始时应该已发首批检索"
+    assert any("候选检索" in str(n) for n in assumptions), (
+        "预算截断必须披露未完成的候选检索"
+    )
+
+
+def test_location_backfill_stops_at_deadline():
+    chain = _SlowSearchChain()
+    agent = PlanningAgent(
+        None,
+        amap_client=_SlowRouteStub(),
+        search_chain=[chain],
+        auto_restaurants=False,
+    )
+    plan = ItineraryPlan(
+        itinerary_id="it-loc-budget",
+        cities=["上海"],
+        days=[
+            DayPlan(
+                day=1,
+                base_city="上海",
+                items=[
+                    VisitItem(
+                        item_id="v-noloc",
+                        name="外滩",
+                        city="上海",
+                        day=1,
+                        start_time=time(9, 0),
+                        end_time=time(10, 0),
+                        location=None,
+                    )
+                ],
+            )
+        ],
+    )
+
+    started = monotonic()
+    run(agent._backfill_locations(plan, deadline=monotonic() + 0.2))
+    elapsed = monotonic() - started
+
+    assert elapsed < 2.0, f"坐标回填预算 0.2s 却跑了 {elapsed:.1f}s"
+    assert plan.days[0].items[0].location is None, "预算截断不得伪造坐标"
+
+
 def test_fill_structural_leg_numbers_stops_at_deadline():
     xfer = TransferItem(
         item_id="xfer-1",

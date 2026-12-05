@@ -157,3 +157,72 @@ def test_days_without_return_card_untouched():
     reconcile_return_projection(plan)
     assert site.next_leg_minutes == 60
     assert site.next_leg_hotel_missing is True
+
+
+def test_nested_dinner_to_hotel_cap_cleared():
+    """R96b（it-665d00e2bea1 Day6）：宿主窗口内嵌套晚餐的「回酒店上限腿」
+    与回城卡同屏——嵌套件不承担回程，可见腿清掉。"""
+    dinner = VisitItem(
+        item_id="food-dinner-ph-d6",
+        name="晚饭（自由安排）",
+        category="food",
+        city="西安",
+        day=DAY,
+        start_time=time(19, 5),
+        end_time=time(20, 35),
+        duration_minutes=90,
+        anchor_from_prev=True,
+        next_leg_mode="taxi",
+        next_leg_minutes=60,
+        next_leg_hotel_missing=True,
+        next_leg_detail={"mode": "taxi", "hotel_missing": True, "to_hotel": True},
+    )
+    site = _site(
+        start_time=time(18, 5),
+        end_time=time(21, 5),
+        next_leg_mode="taxi",
+        next_leg_minutes=60,
+        next_leg_hotel_missing=True,
+        next_leg_detail={"mode": "taxi", "hotel_missing": True, "to_hotel": True},
+    )
+    plan = _plan([site, dinner, _return_card(), _hotel()])
+    reconcile_return_projection(plan)
+    assert dinner.next_leg_hotel_missing is False
+    assert dinner.next_leg_minutes is None
+    assert dinner.next_leg_mode is None
+    assert dinner.distance_to_next_km is None
+
+
+def test_nested_to_hotel_outside_owner_window_kept():
+    """回城后另去景点（Day1 南锣鼓巷）里嵌套晚餐的「回酒店」腿是真最后一段，
+    不在宿主窗口内 → 不动。"""
+    dinner = VisitItem(
+        item_id="food-dinner-ph-d1",
+        name="晚饭（自由安排）",
+        category="food",
+        city="北京",
+        day=DAY,
+        start_time=time(19, 5),
+        end_time=time(20, 35),
+        duration_minutes=90,
+        anchor_from_prev=True,
+        next_leg_mode="taxi",
+        next_leg_minutes=60,
+        next_leg_hotel_missing=True,
+        next_leg_detail={"mode": "taxi", "hotel_missing": True, "to_hotel": True},
+    )
+    night_site = VisitItem(
+        item_id="v2",
+        name="南锣鼓巷",
+        category="historic",
+        city="北京",
+        day=DAY,
+        start_time=time(16, 46),
+        end_time=time(21, 46),
+        duration_minutes=90,
+    )
+    site = _site(start_time=time(10, 8), end_time=time(14, 8))
+    plan = _plan([site, _return_card(), night_site, dinner, _hotel()])
+    reconcile_return_projection(plan)
+    assert dinner.next_leg_hotel_missing is True
+    assert dinner.next_leg_minutes == 60
