@@ -23,6 +23,7 @@ from app.services.agent.plan import dedupe_plan_visits
 from app.services.entitlement import EntitlementService, InMemoryQuotaStore
 from app.services.itinerary import DiffOp, PipelineError, PoiHours
 from app.services.itinerary.models import ItineraryPlan
+from app.services.itinerary.pipeline import align_render_card_cities
 from app.services.itinerary_store import (
     InMemoryItineraryStore,
     ItineraryRecord,
@@ -536,7 +537,13 @@ async def get_itinerary(
     # 同站合并读闸（2026-11-16 朱家角双卡案，与 /plan/{id} GET 同模式）：
     # 历史行程里同一个地方被两行 POI 各排一天，打开即合并并回写——不要求
     # 用户重新规划。幂等：无重复时 dedupe 返回空、不写库。
-    if dedupe_plan_visits(record.plan):
+    changed = dedupe_plan_visits(record.plan)
+    # 派生接驳卡城标读闸（2026-12-05 it-35388ff7afd7 Day3「上海」班车卡）：
+    # 引擎物化旧盘把班车卡的 city 标错时，H5 天头跟着错；打开即按当天实际
+    # 城市拨正（幂等，不动真站点）。
+    if align_render_card_cities(record.plan):
+        changed = True
+    if changed:
         store.put(record)
     return record
 

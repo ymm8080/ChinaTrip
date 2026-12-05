@@ -169,6 +169,55 @@ def drop_orphan_render_cards(plan: ItineraryPlan) -> int:
     return dropped
 
 
+def _day_city_label(day) -> str:
+    """Day 的实际活动城市：非渲染卡、非晨卡条目的多数城；空日回落 base_city。
+
+    渲染卡（access-out-/access-return-/taxi-board-）本身是派生件，不能参与
+    投票——恰恰是它们可能带着错的城标。
+    """
+    counts: dict[str, int] = {}
+    for item in getattr(day, "items", None) or []:
+        iid = str(getattr(item, "item_id", "") or "")
+        if _render_card_owner_id(iid) is not None:
+            continue
+        if iid.startswith("hotel-morning-"):
+            continue
+        city = str(getattr(item, "city", "") or "").strip()
+        if city:
+            counts[city] = counts.get(city, 0) + 1
+    if counts:
+        return max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    return str(getattr(day, "base_city", "") or "").strip()
+
+
+def align_render_card_cities(plan: ItineraryPlan) -> int:
+    """接驳渲染卡的城标对齐当天实际城市（2026-12-05 it-35388ff7afd7）。
+
+    症状：9 天 [北京, 西安, 上海] 行程 Day 3 的「去程/回城」班车卡城标是
+    上海——H5 天头按「当天首张非晨卡的城市」出「第 3 天 · 上海」，用户看到
+    北京行程被标成上海（day 3 上海 / day 4 西安 / day 7 上海）。根因是
+    materialize._base_city 的朴素日-城索引（已改走 city_day_windows）；已
+    入库的旧盘在这里读时自愈。
+
+    只改 access-out-/access-return-/taxi-board- 卡的 city，不动站点/时刻；
+    幂等，返回改动的卡数。
+    """
+    if plan is None:
+        return 0
+    changed = 0
+    for day in plan.days:
+        label = _day_city_label(day)
+        if not label:
+            continue
+        for item in day.items:
+            if _render_card_owner_id(item.item_id) is None:
+                continue
+            if str(getattr(item, "city", "") or "").strip() != label:
+                item.city = label
+                changed += 1
+    return changed
+
+
 def _item_name(item: VisitItem | TransferItem) -> str:
     if isinstance(item, VisitItem):
         return item.name

@@ -46,10 +46,103 @@ def _hhmm(minutes: int) -> time:
     return time(minutes // 60 % 24, minutes % 60)
 
 
+def _even_split_windows(cities: list[str], days: int) -> dict[str, tuple[int, int]]:
+    """legacy `_city_day_ranges` 的均分口径（city_days/origin_days 双缺省时）。
+
+    C-17 `city_day_windows` 在无显式分城天数时只给非末位目的地各 1 天（窗仅
+    作约束用），与出行的实际日窗（legacy 均分）不同；派生卡城标必须跟盘面
+    的实际日窗走，所以这里镜像 legacy 均分：开放行程目的地均分、余数给后面
+    的城；闭合行程尾城只作返程标记、末位真实目的地吃满到 days。
+    """
+
+    def _n(city) -> str:
+        return str(city or "").strip().removesuffix("市")
+
+    dests = cities[1:] if len(cities) > 1 else cities
+    if len(dests) <= 1:
+        return {_n(dests[0]): (1, days)} if dests else {}
+    closed = _n(dests[-1]) == _n(cities[0])
+    if not closed:
+        base = days // len(dests)
+        rem = days % len(dests)
+        starts = [1]
+        for k, _city in enumerate(dests[:-1]):
+            stay = base + (1 if k >= len(dests) - rem else 0)
+            starts.append(max(starts[-1] + 1, min(starts[-1] + stay, days)))
+        windows: dict[str, tuple[int, int]] = {}
+        for c, city in enumerate(dests):
+            start = starts[c]
+            end = starts[c + 1] - 1 if c + 1 < len(dests) else days
+            windows[_n(city)] = (start, max(start, end))
+        return windows
+    real = dests[:-1]
+    if not real:
+        return {}
+    activity = max(days - 1, len(real))
+    base = activity // len(real)
+    rem = activity % len(real)
+    starts = [1]
+    for k, _city in enumerate(real[:-1]):
+        stay = base + (1 if k < rem else 0)
+        starts.append(max(starts[-1] + 1, min(starts[-1] + stay, days)))
+    starts.append(days)  # 尾城=归程日起点
+    seq = list(real) + [dests[-1]]
+    windows = {}
+    for c, city in enumerate(seq):
+        start = starts[c]
+        if c + 1 < len(seq) and c + 1 < len(real):
+            end = starts[c + 1] - 1
+        else:
+            end = days  # 末位真实目的地吃满到 days（返程日白天归它）
+        windows[_n(city)] = (start, max(start, end))
+    return windows
+
+
 def _base_city(snapshot: "FactSnapshot", day: int) -> str:
-    cities = list(snapshot.request.cities) or ["?"]
+    """Day → city label for synthetic cards (shuttle out/return, fallbacks).
+
+    2026-12-05 it-35388ff7afd7: the old naive index (cities[day-1]) labelled
+    every synthetic card after the city count with the *last* route city —
+    Day 3 of a 9-day [北京, 西安, 上海] trip got 上海 shuttle cards, so the H5
+    day header (first non-morning card's city) read「第 3 天 · 上海」. Resolve
+    through the same per-city day windows the plan uses (city_days /
+    origin_days aware; legacy even split when both are absent) and keep the
+    naive index only as a last resort.
+    """
+    cities = [c for c in (snapshot.request.cities or ()) if c] or ["?"]
     if len(cities) == 1:
         return cities[0]
+    try:
+        from ..model.c17_city_days import city_day_windows
+
+        days = int(getattr(snapshot.request, "days", 0) or 0) or day
+        city_days = dict(getattr(snapshot.request, "city_days", None) or {})
+        origin_days = int(getattr(snapshot.request, "origin_days", 0) or 0)
+        if city_days or origin_days >= 1:
+            windows = city_day_windows(cities, days, city_days, origin_days=origin_days)
+        else:
+            windows = _even_split_windows(cities, days)
+        if windows:
+            by_key = {}
+            for city in cities:
+                by_key.setdefault(str(city).strip().removesuffix("市"), city)
+            hits = [
+                (lo, hi, city) for city, (lo, hi) in windows.items() if lo <= day <= hi
+            ]
+            if hits:
+                # Narrowest window wins（闭合尾城停留窗与出发点同名时以尾段为准）
+                hits.sort(key=lambda t: (t[1] - t[0], t[0]))
+                return by_key.get(hits[0][2], hits[0][2])
+            if _is_closed_trip(snapshot) and day >= days:
+                return cities[0]  # 纯返程日：回出发城
+            last_hi, last_lo, last_city = -1, -1, None
+            for city, (lo, hi) in windows.items():
+                if (hi, lo) > (last_hi, last_lo):
+                    last_hi, last_lo, last_city = hi, lo, city
+            if last_city is not None:
+                return by_key.get(last_city, last_city)
+    except Exception:  # noqa: BLE001 - 窗口推导失败退旧口径
+        pass
     return cities[min(day - 1, len(cities) - 1)]
 
 
@@ -407,7 +500,11 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
       必去/餐/酒店可顺延到 23:00 硬顶，再超=整日回滚。
     * 改动后夜卡按「末件尾+30」重贴（_clamp_chain_gaps 同口径）。
     幂等：间隔已合法即零动作。"""
-    from ...itinerary.rules import gap_point, morning_hotel_missing_gap, travel_gap_needed
+    from ...itinerary.rules import (
+        gap_point,
+        morning_hotel_missing_gap,
+        travel_gap_needed,
+    )
 
     notes: list[str] = []
     day_end_soft = 21 * 60 + 30

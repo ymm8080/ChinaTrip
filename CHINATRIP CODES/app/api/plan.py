@@ -121,6 +121,7 @@ from app.services.itinerary.hotfix_1117 import (
 )
 from app.services.itinerary.legs import annotate_legs, attach_return_cards
 from app.services.itinerary.models import UnplacedCandidate
+from app.services.itinerary.pipeline import align_render_card_cities
 from app.services.itinerary.request_coverage import (
     dedupe_unplaced_against_scheduled,
     demote_untimed_musts,
@@ -580,6 +581,12 @@ async def save_plan(
         logger.warning("plan/save %s orphan render cards dropped", session_id)
         session.plan = plan
         store.save(session)
+    # 接驳渲染卡城标终闸（2026-12-05 it-35388ff7afd7 Day3「上海」班车卡）：
+    # 冻进快照前把派生卡城标对齐当天实际城市，旧盘的错标不随保存入库。
+    if align_render_card_cities(plan):
+        logger.warning("plan/save %s render-card cities aligned", session_id)
+        session.plan = plan
+        store.save(session)
     # 入库终闸（2026-10-28 变脸 x4 事故）：冻结快照前强制同站合并——
     # 任何来源（旧代码进程编辑/历史脏会话）的重复站点从此进不了行程库；
     # 合并发生时把工作副本一并存回会话。
@@ -727,6 +734,8 @@ async def start_plan_from_itinerary(
     # 2026-11-22（用户实录「第四天西安→北京，酒店应该住北京，测试显示西安」）：
     # 老行程快照/引擎物化的酒店卡可能带着「出发城」——开档统一按实际住哪儿
     # 拨回（占位卡才改，手输真实酒店不动）。
+    # 派生接驳卡城标先对齐（2026-12-05 it-35388ff7afd7 Day3「上海」班车卡）
+    align_render_card_cities(plan)
     sync_stay_cities(plan.days)
     session = PlanSession(
         session_id=uuid.uuid4().hex,
@@ -1433,6 +1442,10 @@ async def get_plan_session(
     # 白天入场闸读闸（2026-11-17 二拍）同位落库：越闸非钉普通观光卡退回
     # 无时刻+披露（幂等；豁免面与 solver.generic_entry_cap 同源）。
     session.plan.assumptions.extend(enforce_entry_gate(session.plan))
+    # 接驳渲染卡城标读闸（2026-12-05 it-35388ff7afd7 Day3「上海」班车卡）：
+    # 引擎物化旧盘把 9 天 [北京,西安,上海] 的第 3 天班车卡标成上海，H5 天头
+    # 「第 3 天 · 上海」——打开即按当天实际城市拨正派生卡（幂等，不动真站点）。
+    align_render_card_cities(session.plan)
     # 住宿卡收口（2026-11-22 二拍）：GET 也是恢复口——老快照的酒店卡城/
     # 时刻可能是按错城算出来的（D5 晨卡 05:15 = 用西安酒店算北京班车）。
     # 只动占位卡、幂等；城真被拨正的那天，晨卡时刻同步复位到日始窗口。
