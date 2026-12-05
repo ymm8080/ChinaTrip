@@ -27,6 +27,7 @@ from ...itinerary.models import (
 )
 from ...itinerary.rules import SHUTTLE_BOARD_BUFFER_MINUTES, TAXI_HAIL_MINUTES
 from ...itinerary.stay_city import apply_stay_cities
+from ...lang_ctx import L
 from ..model.c05_c08 import DEFAULT_GATEWAY_TAXI_MINUTES
 from ..snapshot import snapshot_hash
 
@@ -422,7 +423,8 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
         timed.sort(key=lambda i: (i.start_time, i.end_time))
         orig = {id(i): (i.start_time, i.end_time) for i in timed}
         dropped: list = []
-        moved: list[str] = []
+        # (zh 名, en 名) 双份：顺延披露要跟请求语言（EN 会话不能吐中文）。
+        moved: list[tuple[str, str]] = []
         aborted = False
         # 酒店信息缺失晨卡出发腿（legs._attach_hotel_gap_legs 同口径）：
         # 晨卡无真坐标、未挂班次链 → 出发腿按「最多约 1 小时」上限计入
@@ -489,10 +491,20 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                         aborted = True
                         break
                     _set_hhmm(cur, snap, dur)
-                    moved.append(str(cur.name or cur.item_id))
+                    moved.append(
+                        (
+                            str(cur.name or cur.item_id),
+                            str(getattr(cur, "name_en", "") or cur.name or cur.item_id),
+                        )
+                    )
                 else:
                     _set_hhmm(cur, required, dur)
-                    moved.append(str(cur.name or cur.item_id))
+                    moved.append(
+                        (
+                            str(cur.name or cur.item_id),
+                            str(getattr(cur, "name_en", "") or cur.name or cur.item_id),
+                        )
+                    )
             end = _hhmm_of(cur) + dur
             orig_start = orig[id(cur)][0].hour * 60 + orig[id(cur)][0].minute
             if end > day_end_soft and _hhmm_of(cur) != orig_start:
@@ -543,11 +555,21 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                 target = min(last_end + 30, day_end_hard)
                 if target > _hhmm_of(card):
                     _set_hhmm(card, target, 60)
-        shown = "、".join(moved[:3])
+        shown_zh = "、".join(n for n, _ in moved[:3])
+        shown_en = ", ".join(n for _, n in moved[:3])
+        rest = len(moved) - 1
         notes.append(
-            f"第{day.day}天 {shown} 等 {len(moved)} 处已按车程间隔顺延"
+            L(
+                f"第{day.day}天 {shown_zh} 等 {len(moved)} 处已按车程间隔顺延",
+                f"Day {day.day}: {shown_en} and {rest} more shifted to keep travel legs"
+                if rest > 0
+                else f"Day {day.day}: {shown_en} shifted to keep travel legs",
+            )
             if moved
-            else f"第{day.day}天 {len(dropped)} 张卡按车程间隔收口"
+            else L(
+                f"第{day.day}天 {len(dropped)} 张卡按车程间隔收口",
+                f"Day {day.day}: {len(dropped)} card(s) trimmed to keep travel legs",
+            )
         )
     return notes
 

@@ -2586,7 +2586,7 @@ function planCard(plan) {
           }
           return false;
         })();
-        if (hasKm && !isBridgeCard && !isTaxiCard && !bridgeFollows && !trivialLeg(it) && !hasReturnCardInDay) {
+        if (hasKm && !isBridgeCard && !isTaxiCard && !bridgeFollows && !trivialLeg(it)) {
           const rowParts = legRowParts(it, d.items, idx);
           // R39b：与站点卡同一 .row 栅格——隐藏把手占位对齐时间列（R41c：按钮已下线，行内只留时刻与文字）。
           // R39d：下一站若嵌在卡内（午饭 12:00 落在 13:32 收尾的游览里），出发
@@ -6790,7 +6790,19 @@ function legRowParts(it, items, idx, dest) {
 function openAmapNavTo(name, lon, lat, mode) {
   const base = "https://uri.amap.com/navigation?to=" + lon + "," + lat + "," + encodeURIComponent(name) +
     "&mode=" + (mode || "car") + "&src=chinatrip&coordinate=gaode&callnative=1";
-  location.href = base; // 同页打开高德，点击浏览器「后退」即回策划页
+  // R58（2026-11-29 用户令「CLICK SITE WILL TURN TO AMAP, YET DEFAULT START
+  // POINT SHOULD BE CURRENT ADDRESS」）：起点默认=当前位置。v187 改同页打开后
+  // 等不到异步 geolocation（页面已跳走），所以同步取导航页已经定位到的真坐标
+  // （NAV.me/NAV.myPos 都是 wgs2gcj 转过的 GCJ-02）；没有真定位就不带 from=，
+  // 交给高德自己按设备定位兜底——绝不拿「故宫兜底坐标」冒充当前位置。
+  const me = (NAV.meReal && NAV.me && isFinite(NAV.me.lon) && isFinite(NAV.me.lat))
+    ? NAV.me
+    : (NAV.geolocOk && NAV.myPos && isFinite(NAV.myPos.lon) && isFinite(NAV.myPos.lat) ? NAV.myPos : null);
+  // 同页打开高德，点击浏览器「后退」即回策划页
+  location.href = me
+    ? base + "&from=" + me.lon + "," + me.lat + "," +
+      encodeURIComponent(I18N.tf("card.nav.fromMe", "我的位置"))
+    : base;
 }
 
 function callTaxiTo(name, lon, lat) {

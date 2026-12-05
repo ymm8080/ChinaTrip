@@ -192,6 +192,16 @@ def resolve_meal_anchors(plan: ItineraryPlan) -> ItineraryPlan:
             # 2026-11-17 慕田峪案：午饭排在远郊观光卡前时，锚一律取后站
             # （远郊点）——即使前面有市区落脚点（老舍茶馆），否则午饭
             # 地址/接驳档案被锚到城里，卡面与腿时刻脱节。
+            # 2026-11-17 慕田峪案：午饭排在远郊观光卡前时，锚一律取后站
+            # （远郊点）——即使前面有市区落脚点（老舍茶馆），否则午饭
+            # 地址/接驳档案被锚到城里，卡面与腿时刻脱节。
+            # 2026-12-05 回归：e629d200 曾在这里追加「and prev_loc is None」做
+            # 「锚点判定收紧」，但那一收紧把 remote_next 这一支也一并否掉——
+            # 前面有市内落脚点（老舍茶馆）时午饭不再锚到慕田峪，正是慕田峪案
+            # 要修的形态（test_legs_lunch_anchor_prefers_remote_next_stop /
+            # test_legs_pre_remote_lunch_transparent_outbound_shuttle_restored /
+            # test_read_gate_reannotates_stale_legs_after_hotfix 三例转红）。
+            # 「前站有落脚点就不改锚」已由 remote_next 判据表达，故删除该守卫。
             _mode_n, _t_n, _svc_n, _w_n, _l_n = (
                 _access_profile(next_loc)
                 if next_loc is not None
@@ -206,8 +216,7 @@ def resolve_meal_anchors(plan: ItineraryPlan) -> ItineraryPlan:
             )
             if (
                 str(item.item_id or "").startswith("food-lunch-ph")
-                and (anchor is None and prev_loc is None or remote_next)
-                and prev_loc is None
+                and (anchor is None or remote_next)
                 and next_loc is not None
                 and item.start_time is not None
                 and next_loc.start_time is not None

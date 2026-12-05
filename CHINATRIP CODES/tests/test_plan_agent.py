@@ -2157,17 +2157,24 @@ def _ready_single_city_session(agent):
 
 
 def test_category_wish_single_city_records_city_without_asking():
+    """泛称愿望（喝茶这类品类/活动）单城自动落地，行名保持原话。
+
+    2026-12-05 分界：「博物馆人文」是偏好问答的风格选项词（
+    PREFERENCE_STYLE_OPTIONS），从聊天道拾到也不建行——原用例拿它当泛称
+    愿望样本，与 12-05 拍板撞车，改用同为泛称的「喝茶」（76a8a725 原始
+    例子之一）。风格选项不建行由 test_pref_split 单独盯。
+    """
     svc = TripItemService()
     llm = ScriptedLLM([v0_reply(_single_city_items())])
     agent = PlanningAgent(llm, trip_items=svc)
     session = _ready_single_city_session(agent)
     iid = session.plan.itinerary_id
-    llm.replies.append(edit_reply("好的", [], wishes=["博物馆人文"]))
-    session, reply, _ = run(agent.message(session, "我想看点博物馆人文"))
+    llm.replies.append(edit_reply("好的", [], wishes=["喝茶"]))
+    session, reply, _ = run(agent.message(session, "我想喝点茶"))
     # 泛称愿望自动记唯一行程城市，行名维持用户原话
     _save(agent, session)
     rows = [r for zone in svc.list_groups(iid).values() for r in zone]
-    assert [(r["name"], r["city"]) for r in rows] == [("博物馆人文", "上海")]
+    assert [(r["name"], r["city"]) for r in rows] == [("喝茶", "上海")]
     # 不追问：待答复队列为空，回复里没有城市问句
     assert session.pending_wish_cities == []
     assert "还没确定是哪个城市" not in reply
@@ -2179,12 +2186,12 @@ def test_category_wish_multi_city_stays_cityless_without_asking():
     agent = PlanningAgent(llm, trip_items=svc)
     session = _ready_hz_session(agent)
     iid = session.plan.itinerary_id
-    llm.replies.append(edit_reply("好的", [], wishes=["博物馆人文"]))
-    session, reply, _ = run(agent.message(session, "我想看点博物馆人文"))
+    llm.replies.append(edit_reply("好的", [], wishes=["喝茶"]))
+    session, reply, _ = run(agent.message(session, "我想喝点茶"))
     # 多城留空（就近落实语义），但同样不再追问
     _save(agent, session)
     rows = [r for zone in svc.list_groups(iid).values() for r in zone]
-    assert [(r["name"], r["city"]) for r in rows] == [("博物馆人文", None)]
+    assert [(r["name"], r["city"]) for r in rows] == [("喝茶", None)]
     assert session.pending_wish_cities == []
     assert "还没确定是哪个城市" not in reply
 

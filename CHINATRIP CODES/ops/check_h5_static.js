@@ -449,34 +449,52 @@ function gateE() {
 }
 
 
-/* ---------- F. 接驳两行班次门（2026-11-16 返程行不渲染案） ----------
- * hopPickRow 返回「去程行 + 返程行」两段 HTML；调用处必须用 frag() 挂载。
- * el() 只回 firstChild（见 el 实现），会把返程行整段吞掉——用户实报
- * 「still no backward transportation information」正是此因。
+/* ---------- F. 接驳班次卡门（2026-11-16 两行案 → 2026-12-04 单行改判） ----------
+ * 2026-11-16：hopPickRow 一次返回「去程行 + 返程行」，调用处必须 frag() 挂载——
+ *   el() 只回 firstChild（见 el 实现），会整段吞掉返程行，用户实报
+ *   「still no backward transportation information」。
+ * 2026-12-04 用户改判（index.html hopPickRow 注释同句）：返程班次只在自己的
+ *   返程卡上列，不在去程卡下方重复 → 每次调用只产一行（dir==="return" 出
+ *   返程行，否则出去程行）。因此本门随之改判：
+ *   ① 返程行必须仍在（dir==="return" 分支拼 legD.returns，空则回落 departures）；
+ *   ② 调用处仍须 frag() 挂载且不得出现 el(picksRow)（单行也不许回退成 el，
+ *      否则以后再加第二行又会被吞，回归不可见）；
+ *   ③ 去程卡只出去程：hopPickRow 函数体内 mkRow 只能有 1 个未缩进的调用点。
  */
 function gateF() {
   const p = path.join(STATIC_DIR, "index.html");
-  if (!fs.existsSync(p)) { fail("接驳两行班次门: index.html 不存在"); return; }
+  if (!fs.existsSync(p)) { fail("接驳班次卡门: index.html 不存在"); return; }
   const src = fs.readFileSync(p, "utf8");
-  if (!/function hopPickRow\(/.test(src)) {
-    fail("接驳两行班次门: 找不到 hopPickRow（改名？同步更新本门）");
+  const fn = src.match(/function hopPickRow\(it, legD, dir\) \{[\s\S]*?\n\}/);
+  if (!/function hopPickRow\(/.test(src) || !fn) {
+    fail("接驳班次卡门: 找不到 hopPickRow（改名？同步更新本门）");
     return;
   }
-  if (!/const ret = \(Array\.isArray\(legD\.returns\)/.test(src)) {
-    fail("接驳两行班次门: hopPickRow 不再拼返程行（去程/返程两行是 2026-11-16 拍板）");
+  const body = fn[0];
+  if (!/if \(dir === "return"\) \{/.test(body)) {
+    fail("接驳班次卡门: hopPickRow 丢了 dir===\"return\" 分支（返程行是 2026-11-16 拍板）");
+    return;
+  }
+  if (!/Array\.isArray\(legD\.returns\)/.test(body)) {
+    fail("接驳班次卡门: hopPickRow 返程分支不再读 legD.returns（返程班次会退回只显示去程）");
+    return;
+  }
+  const mkCalls = (body.match(/return mkRow\(/g) || []).length;
+  if (mkCalls !== 2) {
+    fail("接驳班次卡门: hopPickRow 应恰好 2 个 mkRow 出口（返程/去程各一），实得 " + mkCalls);
     return;
   }
   const bad = src.match(/appendChild\(el\(picksRow\)\)/g) || [];
   if (bad.length) {
-    fail("接驳两行班次门: " + bad.length + " 处仍用 el(picksRow) —— el() 只取首节点会吞掉返程行，改 frag()");
+    fail("接驳班次卡门: " + bad.length + " 处仍用 el(picksRow) —— el() 只取首节点会吞掉第二行，改 frag()");
     return;
   }
   const good = src.match(/appendChild\(frag\(picksRow\)\)/g) || [];
   if (good.length < 2) {
-    fail("接驳两行班次门: 只找到 " + good.length + " 处 frag(picksRow)（应 2 处：多方式块 + 单方式块）");
+    fail("接驳班次卡门: 只找到 " + good.length + " 处 frag(picksRow)（应 2 处：多方式块 + 单方式块）");
     return;
   }
-  ok("接驳两行班次门 去程+返程两行用 frag() 挂载（" + good.length + " 处）");
+  ok("接驳班次卡门 去程/返程分流单行 + 2 处 frag() 挂载（" + good.length + " 处）");
 }
 
 /* ---------- G. 预订页「＋ Trip」直达键门（2026-11-26 用户令） ----------

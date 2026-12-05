@@ -346,7 +346,9 @@ def test_h5_unified_leg_row_wiring_and_syntax(tmp_path):
     ) in html
     assert "function openAmapNavTo(name, lon, lat, mode) {" in html
     assert 'const base = "https://uri.amap.com/navigation?to=" + lon' in html
-    assert "location.href = base;" in html
+    # R58 起点=当前位置：真定位已知时同页跳 base + "&from=…"，未知则跳 base
+    assert "location.href = me" in html
+    assert "&from=" in html
     assert 'window.open("https://uri.amap.com/navigation?to=' not in html
     assert "&mode=car&src=chinatrip&coordinate=gaode&callnative=1" in html
     # 同址占位桥卡（两端 <0.05km）：不出按钮、不挂整卡导航；

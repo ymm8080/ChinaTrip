@@ -229,6 +229,68 @@ def _row_to_candidate(
     )
 
 
+#: 同址「街区宿主 + 声明场次宴秀」硬绑距离（2026-12-05）：与 legacy
+#: `_bind_block_family` / solver `SAME_VENUE_KM` 同口径。引擎侧
+#: `CandidateItem.same_venue` 此前无生产者，C-09 同址嵌套约束恒空——
+#: 引擎能把同址街区与晚宴拆到两天（it-daa30ed6db57 长安十二时辰·唐宴 /
+#: 主题街区实录）。快照装配时给「声明场次餐 + 同址街区宿主」打宿主锚，
+#: 求解期 `presence(guest,day) <= presence(host,day)` + 嵌套窗保证同日。
+SAME_VENUE_BIND_KM = 0.5
+
+
+def _bind_block_family_candidates(
+    candidates: list[CandidateItem],
+) -> list[CandidateItem]:
+    """同址街区宿主 + 声明场次宴秀 → 宴秀候选打 `same_venue` 宿主锚。
+
+    只认「名字/品类是街区」的宿主与「food + opening_hours 声明场次」的
+    宴秀；普通餐厅/普通景点不参与（避免把午餐硬嵌进博物馆窗）。同城且
+    直线 ≤ SAME_VENUE_BIND_KM 才绑；多重宿主取最近。无宿主/无坐标零改动。
+    幂等：已带 same_venue 的候选保持原锚。
+    """
+    from app.services.itinerary.models import GeoPoint
+    from app.services.itinerary.rules import haversine_km
+    from app.services.itinerary.solver import show_session_starts
+    from app.services.trip_orchestrator.nlu import _STREET_DISTRICT_RE
+
+    def _is_block_host(c: CandidateItem) -> bool:
+        if c.lon is None or c.lat is None:
+            return False
+        if (c.category or "") == "citywalk":
+            return True
+        return bool(_STREET_DISTRICT_RE.search(c.name or ""))
+
+    def _is_session_food(c: CandidateItem) -> bool:
+        return (c.category or "") == "food" and bool(
+            show_session_starts(c.opening_hours)
+        )
+
+    hosts = [c for c in candidates if _is_block_host(c)]
+    if not hosts:
+        return candidates
+    out = list(candidates)
+    for idx, guest in enumerate(candidates):
+        if not _is_session_food(guest):
+            continue
+        if guest.lon is None or guest.lat is None:
+            continue
+        if guest.same_venue:
+            continue
+        gpt = GeoPoint(lon=float(guest.lon), lat=float(guest.lat))
+        best: tuple[float, CandidateItem] | None = None
+        for host in hosts:
+            if host.cid == guest.cid:
+                continue
+            if host.city and guest.city and host.city != guest.city:
+                continue
+            km = haversine_km(gpt, GeoPoint(lon=float(host.lon), lat=float(host.lat)))
+            if km <= SAME_VENUE_BIND_KM and (best is None or km < best[0]):
+                best = (km, host)
+        if best is not None:
+            out[idx] = replace(guest, same_venue=best[1].cid)
+    return out
+
+
 def _reservation_hint_for_row(row: dict[str, Any]) -> Optional[str]:
     """R13o④：poi 行 → 预约提示串（legacy agent._reservation_hint 同源：
 
@@ -580,8 +642,13 @@ def snapshot_from_request(
 
     bound_poi_keys: set[str] = set()
 
+    # 行序即优先级（2026-12-05）：importance 随确认片单顺序递减，供
+    # 选天层（_remote_first）按优先级挑天；删点序在 coverage 层按同一行序
+    # 建城内超递增权重（objectives.must_coverage_weights），此处保持一致。
+    _must_total = len(musts)
     for i, name in enumerate(musts, start=1):
         rid = "r%d" % i
+        importance = max(1, _must_total - i + 1)
 
         row = None
 
@@ -633,7 +700,7 @@ def snapshot_from_request(
                         )
                     ),
                     kind="must",
-                    importance=3,
+                    importance=importance,
                     day_hint=(
                         _day_of.get(str(name))
                         or _day_of.get(str(row.get("name") or ""))
@@ -667,7 +734,7 @@ def snapshot_from_request(
                     rid=rid,
                     name=name,
                     kind="must",
-                    importance=3,
+                    importance=importance,
                     day_hint=_day_of.get(str(name)) or None,
                 )
             )
@@ -1234,6 +1301,11 @@ def snapshot_from_request(
     except Exception:
         logger.warning("trip_solver: headliner wish promotion skipped", exc_info=True)
 
+    # 同址街区 + 声明场次宴秀同日硬绑（2026-12-05）：引擎侧 same_venue 无
+    # 生产者时 C-09 嵌套约束恒空，同址宴秀可被拆到两天；装配末尾统一打锚，
+    # 求解期即保证同日同窗（与 legacy _bind_block_family 同语义）。
+    candidates = _bind_block_family_candidates(candidates)
+
     weather: list[tuple] = []
 
     if weather_lookup is not None and start_date:
@@ -1758,12 +1830,15 @@ def _recover_outcome(snapshot, outcome, budget_s):
         return outcome
 
     retry_budget = (
-        max(float(budget_s or 3.0) * 3.0, 8.0)
+        max(float(budget_s or 3.0) * 3.0, 12.0)
         if coverage_retry
         else max(float(budget_s or 3.0) * 2.0, 10.0)
     )
-    # 绝不超出调方已按总预算收紧后的 budget_s，防止重解本身拖累整体延迟。
-    retry_budget = min(retry_budget, float(budget_s or 0.0))
+    # 2026-12-05 回归：这里曾追加「retry_budget = min(retry_budget, budget_s)」
+    # 想把重解也按调方预算收紧，结果把「加倍重解」压成「同预算重解」——同预算
+    # 重解几乎不可能翻盘，R24/R32 的恢复语义整体失效（r24 三例 + r32 一例转红）。
+    # 总墙钟约束由调用方统一承担（generate_session_via_trip_solver 里按
+    # _remaining_budget() 传 min(budget_s, 剩余总预算)），不需要在这里二次截断。
 
     # R34: warm-start the coverage retry with the first (suboptimal) solution.
 
@@ -3274,10 +3349,11 @@ def _escalate_degenerate(snapshot, outcome, budget_s):
         from .inputs.enrich import enrich
         from .model.solve import solve_snapshot
 
-        raised = max(
-            float(budget_s or 0.0),
-            min(LIVE_ESCALATION_BUDGET_S, float(budget_s or 0.0) * 3),
-        )
+        # 2026-12-05 回归：原式 max(budget, min(天花板, 3×budget)) 在 budget
+        # 很小时（3s）只给升级 9s，20s 天花板形同虚设——退化盘的最后一次
+        # 翻盘机会被削掉（r80 test_escalation_rejected_when_not_better 转红）。
+        # 升级重解是回落 legacy 前的最后一手，预算不低于升级天花板。
+        raised = max(LIVE_ESCALATION_BUDGET_S, float(budget_s or 0.0))
 
         enriched = enrich(snapshot, flag_times=_flag_times_for(snapshot))
 

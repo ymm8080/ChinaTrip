@@ -10,6 +10,7 @@ from starlette.responses import Response
 
 from app import __version__
 from app.api.amap import router as amap_router
+from app.api.app_ready import router as app_ready_router
 from app.api.asr import router as asr_router
 from app.api.auth import router as auth_router
 from app.api.backfill import router as backfill_router
@@ -184,6 +185,10 @@ def create_app() -> FastAPI:
     app.include_router(payments_router)
     app.include_router(call_router)
     app.include_router(travelers_router)
+    # R62 出行 App 注册流水线（app-catalog + 逐 App 就绪/状态回写）：
+    # 模块与测试 011-24 已提交，但 create_app 一直没挂载，线上 404、
+    # tests/test_app_ready.py 全红 —— 2026-12-05 补齐挂载。
+    app.include_router(app_ready_router)
     app.include_router(tasks_router)
     app.include_router(metrics_router)
 

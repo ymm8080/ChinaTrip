@@ -52,8 +52,18 @@ def test_loaded_itinerary_is_not_labelled_first_plan():
 
 
 def test_sw_bumped_with_changelog():
+    """sw.js 每次改静态资源都要 bump，且必须留一行变更记录。
+
+    原断言写死「v189 2026-12-04」：版本已走到 v191（v188/v189 两轮没留痕），
+    这种写死某一行历史记录的写法会随每次 bump 变红，且不真的守住「bump 必须
+    带说明」。改为守不变量：版本号 >= 189，且**当前** VERSION 在注释里有一行
+    「v<N> 日期: 说明」——bump 不写 changelog 才红。
+    """
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
     m = re.search(r"const VERSION = 'v(\d+)';", sw)
     assert m, "VERSION line missing"
-    assert int(m.group(1)) >= 189
-    assert "v189 2026-12-04" in sw
+    version = int(m.group(1))
+    assert version >= 189, f"sw VERSION 回退到 v{version}（< 189）"
+    assert re.search(r"// v%d \d{4}-\d{2}-\d{2}" % version, sw), (
+        f"sw.js 已 bump 到 v{version} 但没写对应变更记录（// v{version} YYYY-MM-DD: …）"
+    )
