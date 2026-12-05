@@ -215,3 +215,85 @@ def test_same_venue_is_derived_in_cp_sat_without_anchor_field():
     days = {i.cid: i.day for i in sol.items}
     assert days.get("c1") == 2
     assert days.get("f1") == 2, "几何推导的同址对必须同日"
+
+
+# ---------------------------------------------------------------------------
+# 4) 演出 ↔ 同景区宿主（2026-12-05 it-35388ff7afd7：秦俑情 / 兵马俑 拆天）
+# ---------------------------------------------------------------------------
+
+
+def _mausoleum(**kw):
+    base = dict(
+        cid="v16",
+        name="秦始皇帝陵博物院",
+        poi_id="5a_296",
+        kind="requested",
+        rid="r-museum",
+        category="attraction",
+        lon=109.28197771833138,
+        lat=34.386245632396616,
+        city="西安",
+        opening_hours="08:30-18:00（16:30 停止入园）",
+        suggested_duration_min=90,
+    )
+    base.update(kw)
+    return CandidateItem(**base)
+
+
+def _qinyongqing(**kw):
+    base = dict(
+        cid="v21",
+        name="《秦俑情》",
+        poi_id="show:西安:秦俑情",
+        kind="requested",
+        rid="r-show",
+        category="entertainment",
+        best_visit_time="show",
+        lon=109.28087707179672,
+        lat=34.38044823292791,
+        city="西安",
+        opening_hours="多场次约11:00/14:00/17:00（以当日公告为准）",
+        suggested_duration_min=42,
+    )
+    base.update(kw)
+    return CandidateItem(**base)
+
+
+def test_show_companion_binds_to_same_scenic_area_host():
+    from app.services.trip_solver.inputs.same_venue import same_venue_host_map
+
+    got = same_venue_host_map([_mausoleum(), _qinyongqing()])
+    assert got.get("v21") == "v16", "演出应贴同景区宿主（≤2km）"
+
+
+def _solve_show_companion():
+    museum = _mausoleum()
+    show = _qinyongqing()
+    raw = {
+        "schema_version": 2,
+        "request": {
+            "days": 3,
+            "cities": ("西安",),
+            "start_date": "2026-12-07",
+            "musts": [
+                {"rid": "r-museum", "name": museum.name, "poi_id": museum.poi_id},
+                {"rid": "r-show", "name": show.name, "poi_id": show.poi_id},
+            ],
+            # 宿主钉第 2 天：若演出没绑宿主，求解器可把它排到别的天。
+            "pins": [{"rid": "r-museum", "day": 2, "start_min": 9 * 60}],
+        },
+        "candidates": [_raw_cand(museum), _raw_cand(show)],
+        "access_profiles": [],
+        "travel": [],
+        "weather": [],
+        "source": "synthetic-show-companion",
+    }
+    return solve_snapshot(enrich(snapshot_from_dict(raw)))
+
+
+def test_show_companion_never_split_from_host_day():
+    sol = _solve_show_companion()
+    assert sol.status in ("OPTIMAL", "FEASIBLE"), sol.status
+    days = {i.cid: i.day for i in sol.items}
+    assert days.get("v16") == 2
+    assert days.get("v21") == 2, "同景区演出必须跟随宿主同日（it-35388ff7afd7）"

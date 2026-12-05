@@ -103,10 +103,11 @@ def _add_same_venue_nesting(bundle: VarBundle, enriched: "EnrichedSnapshot") -> 
             pg = bundle.presence[(guest.cid, day)]
             ph = bundle.presence[(host.cid, day)]
             bundle.model.Add(pg <= ph)
-            if (
-                guest.category == "food"
-                and (host.poi_id or host.cid) in enriched.access_by_poi
-            ):
+            # 只有「宴秀嵌进街区窗」需要时间包住；演出/场馆体验只需同日
+            # （场次自有窗口，硬塞进宿主窗反而把它顶成不可行）。
+            if str(guest.category or "") != "food":
+                continue
+            if (host.poi_id or host.cid) in enriched.access_by_poi:
                 # Remote real food uses the F-22 solution-location anchor;
                 # its lunch/dinner may precede/follow the visit, not nest.
                 continue

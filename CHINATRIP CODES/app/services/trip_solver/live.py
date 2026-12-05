@@ -263,25 +263,23 @@ def _row_to_candidate(
     )
 
 
-#: 同址「街区宿主 + 声明场次宴秀」硬绑距离（2026-12-05）：与 legacy
-#: `_bind_block_family` / solver `SAME_VENUE_KM` 同口径。引擎侧
-#: `CandidateItem.same_venue` 此前无生产者，C-09 同址嵌套约束恒空——
-#: 引擎能把同址街区与晚宴拆到两天（it-daa30ed6db57 长安十二时辰·唐宴 /
-#: 主题街区实录）。快照装配时给「声明场次餐 + 同址街区宿主」打宿主锚，
-#: 求解期 `presence(guest,day) <= presence(host,day)` + 嵌套窗保证同日。
+#: 同址体验硬绑（2026-12-05）：与 legacy `_bind_block_family` / solver
+#: `SAME_VENUE_KM` 同口径。引擎侧 `CandidateItem.same_venue` 此前无生产者，
+#: C-09 同址约束恒空——引擎能把同址体验拆到两天（it-daa30ed6db57 街区/唐宴；
+#: it-35388ff7afd7 兵马俑/《秦俑情》）。快照装配时给体验打宿主锚，求解期
+#: `presence(guest,day) <= presence(host,day)` 保证同日（宴秀再嵌进街区窗）。
 SAME_VENUE_BIND_KM = SAME_VENUE_KM
 
 
 def _bind_block_family_candidates(
     candidates: list[CandidateItem],
 ) -> list[CandidateItem]:
-    """同址街区宿主 + 声明场次宴秀 → 宴秀候选打 `same_venue` 宿主锚。
+    """同址体验 → 候选打 `same_venue` 宿主锚。
 
-    判据收敛在 `trip_solver.inputs.same_venue`（引擎唯一口径）：
-    只认「名字/品类是街区」的宿主与「food + opening_hours 声明场次」的
-    宴秀；普通餐厅/普通景点不参与（避免把午餐硬嵌进博物馆窗）。同城且
-    直线 ≤ SAME_VENUE_KM 才绑；多重宿主取最近。无宿主/无坐标零改动。
-    幂等：已带 same_venue 的候选保持原锚。
+    判据收敛在 `trip_solver.inputs.same_venue`（引擎唯一口径）：街区宿主 +
+    声明场次宴秀（≤0.5km，同日+嵌套），景区宿主 + 演出/场馆（≤2km，同日）；
+    普通餐厅/普通景点不参与（避免把午餐硬嵌进博物馆窗）。幂等：已带
+    same_venue 的候选保持原锚。
     """
     host_map = same_venue_host_map(candidates)
     if not host_map:

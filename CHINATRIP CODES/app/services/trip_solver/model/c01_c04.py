@@ -185,10 +185,19 @@ def add_c03_travel(bundle: VarBundle, enriched: "EnrichedSnapshot") -> None:
                 continue  # C-08 接驳区间替代通用矩阵析取（P1-C2）
             a_host = getattr(a, "same_venue", None)
             b_host = getattr(b, "same_venue", None)
-            if (a_host and a_host in (b.cid, b.poi_id)) or (
-                b_host and b_host in (a.cid, a.poi_id)
+            same_venue_pair = bool(
+                (a_host and a_host in (b.cid, b.poi_id))
+                or (b_host and b_host in (a.cid, a.poi_id))
+            )
+            if same_venue_pair and (
+                (a.category or "") == "food" or (b.category or "") == "food"
             ):
-                continue  # C-09 同址嵌套，不做旅行析取
+                # C-09 宴秀嵌进街区窗：没有独立走行/顺序约束。
+                continue
+            if a.city and b.city and a.city != b.city:
+                # R3d: 跨城对同日共现已被 C-07 全禁，逐日析取冗余；
+                # 剪掉 O(n²×days) 的顺序布尔（g11 6070 变量主成本）
+                continue
             km = (
                 haversine_km(a.lon, a.lat, b.lon, b.lat)
                 if a.lon is not None
@@ -197,20 +206,17 @@ def add_c03_travel(bundle: VarBundle, enriched: "EnrichedSnapshot") -> None:
                 and b.lat is not None
                 else None
             )
-            if km is not None and km <= SAME_VENUE_KM:
-                # 同址免隔腿但仍禁重叠（audit rule 1：非餐卡不可
-                # 同刻）——零车程析取而非跳过（iter3 修正）
+            if same_venue_pair or (km is not None and km <= SAME_VENUE_KM):
+                # 同址（含演出↔同景区宿主 ≤SHOW_VENUE_KM）：零车程，但仍
+                # 禁重叠——演出与景点各占各的时段（audit rule 1）。
                 ab, ba = 0, 0
-            if a.city and b.city and a.city != b.city:
-                # R3d: 跨城对同日共现已被 C-07 全禁，逐日析取冗余；
-                # 剪掉 O(n²×days) 的顺序布尔（g11 6070 变量主成本）
-                continue
-            ab = lookup(enriched.matrix, keys[a.cid], keys[b.cid])
-            ba = lookup(enriched.matrix, keys[b.cid], keys[a.cid])
-            if km is not None:
-                need = _taxi_gap_minutes(km)
-                ab = max(ab, need)
-                ba = max(ba, need)
+            else:
+                ab = lookup(enriched.matrix, keys[a.cid], keys[b.cid])
+                ba = lookup(enriched.matrix, keys[b.cid], keys[a.cid])
+                if km is not None:
+                    need = _taxi_gap_minutes(km)
+                    ab = max(ab, need)
+                    ba = max(ba, need)
             for day in bundle.days:
                 pa = bundle.presence[(a.cid, day)]
                 pb = bundle.presence[(b.cid, day)]
