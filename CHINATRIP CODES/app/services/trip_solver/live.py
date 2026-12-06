@@ -1524,6 +1524,64 @@ def _musts_all_placed(outcome, snapshot) -> bool:
     return resolved > 0
 
 
+def _musts_priority_cost(outcome, snapshot) -> tuple[int, int]:
+    """R32/R88: must-visits missing = (missing_count, priority-weighted sum).
+
+    weighted follows the CP-SAT coverage layer's per-city strictly
+    super-increasing priority ladder (``must_coverage_weights``, R88: remote
+    musts seat at the head of their own city ladder, wishes/fills stay at floor 1).
+    The weighted sum is thus a faithful "did the solver respect user-input →
+    tier → rate → rate-count delete order" score.
+
+    Returns (missing_count, weighted_sum); weighted_sum is always computable via
+    ``.get(rid, 1)`` so callers need no special-casing for an unrankable weight.
+    missing_count = -1 when there is no solution to judge.
+    """
+
+    solution = getattr(outcome, "solution", None)
+
+    if solution is None:
+        return -1, -1
+
+    placed = {i.cid for i in (getattr(solution, "items", None) or ())}
+
+    by_rid: dict[str, set[str]] = {}
+
+    for cand in getattr(snapshot, "candidates", ()) or ():
+        rid = getattr(cand, "rid", None)
+
+        if rid:
+            by_rid.setdefault(str(rid), set()).add(cand.cid)
+
+    missing = 0
+    weighted = 0
+    from .model.objectives import access_remote_rids, must_coverage_weights
+
+    weights = must_coverage_weights(
+        getattr(getattr(snapshot, "request", None), "musts", ()) or (),
+        getattr(snapshot, "candidates", ()) or (),
+        remote_rids=access_remote_rids(
+            getattr(snapshot, "candidates", ()) or (),
+            getattr(snapshot, "access_by_poi", None) or {},
+        ),
+    )
+
+    for req in getattr(getattr(snapshot, "request", None), "musts", ()) or ():
+        rid = str(getattr(req, "rid", "") or "")
+        cids = by_rid.get(rid)
+
+        if not cids:
+            continue
+
+        if cids & placed:
+            continue
+
+        missing += 1
+        weighted += int(weights.get(rid, 1))
+
+    return missing, weighted
+
+
 def _uncovered_must_count(outcome, snapshot) -> int:
     """R32: bound must-visits missing from the solved plan (rid-keyed).
 
@@ -1850,6 +1908,12 @@ def _recover_outcome(snapshot, outcome, budget_s):
     # 重解一次（更长墙钟），否则「有时间却把必去丢了」会静默交付。
 
     missing = _uncovered_must_count(outcome, snapshot)
+    missing_weighted = _musts_priority_cost(outcome, snapshot)[1]
+    # R88：加权成本与缺数语义不同——缺数=-1(无盘不可判) 时 weighted=-1，
+    # 统一按「缺数>0」判覆盖缺口；这里补成 0 防后续权重比较读到 -1。
+    missing = missing if missing >= 0 else 0
+    if missing_weighted < 0:
+        missing_weighted = 0
 
     coverage_retry = (
         outcome.engine == ENGINE_CPSAT
@@ -1947,11 +2011,23 @@ def _recover_outcome(snapshot, outcome, budget_s):
         return outcome
 
     if coverage_retry:
-        retry_missing = _uncovered_must_count(retry, snapshot)
+        retry_missing, retry_weighted = _musts_priority_cost(retry, snapshot)
 
-        # 重试没把覆盖率救回来（或更差）就保留原盘，绝不倒退。
+        # R88：覆盖重试只在「加权成本真降」时采纳——加权和（城内超递增优先
+        # 梯）是权威；缺数只是辅。旧口径用缺数直接比较，会把「换掉一份高优
+        # 丢点、捡一堆低优」的重解当作进步（it-3adf41ed279c：高优 must 被掉
+        # 进覆盖补得更全的重解）。权重相等且缺数没降 → 保留原盘，绝不倒退。
+        # retry_missing=-1（无解对象不可判）→ 沿用 R32 口径：采纳重解。
+        _better = (
+            retry_missing < 0
+            or retry_missing >= 0
+            and (
+                retry_weighted < missing_weighted
+                or (retry_weighted == missing_weighted and retry_missing < missing)
+            )
+        )
 
-        if retry_missing >= 0 and retry_missing >= missing:
+        if retry_missing >= 0 and not _better:
             return outcome
 
     if tail_retry:

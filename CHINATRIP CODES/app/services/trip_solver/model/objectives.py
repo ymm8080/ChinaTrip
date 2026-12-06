@@ -168,7 +168,8 @@ def access_remote_rids(candidates, access_by_poi) -> set[str]:
 
     R19（2026-11-23 兵马俑案）：带接驳档案的远郊必去只要进盘就占掉小半天，
     容量只够一张时求解器会拿它换城内必去——用户实报「兵马俑没排」正是此形。
-    这些点不参与城内优先梯的比较（见 must_coverage_weights 的 remote_rids）。
+    R88（2026-12-06）：这些点在 `must_coverage_weights` 里升到**本城梯首**
+    （不跨城抬权，愿望/fill 不参与）。
     """
     rids: set[str] = set()
     for c in candidates:
@@ -199,6 +200,10 @@ def must_coverage_weights(request, candidates, remote_rids=None) -> dict[str, in
     不能退化成「求和权重」——那让 234 分的慕田峪扛不住南锣(138)+798(135)=273
     的组合，被「两张低优」换走（it-daa30ed6db57 实锤）。
 
+    R88：远郊必去（接驳档案 / `remote` 标）在其**本城梯内**置顶（用户明确
+    要的整块半天，不得被本城任何数量的城内点换走），但**绝不跨城抬权**；
+    「想去」愿望与 fill 永不进梯（地板 1）。
+
     城市之间互不比较（各有自己的天窗），故超递增只在城内建梯；跨城不会
     出现北京点与西安点抢档。绑定不到城市的骨架必去（无坐标，本就排不进）
     与「想去」愿望统一给地板权重 1，不参与优先级梯。
@@ -212,10 +217,12 @@ def must_coverage_weights(request, candidates, remote_rids=None) -> dict[str, in
     info_by_rid: dict[str, tuple[str, int, float, int]] = {}
     city_by_rid: dict[str, str] = {}
     for c in candidates:
-        if not c.rid or c.kind != "requested":
+        if not getattr(c, "rid", None) or (
+            getattr(c, "kind", "requested") != "requested"
+        ):
             continue
         rid = str(c.rid)
-        if rid not in city_by_rid and c.city:
+        if rid not in city_by_rid and getattr(c, "city", None):
             city_by_rid[rid] = str(c.city)
         if rid not in info_by_rid:
             try:
@@ -230,7 +237,7 @@ def must_coverage_weights(request, candidates, remote_rids=None) -> dict[str, in
                 sr = int(getattr(c, "site_rank", 40))
             except (TypeError, ValueError):
                 sr = 40
-            info_by_rid[rid] = (str(c.city or ""), sr, q, rc)
+            info_by_rid[rid] = (str(getattr(c, "city", None) or ""), sr, q, rc)
     by_city: dict[str, list[str]] = {}
     pos_by_rid: dict[str, int] = {}
     unknown: list[str] = []
@@ -242,36 +249,39 @@ def must_coverage_weights(request, candidates, remote_rids=None) -> dict[str, in
             by_city.setdefault(city, []).append(rid)
         else:
             unknown.append(rid)
+    remote = {str(r) for r in (remote_rids or ())}
     weights: dict[str, int] = {}
-    for rids in by_city.values():
+    groups: list[list[str]] = list(by_city.values()) + [[rid for rid in unknown]]
+    for rids in groups:
+        if not rids:
+            continue
+
         # 2026-12-05 用户令「user inputs → priority/tier → rate → rate number」：
         # 城内按库内数据分（名录档+评分）降序，点评数降序，片单行序兜底——
         # 再沿此序建严格超递增权重。于是「更高档/更受评的点」永远压过任意
         # 数量更低档的点：不会出现「两张低优先点合力挤掉一张头档必去」。
+        #
+        # R88（2026-12-06 it-3adf41ed279c 慕田峪被八达岭顶掉）：远郊必去
+        # （接驳档案 / remote 标）在其**所在梯内**升到梯首——它是用户明确
+        # 要的「整块半天」，不能为了保住本城任何数量的城内点被换走。旧实现
+        # 用**全局** others_top+1 抬权重：①跨城炸掉城内超递增（北京一个点
+        # 能压过整个上海梯）；②把「想去」愿望（如八达岭 hw1，权重本应=1）
+        # 一起抬到 32769，与慕田峪**同权**→求解器任选其一，实盘丢慕田峪。
+        # 现在只在 must 的本城梯内排序（远郊=梯首），愿望/fill 永不进梯。
         def _key(rid: str) -> tuple:
             _city, sr, q, rc = info_by_rid.get(rid, ("", 40, 0.0, 0))
-            return (sr, -q, -rc, pos_by_rid.get(rid, 0))
+            # remote 优先 = 0（梯首），其余按名录档/分/评/行序。
+            return (0 if rid in remote else 1, sr, -q, -rc, pos_by_rid.get(rid, 0))
 
         ordered = sorted(rids, key=_key)
         n = len(ordered)
         for rank, rid in enumerate(ordered):
             # 序首=最高优先级（权重最高）；1<< 保证严格超递增。
             weights[rid] = 1 << (n - 1 - rank)
-    for rid in unknown:
-        weights[rid] = 1
+    # 愿望（wishes）永不进优先梯：它们只是「若能排下更好」，不得与用户
+    # 确认的必去同权或更高（R88 八达岭顶掉慕田峪的根因）。
     for w in getattr(request, "wishes", ()) or []:
         weights[str(w.rid)] = 1
-    # R19 兜底（2026-11-23 兵马俑案）：远郊必去（有接驳档案 / remote 标）不参与
-    # 城内优先梯——容量只够一张时，它是「用户明确要的整块半天」，不能为了
-    # 保住一张城内必去被换掉。抬到其余必去最高权重之上（严格高于任何其它点）。
-    # 骨架必去（无坐标、无接驳档案）不是 remote，不在此列。
-    if remote_rids:
-        others_top = max(
-            (w for rid, w in weights.items() if rid not in remote_rids), default=0
-        )
-        for rid in remote_rids:
-            if rid in weights:
-                weights[rid] = max(weights[rid], others_top + 1)
     return weights
 
 

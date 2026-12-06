@@ -24,7 +24,18 @@ def _req(rid, name):
     return RequestedItem(rid=rid, name=name)
 
 
-def _cand(cid, name, *, rid=None, city="北京", site_rank=40, quality=0.0, rc=0, dur=60):
+def _cand(
+    cid,
+    name,
+    *,
+    rid=None,
+    city="北京",
+    site_rank=40,
+    quality=0.0,
+    rc=0,
+    dur=60,
+    remote=False,
+):
     return CandidateItem(
         cid=cid,
         name=name,
@@ -38,6 +49,7 @@ def _cand(cid, name, *, rid=None, city="北京", site_rank=40, quality=0.0, rc=0
         rating_count=rc,
         opening_hours="08:00-22:00",
         suggested_duration_min=dur,
+        remote=remote,
     )
 
 
@@ -183,3 +195,89 @@ def test_high_tier_last_in_list_beats_low_tier_first_under_capacity():
     # 头档末位保留；低档首位让位
     assert "r5" not in unplaced and "cr5" in placed, sol.unplaced
     assert "r1" in unplaced, sol.unplaced
+
+
+def test_r88_wish_with_remote_access_stays_at_floor():
+    """2026-12-06 it-3adf41ed279c：带接驳/remote 档案的「想去」wish（八达岭）
+    旧实现经**全局** others_top+1 抬权到 32769，与慕田峪 must **同权** → 求
+    解器任选其一，实盘把用户必去慕田峪长城换掉。wish 永不进优先梯（地板 1）。"""
+    musts = [_req("r1", "慕田峪长城"), _req("r2", "故宫博物院")]
+    cands = [
+        CandidateItem(
+            cid="c1",
+            name="慕田峪长城",
+            kind="requested",
+            rid="r1",
+            city="北京",
+            category="attraction",
+            tier=1,
+            site_rank=0,
+            quality=78.0,
+            opening_hours="08:00-18:00",
+            suggested_duration_min=240,
+            remote=True,
+        ),
+        CandidateItem(
+            cid="c2",
+            name="故宫博物院",
+            kind="requested",
+            rid="r2",
+            city="北京",
+            category="attraction",
+            tier=1,
+            site_rank=0,
+            quality=79.0,
+            opening_hours="08:00-18:00",
+            suggested_duration_min=240,
+        ),
+    ]
+    request = TripRequest(
+        days=1,
+        cities=("北京",),
+        musts=tuple(musts),
+        wishes=(RequestedItem(rid="hw1", name="八达岭长城", kind="wish"),),
+    )
+    w = must_coverage_weights(request, cands, remote_rids={"r1", "hw1"})
+    # 想去 wish（八达岭）未进梯 → 地板 1，且不能顶替用户 must
+    assert w["hw1"] == 1
+    # 慕田峪（远郊必去）在本城梯内升到梯首 → 严格超递增
+    _super_increasing(w, ["r1", "r2"])
+    assert w["r1"] > w["r2"]
+
+
+def test_r88_remote_must_stays_in_own_city_ladder():
+    """2026-12-06 it-3adf41ed279c：远郊必去只在其**本城**梯内升至梯首，
+    跨城不抬权。北京远郊 must 不得压过整个上海必去梯（旧全局 others_top+1
+    把跨城抬权炸穿了城内超递增）。"""
+    musts = [
+        _req("r1", "慕田峪长城"),
+        _req("r4", "北京尾"),
+        _req("r5", "北京更尾"),
+        _req("r2", "上海科技馆"),
+        _req("r3", "上海尾"),
+    ]
+    cands = [
+        _cand(
+            "c1",
+            "慕田峪长城",
+            rid="r1",
+            city="北京",
+            site_rank=0,
+            quality=78.0,
+            dur=240,
+            remote=True,
+        ),
+        _cand("c4", "北京尾", rid="r4", city="北京", site_rank=40, quality=1.0),
+        _cand("c5", "北京更尾", rid="r5", city="北京", site_rank=40, quality=2.0),
+        _cand("c2", "上海科技馆", rid="r2", city="上海", site_rank=0, quality=77.0),
+        _cand("c3", "上海尾", rid="r3", city="上海", site_rank=40, quality=3.0),
+    ]
+    w = must_coverage_weights(
+        _snap(musts, cands, days=4, cities=["北京", "上海"]).request, cands
+    )
+    # 北京本城 3 位 → 最高位 = 2^2 = 4；上海本城 2 位 → 最高位 = 2^1 = 2。
+    # 旧全局抬权会让 r1 超过全部（同级膨胀），本城口径必须收回各自的梯子。
+    assert w["r1"] == 4 and w["r2"] == 2
+    # 北京：remote 梯首（4）严格高于其下两点之和（1+1）；上海：2 高于 1。
+    assert w["r1"] > w["r4"] + w["r5"]
+    assert w["r2"] > w["r3"]
