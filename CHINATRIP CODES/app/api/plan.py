@@ -120,7 +120,11 @@ from app.services.itinerary.hotfix_1117 import (
     retime_remote_day_from_access,
 )
 from app.services.itinerary.legs import annotate_legs, attach_return_cards
-from app.services.itinerary.models import UnplacedCandidate
+from app.services.itinerary.models import (
+    UnplacedCandidate,
+    day_timeline_key,
+    order_day_items,
+)
 from app.services.itinerary.pipeline import align_render_card_cities
 from app.services.itinerary.request_coverage import (
     dedupe_unplaced_against_scheduled,
@@ -1423,6 +1427,15 @@ async def get_plan_session(
         for note in drop_notes:
             logger.warning("plan/session %s untimed-drop: %s", session_id, note)
         session.plan.assumptions.extend(drop_notes)
+    # 越午夜溢出读闸（2026-12-06 it-5f87bf5a8859 Day7 M50 00:13 案）：
+    # 凌晨 <04:00 的观光卡是前一晚顶过午夜的溢出，不是当天第一站——与
+    # 23:00 假条目同口径移出转想排并披露。幂等：移出件无时刻。
+    from app.services.agent.plan import _evict_past_midnight_sights
+
+    for note in _evict_past_midnight_sights(session.plan):
+        logger.warning("plan/session %s past-midnight evict: %s", session_id, note)
+        if note not in (session.plan.assumptions or []):
+            session.plan.assumptions.append(note)
     # 雨日调换读闸（2026-11-11 拍板「天气真值每日漂移，打开行程自动更
     # 新天气，同时根据雨天走调换逻辑」）：现查天气库——雨日不耐雨组合
     # 与干日耐雨组合对调，钉/场次/餐酒店不动；双语披露进 assumptions。
@@ -3311,43 +3324,45 @@ def _hotel_cards_front_back(plan):
     修两形状：①升旗锚缝尾 realign 只改时刻不动位次（天安门 07:10 曾显示
     在 day 中部、前面还是 09:30 的八达岭）；②旧快照里被误推到锚后的晨卡
     在此钳回首个非酒店卡之前（start = 首卡 start − 30，C-13 打包窗口径）。
-    非变异：会话本体与持久快照不动（同 _morning_point_cards 契约）。"""
+    非变异：会话本体与持久快照不动（同 _morning_point_cards 契约）。
+
+    2026-12-06 it-5f87bf5a8859 Day7（M50 00:13 越午夜溢出）：排序改走
+    ``order_day_items`` 的跨午夜感知口径——凌晨溢出卡排到当天最后，不再被
+    当成「首个非酒店卡」把晨卡钳成 00:00。只有首卡 ≥00:30 才钳（钳不出
+    30 分钟窗口就保持原时刻，绝不下发 00:00）。"""
     if plan is None:
         return plan
     out = plan.model_copy(deep=True)
     for d in out.days:
         if not d.items:
             continue
+        ordered = order_day_items(d.items)
         mornings = [
             i
-            for i in d.items
+            for i in ordered
             if isinstance(i, VisitItem)
             and (i.item_id or "").startswith("hotel-morning")
         ]
-        nights = [
+        others = [
             i
-            for i in d.items
-            if isinstance(i, VisitItem) and (i.item_id or "").startswith("hotel-night")
+            for i in ordered
+            if not (i.item_id or "").startswith(("hotel-morning", "hotel-night"))
         ]
-        ids_m = {id(i) for i in mornings}
-        ids_n = {id(i) for i in nights}
-        others = [i for i in d.items if id(i) not in ids_m and id(i) not in ids_n]
-        others.sort(key=lambda i: (i.start_time is None, i.start_time or time(0, 0)))
         if mornings:
             first = next((i for i in others if i.start_time is not None), None)
             m = mornings[0]
-            if (
-                first is not None
-                and m.start_time is not None
-                and (m.start_time.hour * 60 + m.start_time.minute)
-                > (first.start_time.hour * 60 + first.start_time.minute)
-            ):
-                f_min = first.start_time.hour * 60 + first.start_time.minute
-                new_start = max(0, f_min - 30)
-                dur = int(m.duration_minutes or 30)
-                m.start_time = time(new_start // 60 % 24, new_start % 60)
-                m.end_time = time((new_start + dur) // 60 % 24, (new_start + dur) % 60)
-        d.items = mornings + others + nights
+            if first is not None and m.start_time is not None:
+                m_min = m.start_time.hour * 60 + m.start_time.minute
+                # 首卡按跨午夜口径取时间线分钟（凌晨溢出不会成为首卡）。
+                f_min = day_timeline_key(first, d.items)[0]
+                if m_min > f_min and f_min >= 30:
+                    new_start = f_min - 30
+                    dur = int(m.duration_minutes or 30)
+                    m.start_time = time(new_start // 60 % 24, new_start % 60)
+                    m.end_time = time(
+                        (new_start + dur) // 60 % 24, (new_start + dur) % 60
+                    )
+        d.items = ordered
     return out
 
 

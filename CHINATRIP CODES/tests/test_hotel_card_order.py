@@ -267,3 +267,148 @@ def test_response_clamps_stale_pushed_morning():
     assert items[0].start_time == time(6, 40)
     assert items[-1].item_id == "hotel-night-d1"
     assert items[1].item_id == "v1"  # 天安门紧跟晨卡（其余按时刻）
+
+
+# ---------- ④ 跨午夜溢出（it-5f87bf5a8859 Day7 M50 00:13 实录） ----------
+
+
+def test_response_overnight_overflow_sorts_last_keeps_morning_time():
+    """用户实锤：M50创意园 00:13–01:53 被原样按 HH:MM 排成当天第一站，
+    晨卡反被钳成 00:00。终态归位后晨卡仍 06:30 排最前，凌晨溢出卡排到
+    当天最后（夜卡之前），绝不再当选首卡。"""
+    from app.api.plan import _hotel_cards_front_back
+
+    morning = _card(
+        "hotel-morning-d7",
+        "🏨 从酒店出发",
+        "hotel",
+        6 * 60 + 30,
+        7 * 60,
+        synthetic=True,
+        soft_pin=True,
+    )
+    xfer = _card("xfer-d7", "南京→上海", "transfer", 8 * 60 + 30, 10 * 60 + 30)
+    v22 = _card("v22", "东方明珠", "attraction", 12 * 60 + 23, 15 * 60 + 8)
+    v24 = _card("v24", "田子坊", "ancient_town", 21 * 60 + 13, 22 * 60 + 13)
+    v25 = _card("v25", "M50创意园", "citywalk", 13, 1 * 60 + 53)
+    night = _card(
+        "hotel-night-d7",
+        "🏨 回酒店·夜间休息",
+        "hotel",
+        22 * 60 + 43,
+        23 * 60 + 43,
+        synthetic=True,
+        soft_pin=True,
+    )
+    plan = _plan(v25, morning, xfer, v22, v24, night)
+    out = _hotel_cards_front_back(plan)
+    items = out.days[0].items
+    ids = [i.item_id for i in items]
+    assert ids[0] == "hotel-morning-d7"  # 晨卡第一
+    assert ids[-1] == "hotel-night-d7"  # 夜卡最后
+    assert ids.index("v25") > ids.index("v24")  # 凌晨溢出排到当天最后
+    assert items[0].start_time == time(6, 30)  # 不再被钳成 00:00
+    assert items[0].start_time != time(0, 0)
+    # 非变异：会话本体序不动
+    assert plan.days[0].items[0].item_id == "v25"
+
+
+def test_response_never_clamps_morning_to_midnight():
+    """钳回保护：首个非酒店卡贴近日界（<00:30）时，钳不出 30 分钟窗口
+    就保持晨卡原时刻——旧实现 max(0, first−30) 会下发 00:00。"""
+    from app.api.plan import _hotel_cards_front_back
+
+    early = _card("v1", "凌晨卡", "attraction", 10, 1 * 60)
+    morning = _card(
+        "hotel-morning-d1",
+        "🏨 从酒店出发",
+        "hotel",
+        20,
+        50,
+        synthetic=True,
+        soft_pin=True,
+    )
+    night = _card(
+        "hotel-night-d1",
+        "🏨 回酒店·夜间休息",
+        "hotel",
+        3 * 60 + 30,
+        4 * 60,
+        synthetic=True,
+        soft_pin=True,
+    )
+    plan = _plan(early, morning, night)
+    out = _hotel_cards_front_back(plan)
+    assert out.days[0].items[0].item_id == "hotel-morning-d1"
+    assert out.days[0].items[0].start_time != time(0, 0)
+
+
+def test_evict_past_midnight_catches_overnight_overflow():
+    """越午夜清闸扩展：当日另有白天卡时，00:13 的观光卡与 23:59 假条目
+    同口径移出转想排（reason=day_overflow）并披露。"""
+    from app.services.agent.plan import _evict_past_midnight_sights
+
+    morning = _card(
+        "hotel-morning-d7",
+        "🏨 从酒店出发",
+        "hotel",
+        6 * 60 + 30,
+        7 * 60,
+        synthetic=True,
+        soft_pin=True,
+    )
+    v22 = _card("v22", "东方明珠", "attraction", 12 * 60 + 23, 15 * 60 + 8)
+    v25 = _card("v25", "M50创意园", "citywalk", 13, 1 * 60 + 53)
+    plan = _plan(morning, v22, v25)
+    notes = _evict_past_midnight_sights(plan)
+    ids = [i.item_id for i in plan.days[0].items]
+    assert "v25" not in ids
+    assert "v22" in ids and "hotel-morning-d7" in ids
+    assert any("M50创意园" in n for n in notes)
+    assert any(u.name == "M50创意园" for u in (plan.unplaced or []))
+
+
+def test_evict_past_midnight_spares_daytime_early_card():
+    """不是溢出的清晨卡（05:00 起）不受影响。"""
+    from app.services.agent.plan import _evict_past_midnight_sights
+
+    early = _card("v1", "清晨观景", "attraction", 5 * 60, 6 * 60)
+    noon = _card("v2", "午间景点", "attraction", 12 * 60, 13 * 60)
+    plan = _plan(early, noon)
+    _evict_past_midnight_sights(plan)
+    ids = [i.item_id for i in plan.days[0].items]
+    assert ids == ["v1", "v2"]
+
+
+def test_gap_bridges_keep_morning_first_with_overnight_overflow():
+    """桥卡重挂的最终排序也必须跨午夜感知：00:13 溢出卡排最后，晨卡
+    第一、夜卡最后（旧实现按 HH:MM 原样重排会把溢出卡顶到最前）。"""
+    from app.services.trip_solver.assembly.bridges import attach_gap_bridges
+
+    morning = _card(
+        "hotel-morning-d7",
+        "🏨 从酒店出发",
+        "hotel",
+        6 * 60 + 30,
+        7 * 60,
+        synthetic=True,
+        soft_pin=True,
+    )
+    v22 = _card("v22", "东方明珠", "attraction", 12 * 60 + 23, 15 * 60 + 8)
+    v24 = _card("v24", "田子坊", "ancient_town", 21 * 60 + 13, 22 * 60 + 13)
+    v25 = _card("v25", "M50创意园", "citywalk", 13, 1 * 60 + 53)
+    night = _card(
+        "hotel-night-d7",
+        "🏨 回酒店·夜间休息",
+        "hotel",
+        22 * 60 + 43,
+        23 * 60 + 43,
+        synthetic=True,
+        soft_pin=True,
+    )
+    plan = _plan(v25, morning, v22, v24, night)
+    attach_gap_bridges(plan)
+    ids = [i.item_id for i in plan.days[0].items]
+    assert ids[0] == "hotel-morning-d7"
+    assert ids[-1] == "hotel-night-d7"
+    assert ids.index("v25") > ids.index("v24")

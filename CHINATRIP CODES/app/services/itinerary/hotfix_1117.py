@@ -30,7 +30,7 @@ from __future__ import annotations
 from datetime import time as _time
 from typing import TYPE_CHECKING, Optional
 
-from .models import DayPlan, TransferItem, VisitItem
+from .models import DayPlan, TransferItem, VisitItem, day_time_sorter
 
 if TYPE_CHECKING:  # pragma: no cover
     from .models import ItineraryPlan
@@ -512,12 +512,7 @@ def fold_restaurant_visit_cards(plan, *, lang: str = "zh") -> list[str]:
             )
         if changed:
             day.items = items
-            day.items.sort(
-                key=lambda i: (
-                    (_mins(i.start_time) if i.start_time is not None else 24 * 60),
-                    str(getattr(i, "item_id", "") or ""),
-                )
-            )
+            day.items.sort(key=day_time_sorter(day.items))
     return notes
 
 
@@ -620,14 +615,5 @@ def rescue_entry_gated_musts(
                 # 营救不了：让给 evict pass 清场（该必去仍无时刻）
                 continue
         if notes and day.items:
-            day.items.sort(
-                key=lambda i: (
-                    (
-                        (i.start_time.hour * 60 + i.start_time.minute)
-                        if getattr(i, "start_time", None) is not None
-                        else 24 * 60
-                    ),
-                    str(getattr(i, "item_id", "") or ""),
-                )
-            )
+            day.items.sort(key=day_time_sorter(day.items))
     return notes

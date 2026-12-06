@@ -14751,9 +14751,23 @@ def _evict_past_midnight_sights(plan: ItineraryPlan) -> list[str]:
     23:59-23:59 实录，且被挪日链拽到前一天尾巴上）——观感垃圾条目。
     口径：观光件（非餐/住）start_time ≥23:00 或 end≤start（零长钳制
     特征）→ 移出行程转 unplaced（reason=day_overflow）+ 披露。真实
-    夜间活动（夜游/演出）开始 ≤23:00 不受影响；幂等：移出件无时刻。"""
+    夜间活动（夜游/演出）开始 ≤23:00 不受影响；幂等：移出件无时刻。
+
+    2026-12-06 it-5f87bf5a8859 Day7（M50创意园 00:13–01:53 实录）：溢出
+    不止 23:59 一种——光标推过午夜后按 %24 回绕成 00:13，H5 反而把它排成
+    当天**第一站**。当日另有白天卡时，开始 <04:00 的观光件同样是「当天
+    窗口装不下」的溢出，与 23:00 假条目同口径移出转想排并披露；整天卡都
+    在 04:00 之前的异常日不触发（避免整批误清）。"""
+    from app.services.itinerary.models import OVERNIGHT_CUTOFF_MINUTES
+
     evicted: list[tuple[int, VisitItem]] = []
     for day in plan.days:
+        starts = [
+            it.start_time.hour * 60 + it.start_time.minute
+            for it in day.items
+            if isinstance(it, VisitItem) and it.start_time is not None
+        ]
+        has_daytime = any(m >= OVERNIGHT_CUTOFF_MINUTES for m in starts)
         keep = []
         for it in day.items:
             if (
@@ -14763,7 +14777,11 @@ def _evict_past_midnight_sights(plan: ItineraryPlan) -> list[str]:
             ):
                 s = it.start_time.hour * 60 + it.start_time.minute
                 e = it.end_time.hour * 60 + it.end_time.minute if it.end_time else s
-                if s >= 23 * 60 or e <= s:
+                if (
+                    s >= 23 * 60
+                    or e <= s
+                    or (has_daytime and s < OVERNIGHT_CUTOFF_MINUTES)
+                ):
                     evicted.append((day.day, it))
                     continue
             keep.append(it)
