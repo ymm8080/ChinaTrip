@@ -189,9 +189,7 @@ async def apply_user_leg_numbers(
         if i + 1 >= len(city_list):
             break
         if deadline is not None and monotonic() >= deadline:
-            budget_hit = sum(
-                1 for n in leg_numbers[i:] if str(n or "").strip()
-            )
+            budget_hit = sum(1 for n in leg_numbers[i:] if str(n or "").strip())
             break
         number = str(raw_no or "").strip().upper()
         if not number:
@@ -225,9 +223,7 @@ async def apply_user_leg_numbers(
         elif explicit_kind == "flight":
             sources = (flights,)
         else:
-            sources = (
-                (trains, flights) if default == "train" else (flights, trains)
-            )
+            sources = (trains, flights) if default == "train" else (flights, trains)
         iso = (
             _leg_date_iso(start_date or getattr(candidate, "start_date", None), leg.day)
             or _dt.date.today().isoformat()
@@ -239,9 +235,7 @@ async def apply_user_leg_numbers(
                     service, number, from_city, to_city, iso, deadline
                 )
             except asyncio.TimeoutError:
-                budget_hit = sum(
-                1 for n in leg_numbers[i:] if str(n or "").strip()
-            )
+                budget_hit = sum(1 for n in leg_numbers[i:] if str(n or "").strip())
                 break
             if hit is not None:
                 break
@@ -249,8 +243,7 @@ async def apply_user_leg_numbers(
             break
         if hit is None:
             notes.append(
-                f"{from_city}→{to_city} 班次 {number} 时刻表里没查到，"
-                "该腿保持原时刻。"
+                f"{from_city}→{to_city} 班次 {number} 时刻表里没查到，该腿保持原时刻。"
             )
             continue
         dep = getattr(hit, "dep_time", None)
@@ -285,9 +278,7 @@ async def apply_user_leg_numbers(
                 leg.day = new_day
                 changed = True
                 notes.extend(
-                    _resync_day_base_cities(
-                        candidate, from_day=min(src.day, new_day)
-                    )
+                    _resync_day_base_cities(candidate, from_day=min(src.day, new_day))
                 )
         stamp = dep.strftime("%H:%M") if dep is not None else "?"
         notes.append(

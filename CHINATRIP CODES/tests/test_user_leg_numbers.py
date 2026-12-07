@@ -3,6 +3,7 @@
 - 中午规则定日（>12:00 离开城末日 / <12:00 到达城首日）；
 - 班次号格式识别；缺坐标/缺日窗不猜。
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -40,27 +41,51 @@ def test_target_day_noon_rule():
         "上海": (3, 5),  # 离开城=上海, 到达城=北京
     }
     # 出发 09:00 < 12:00 → 到达城（北京）第一天 = 1
-    assert target_day(
-        from_city="上海", to_city="北京", dep_time=time(9, 0),
-        windows=windows, fallback_day=4,
-    ) == 1
+    assert (
+        target_day(
+            from_city="上海",
+            to_city="北京",
+            dep_time=time(9, 0),
+            windows=windows,
+            fallback_day=4,
+        )
+        == 1
+    )
     # 出发 17:30 > 12:00 → 离开城（上海）最后一天 = 5
-    assert target_day(
-        from_city="上海", to_city="北京", dep_time=time(17, 30),
-        windows=windows, fallback_day=2,
-    ) == 5
+    assert (
+        target_day(
+            from_city="上海",
+            to_city="北京",
+            dep_time=time(17, 30),
+            windows=windows,
+            fallback_day=2,
+        )
+        == 5
+    )
     # 恰好 12:00 算下午 → 离开城末日
-    assert target_day(
-        from_city="上海", to_city="北京", dep_time=time(12, 0),
-        windows=windows, fallback_day=1,
-    ) == 5
+    assert (
+        target_day(
+            from_city="上海",
+            to_city="北京",
+            dep_time=time(12, 0),
+            windows=windows,
+            fallback_day=1,
+        )
+        == 5
+    )
 
 
 def test_target_day_missing_window_falls_back():
-    assert target_day(
-        from_city="X", to_city="Y", dep_time=time(18, 0),
-        windows={}, fallback_day=3,
-    ) == 3
+    assert (
+        target_day(
+            from_city="X",
+            to_city="Y",
+            dep_time=time(18, 0),
+            windows={},
+            fallback_day=3,
+        )
+        == 3
+    )
 
 
 class _CountTrain:
@@ -76,9 +101,15 @@ class _CountTrain:
             await asyncio.sleep(5)
         return [
             TrainOption(
-                train_no="G123", dep_time=time(9, 0), arr_time=time(12, 0),
-                duration_minutes=180, from_station="北京南", to_station="上海虹桥",
-                from_city=from_city, to_city=to_city, date=date,
+                train_no="G123",
+                dep_time=time(9, 0),
+                arr_time=time(12, 0),
+                duration_minutes=180,
+                from_station="北京南",
+                to_station="上海虹桥",
+                from_city=from_city,
+                to_city=to_city,
+                date=date,
             )
         ]
 
@@ -95,12 +126,19 @@ class _CountFlight:
 def _long_leg_plan():
     """北京→上海（>600km 默认航班表）上放一条无号结构腿。"""
     leg = TransferItem(
-        item_id="xfer-1", day=1, seq=1, from_city="北京", to_city="上海",
-        mode="flight", start_time=time(17, 0), end_time=time(20, 0),
+        item_id="xfer-1",
+        day=1,
+        seq=1,
+        from_city="北京",
+        to_city="上海",
+        mode="flight",
+        start_time=time(17, 0),
+        end_time=time(20, 0),
         duration_minutes=180,
     )
     return ItineraryPlan(
-        itinerary_id="it-uln-perf", cities=["北京", "上海"],
+        itinerary_id="it-uln-perf",
+        cities=["北京", "上海"],
         days=[DayPlan(day=1, base_city="北京", items=[leg])],
     ), leg
 
@@ -111,9 +149,15 @@ def test_known_number_format_skips_impossible_table():
     trains, flights = _CountTrain(), _CountFlight()
     asyncio.run(
         apply_user_leg_numbers(
-            plan, leg_numbers=["G123"], cities=["北京", "上海"],
-            city_days={"北京": 1, "上海": 1}, origin_days=0, days=2,
-            start_date="2026-12-14", trains=trains, flights=flights,
+            plan,
+            leg_numbers=["G123"],
+            cities=["北京", "上海"],
+            city_days={"北京": 1, "上海": 1},
+            origin_days=0,
+            days=2,
+            start_date="2026-12-14",
+            trains=trains,
+            flights=flights,
         )
     )
     assert trains.calls == 1
@@ -126,10 +170,16 @@ def test_budget_stops_lookup_and_discloses():
     started = monotonic()
     notes = asyncio.run(
         apply_user_leg_numbers(
-            plan, leg_numbers=["G123"], cities=["北京", "上海"],
-            city_days={"北京": 1, "上海": 1}, origin_days=0, days=2,
-            start_date="2026-12-14", trains=_CountTrain(slow=True),
-            flights=_CountFlight(), deadline=monotonic() + 0.2,
+            plan,
+            leg_numbers=["G123"],
+            cities=["北京", "上海"],
+            city_days={"北京": 1, "上海": 1},
+            origin_days=0,
+            days=2,
+            start_date="2026-12-14",
+            trains=_CountTrain(slow=True),
+            flights=_CountFlight(),
+            deadline=monotonic() + 0.2,
         )
     )
     assert monotonic() - started < 2.0
