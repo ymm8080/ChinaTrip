@@ -776,6 +776,84 @@ function gateH() {
   if (failed === before) ok("城际卡门 isIntercity 判据、委托先于 site-link、bridgeFollows 让位、gotoBook 预填/日期、en 词条、transfer 行可拖+onEnd 全量块序");
 }
 
+/* ---------- I. 隐藏字段门（2026-12-07「填完点规划没反应」事故）----------
+ * planTransport 从 <select> 改成 hidden <input> 后，回显仍在读 .options/.selectedIndex，
+ * 抛 TypeError 中断 planStartCore，按钮看起来「点了没反应」。语法门查不出运行时错误，
+ * 这里机器把关：hidden input 的 id 不得再被当 select 读 options/selectedIndex。 */
+function gateHiddenInputSelect() {
+  const p = path.join(STATIC_DIR, "index.html");
+  if (!fs.existsSync(p)) return;
+  const src = fs.readFileSync(p, "utf8");
+  const ids = new Set();
+  for (const m of src.matchAll(/<input\b[^>]*\btype=["']hidden["'][^>]*\bid=["']([^"']+)["']/gi)) ids.add(m[1]);
+  for (const m of src.matchAll(/<input\b[^>]*\bid=["']([^"']+)["'][^>]*\btype=["']hidden["']/gi)) ids.add(m[1]);
+  let checked = 0;
+  for (const id of ids) {
+    const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const assignRe = new RegExp("(?:var|let|const)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*document\\.getElementById\\(\\s*['\"]" + escaped + "['\"]\\s*\\)", "g");
+    const vars = new Set();
+    for (const m of src.matchAll(assignRe)) vars.add(m[1]);
+    for (const v of vars) {
+      checked++;
+      if (new RegExp("\\b" + v.replace(/\$/g, "\\$") + "\\.(?:options|selectedIndex)\\b").test(src))
+        fail("隐藏字段门: #" + id + " 是 hidden input，变量 " + v + " 仍在读 .options/.selectedIndex（会把开始规划打断）");
+    }
+    if (new RegExp("document\\.getElementById\\(\\s*['\"]" + escaped + "['\"]\\s*\\)\\.(?:options|selectedIndex)\\b").test(src))
+      fail("隐藏字段门: #" + id + " 是 hidden input，仍被链式读 .options/.selectedIndex");
+  }
+  if (!failed) ok("隐藏字段门: " + ids.size + " 个 hidden input 均未再当 select 读（" + checked + " 个引用变量）");
+}
+
+/* ---------- J. 开始规划门（2026-12-07 实报「填完点规划没反应」）----------
+ * 真身跑 planStartCore 到第一次 await（/plan/start 发出点）：planTransport 若是
+ * hidden input 而没有 .options，旧回显会在发请求前抛 TypeError —— 按钮静默失效。
+ * 语法门查不出这类运行时错误，这里在 stub 里执行真函数，要求请求确实发出。 */
+function gateStartPlanRuntime() {
+  const p = path.join(STATIC_DIR, "index.html");
+  if (!fs.existsSync(p)) return;
+  const src = fs.readFileSync(p, "utf8");
+  const start = src.indexOf("async function planStartCore(");
+  const tail = start < 0 ? "" : src.slice(start);
+  const endMatch = /\r?\n\}\r?\n/.exec(tail); // 文件 CRLF/LF 混用，两种都认
+  if (start < 0 || !endMatch) { fail("开始规划门: 找不到 planStartCore 函数体（提取规则失效？）"); return; }
+  const fnSrc = tail.slice(0, endMatch.index + endMatch[0].indexOf("}") + 1);
+  const calls = [];
+  const holder = { textContent: "", parentElement: { scrollIntoView() {} } };
+  const el = id => ({ value: id === "planTransport" ? "auto" : "", textContent: "", scrollTop: 0 });
+  const sandbox = {
+    console,
+    document: { getElementById: el },
+    I18N: { tf: (key, fallback) => fallback === undefined ? key : fallback, locale: () => "zh-CN", city: c => c },
+    PLAN: { formPrefilled: false, formPristine: null, startDate: "" },
+    addMsg: () => holder,
+    planFormDirty: () => false,
+    planRouteForm: () => ({ cities: [], cityDays: {}, total: 0, startDays: 0 }),
+    planResolveStartDate: () => "",
+    planTransportMode: () => el("planTransport").value,
+    planLegNumbers: () => ["G1"],
+    api: async (path, body) => { calls.push({ path, body }); return { state: "ok", session_id: "s", plan: {} }; },
+    planFormSyncFromPlan() {}, planSetSession() {}, planRenderSafe() {},
+    detailText: e => String(e), failToast() {},
+  };
+  sandbox.globalThis = sandbox;
+  try {
+    const vm = require("vm");
+    const ctx = vm.createContext(sandbox);
+    vm.runInContext(fnSrc + "\nthis.__start = planStartCore;", ctx);
+    // async 函数在第一个 await 前是同步执行的；请求发出即说明回显/表单读取没抛错。
+    const pending = sandbox.__start("");
+    if (pending && typeof pending.catch === "function") pending.catch(() => {});
+  } catch (e) {
+    fail("开始规划门: planStartCore 执行异常: " + e.message);
+    return;
+  }
+  if (calls.length !== 1 || calls[0].path !== "/api/v1/plan/start")
+    fail("开始规划门: 发请求前被打断（点了「开始规划」没反应的典型症状），实际调用 " + JSON.stringify(calls.map(c => c.path)));
+  else if (!Array.isArray(calls[0].body.leg_numbers))
+    fail("开始规划门: /plan/start 请求体缺 leg_numbers");
+  else ok("开始规划门: 真身 planStartCore 在 hidden 交通字段下仍能发出 /plan/start（含 leg_numbers）");
+}
+
 /* ---------- 入口：直接运行才执行；被 require 时只导出分词器供 harness 复用 ---------- */
 function main() {
   gateA();
@@ -786,6 +864,8 @@ function main() {
   gateF();
   gateG();
   gateH();
+  gateHiddenInputSelect();
+  gateStartPlanRuntime();
   if (failed) { console.error("\n" + failed + " 项未过——见上方 FAIL"); process.exit(1); }
   console.log("\nH5 静态守门全部通过");
 }

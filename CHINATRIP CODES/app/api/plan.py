@@ -379,6 +379,9 @@ class PlanStartRequest(BaseModel):
     # 城际交通方式（2026-11-07 拍板）：auto=距离闸（>600km 航班、≤600km 火车），
     # train/flight=H5 起始页用户指定；全程城际段统一口径
     intercity_mode: Literal["auto", "train", "flight"] = "auto"
+    # 段间班次号（2026-12-07 用户令）：[起始→中间1, 中间1→中间2, 中间2→结束]，
+    # 空串=该段按距离自动。后端按距离选默认表查时刻，查不到再查另一张表。
+    leg_numbers: list[str] | None = None
     lang: str | None = None  # 双语 P2：会话回复语言 "en"/"zh"（缺省 zh）
     # 自由输入框里那一整句（2026-11-13「重新规划却回到上次行程」）：它写出
     # 的路线优先于表单回填值——用户刚打的这句才是新设置。
@@ -641,6 +644,7 @@ async def save_plan(
             logger.warning("plan/save %s rain-swap: %s", session_id, note)
         session.plan = plan
         store.save(session)
+    # R-1（2026-12-04 拍板必去统一出口）：save 路径与 GET 路径出口必须一致——
     record = itinerary_store.get(plan.itinerary_id)
     # 2026-11-13（用户拍板「CHANGE LOG … AFTER CLICK SAVE BUTTON」）：
     # 覆盖前先留一份旧计划，保存后写逐条 diff。
@@ -1488,12 +1492,39 @@ async def get_plan_session(
                 fill_structural_leg_numbers,
             )
 
+            # 用户班次优先：命中后对应腿已有号，自动回填会自然跳过，
+            # 同一 25s 读闸预算内不再为这些腿重复查一遍时刻表。
+            try:
+                from app.services.trip_solver.user_leg_numbers import (
+                    apply_user_leg_numbers,
+                )
+
+                _uln = list(getattr(session, "leg_numbers", None) or [])
+                if _uln:
+                    _unotes = await apply_user_leg_numbers(
+                        session.plan,
+                        leg_numbers=_uln,
+                        cities=list(getattr(session, "cities", None) or []),
+                        city_days=dict(getattr(session, "city_days", None) or {}),
+                        origin_days=int(getattr(session, "origin_days", 0) or 0),
+                        days=int(getattr(session, "days", 0) or 0),
+                        start_date=getattr(session, "start_date", None),
+                        trains=getattr(agent, "_trains", None),
+                        flights=getattr(agent, "_flights", None),
+                        assumptions=session.assumptions,
+                        deadline=_gate_deadline,
+                    )
+                    if _unotes:
+                        session.assumptions.extend(_unotes)
+            except Exception:
+                logger.warning("plan/get: user leg numbers failed", exc_info=True)
             _heal_leg_notes = await fill_structural_leg_numbers(
                 session.plan,
                 start_date=getattr(session, "start_date", None),
                 trains=getattr(agent, "_trains", None),
                 flights=getattr(agent, "_flights", None),
                 assumptions=session.assumptions,
+                deadline=_gate_deadline,
             )
             if _heal_leg_notes:
                 session.assumptions.extend(_heal_leg_notes)
@@ -1975,6 +2006,9 @@ async def start_plan(
                     if request.intercity_mode in ("train", "flight")
                     else "auto"
                 ),
+                leg_numbers=[
+                    str(x).strip().upper() for x in (request.leg_numbers or [])
+                ][:3],
                 lang=request.lang if request.lang in SUPPORTED else None,
                 arrival_no=(ts_arrival_no or "").strip().upper() or None,
                 arrival_time=(request.arrival_time or "").strip() or None,
@@ -2225,14 +2259,51 @@ async def start_plan(
                 try:
                     from app.services.trip_solver.leg_numbers import (
                         fill_structural_leg_numbers,
+                        leg_numbers_budget_seconds,
                     )
 
+                    # 用户班次与自动回填共用一条墙钟预算：用户号先落，
+                    # 命中腿已有号码后自动回填自然跳过，避免同一腿查两遍。
+                    _leg_deadline = monotonic() + leg_numbers_budget_seconds()
+                    try:
+                        from app.services.trip_solver.user_leg_numbers import (
+                            apply_user_leg_numbers,
+                        )
+
+                        _uln = list(getattr(trip_session, "leg_numbers", None) or [])
+                        if _uln:
+                            _unotes = await apply_user_leg_numbers(
+                                trip_session.plan,
+                                leg_numbers=_uln,
+                                cities=list(
+                                    getattr(trip_session, "cities", None) or []
+                                ),
+                                city_days=dict(
+                                    getattr(trip_session, "city_days", None) or {}
+                                ),
+                                origin_days=int(
+                                    getattr(trip_session, "origin_days", 0) or 0
+                                ),
+                                days=int(getattr(trip_session, "days", 0) or 0),
+                                start_date=getattr(trip_session, "start_date", None),
+                                trains=getattr(agent, "_trains", None),
+                                flights=getattr(agent, "_flights", None),
+                                assumptions=trip_session.assumptions,
+                                deadline=_leg_deadline,
+                            )
+                            if _unotes:
+                                trip_session.assumptions.extend(_unotes)
+                    except Exception:
+                        logger.warning(
+                            "plan/start: user leg numbers failed", exc_info=True
+                        )
                     _leg_notes = await fill_structural_leg_numbers(
                         trip_session.plan,
                         start_date=trip_session.start_date,
                         trains=getattr(agent, "_trains", None),
                         flights=getattr(agent, "_flights", None),
                         assumptions=trip_session.assumptions,
+                        deadline=_leg_deadline,
                     )
                     if _leg_notes:
                         trip_session.assumptions.extend(_leg_notes)
@@ -2299,6 +2370,9 @@ async def start_plan(
                 origin_days=start_origin_days,
                 start_date=request.start_date,
                 intercity_mode=request.intercity_mode,
+                leg_numbers=[
+                    str(x).strip().upper() for x in (request.leg_numbers or [])
+                ][:3],
                 lang=request.lang,
                 brief=start_brief,
                 arrival_no=request.arrival_no,
@@ -2641,14 +2715,53 @@ async def message_plan(
                     try:
                         from app.services.trip_solver.leg_numbers import (
                             fill_structural_leg_numbers,
+                            leg_numbers_budget_seconds,
                         )
 
+                        _leg_deadline = monotonic() + leg_numbers_budget_seconds()
+                        try:
+                            from app.services.trip_solver.user_leg_numbers import (
+                                apply_user_leg_numbers,
+                            )
+
+                            _uln = list(
+                                getattr(trip_session, "leg_numbers", None) or []
+                            )
+                            if _uln:
+                                _unotes = await apply_user_leg_numbers(
+                                    trip_session.plan,
+                                    leg_numbers=_uln,
+                                    cities=list(
+                                        getattr(trip_session, "cities", None) or []
+                                    ),
+                                    city_days=dict(
+                                        getattr(trip_session, "city_days", None) or {}
+                                    ),
+                                    origin_days=int(
+                                        getattr(trip_session, "origin_days", 0) or 0
+                                    ),
+                                    days=int(getattr(trip_session, "days", 0) or 0),
+                                    start_date=getattr(
+                                        trip_session, "start_date", None
+                                    ),
+                                    trains=getattr(agent, "_trains", None),
+                                    flights=getattr(agent, "_flights", None),
+                                    assumptions=trip_session.assumptions,
+                                    deadline=_leg_deadline,
+                                )
+                                if _unotes:
+                                    trip_session.assumptions.extend(_unotes)
+                        except Exception:
+                            logger.warning(
+                                "plan/message: user leg numbers failed", exc_info=True
+                            )
                         _leg_notes = await fill_structural_leg_numbers(
                             trip_session.plan,
                             start_date=trip_session.start_date,
                             trains=getattr(agent, "_trains", None),
                             flights=getattr(agent, "_flights", None),
                             assumptions=trip_session.assumptions,
+                            deadline=_leg_deadline,
                         )
                         if _leg_notes:
                             trip_session.assumptions.extend(_leg_notes)
@@ -3857,31 +3970,13 @@ def _site_groups_payload(session) -> list[dict]:
 
 
 def _site_capacity_payload(session) -> dict[str, int]:
-    """每城本次可排景点位数（城基准天数 × 4），清单卡用来给「还能加几个」
-    与超选提示。与求解器 SIGHT_CAP_PER_DAY 同口径。"""
-    try:
-        from app.services.trip_orchestrator.rounds import (
-            _SITE_CAP_PER_DAY,
-        )
-        from app.services.trip_orchestrator.rounds import (
-            _canonical_city as _cc,
-        )
+    """每城本次可排景点位数 = 该城活动天数 × 4。
 
-        cap: dict[str, int] = {}
-        if session.plan is not None:
-            for day in session.plan.days:
-                key = _cc(day.base_city or "")
-                if key:
-                    cap[key] = cap.get(key, 0) + _SITE_CAP_PER_DAY
-        else:
-            # 生成前清单轮（2026-12-04 生成前候选卡）：行程还没排，按总天数
-            # 均摊给每城——与 _site_capacity_by_city 的无盘兜底同一口径。
-            keys = [_cc(c) for c in (session.cities or []) if c]
-            keys = [k for k in keys if k]
-            if keys:
-                per = max(1, (session.days or 1) * _SITE_CAP_PER_DAY // len(keys))
-                cap = {k: per for k in keys}
-        return cap
+    单一口径来自 PlanningAgent._site_capacity_by_city，卡片计数与后端扣减
+    不能再各算各的（2026-12-06 上海 3 天卡面出 15 个的根因之一）。
+    """
+    try:
+        return PlanningAgent._site_capacity_by_city(session)
     except Exception:
         logger.warning("plan: site capacity payload failed", exc_info=True)
         return {}
@@ -3934,11 +4029,10 @@ def _plan_turn_body(
             for n in _site_card_names(session)
         }
         body["site_names_en"] = _site_names_en_payload(session)
+        # 每城上限始终随卡呈现，供前端计数/超出提示（2026-12-03 超选口径统一）
+        body["site_capacity"] = _site_capacity_payload(session)
         if session.pending_sites_source == "plan":
-            # 景点清单确认轮（2026-11-29）：按城市分组 + 心愿单面 + 每城
-            # 「未纳入」备选 + 每城容量（2026-12-03 超选扣减口径）。
             body["site_groups"] = _site_groups_payload(session)
-            body["site_capacity"] = _site_capacity_payload(session)
         # R25：文字日程（site_days 非空）→ 同一张卡上问顺序选边
         _sd = {
             str(n): int(d)
@@ -4309,7 +4403,7 @@ async def move_plan_item(
     if session.plan is None:
         raise HTTPException(status_code=400, detail="no_plan")
     try:
-        _, _, notes = agent.move_item(
+        _, _, notes = await agent.move_item(
             session, item_id, new_day=request.day, after_item_id=request.after_item_id
         )
     except ValueError as exc:

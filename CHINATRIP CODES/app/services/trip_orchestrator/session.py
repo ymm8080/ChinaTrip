@@ -129,6 +129,9 @@ class PlanSession(BaseModel):
     # train/flight=用户在 H5 起始页指定，作用于全程城际段（去程/途经/返程）；
     # 规划后单段仍可 /transfers/{item_id}/mode 改乘细调
     intercity_mode: Literal["auto", "train", "flight"] = "auto"
+    # 段间班次号（2026-12-07）：[起始→中间1, 中间1→中间2, 中间2→结束]；
+    # 引擎出图后由 user_leg_numbers 按距离查表落位到对应城际腿。
+    leg_numbers: list[str] = Field(default_factory=list)
     # 载入来源行程（2026-11-13「重新规划却回到上次行程」修复）：✏️ 修改/
     # 页首自动打开出来的会话记下来源行程号——用户在这个会话里说出**另一趟
     # 完整行程**时后端重开会话生成新行程，旧行程一个字段都不动。

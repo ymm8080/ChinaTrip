@@ -459,11 +459,23 @@
         <button class="btn ghost mini" id="planSummaryToggle" title="展开/收起参数表单" data-i18n-title="plan.summaryToggle.title">✏️ <span id="planSummaryText"></span> ▾</button>
       </div>
       <div class="toolbar" id="planSetup" style="flex-wrap:wrap">
+        <!-- 2026-12-07 用户令：开始日期放最前；每段城际之间各一个交通班次号输入框 -->
+        <label class="fld"><span data-i18n="plan.startDate">开始日期</span>
+          <input type="date" id="planStartDate">
+        </label>
+        <span class="sep"></span>
         <label class="fld"><span data-i18n="plan.cityStart">起始城市</span>
           <span style="display:flex;gap:4px;align-items:center">
             <select id="planStartCity"></select>
             <input type="number" id="planStartDays" min="0" max="30" value="0" style="width:3.2em" title="起始城市游玩天数：0=出发日只排交通（不参与合计）；≥1=出发城先玩 k 天再转场" data-i18n-title="plan.startDays.title">
           </span>
+        </label>
+        <!-- 段间交通（2026-12-07 用户令）：起始→中间1 / 中间1→中间2 / 中间2→结束 各一个
+             班次号输入框。默认交通工具按距离闸（600km 上飞机/下火车）；班次号在默认
+             交通表里查开始时刻/DURATION/结束时刻，查不到再查另一张交通表；离开时刻
+             >12:00 日期取离开城最后一天、<12:00 取到达城第一天（后端算，不入界面）。 -->
+        <label class="fld leg-no"><span data-i18n="plan.legNo">交通</span>
+          <input type="text" id="planLeg0No" maxlength="12" spellcheck="false" placeholder="G1 / MU511" data-i18n-ph="plan.legNo.ph" title="起始城市→中间城市1 的班次号（留空按距离自动选）" data-i18n-title="plan.legNo.title">
         </label>
         <label class="fld"><span data-i18n="plan.via1">中间城市1</span>
           <span style="display:flex;gap:4px;align-items:center">
@@ -471,14 +483,8 @@
             <input type="number" id="planVia1Days" min="1" max="30" value="1" style="width:3.2em"><span data-i18n="plan.dayUnit">天</span>
           </span>
         </label>
-        <!-- 交通（2026-11-07 拍板）：全程城际方式，默认按距离闸（600km 上飞机/下火车），
-             用户可指定火车/飞机；规划后每段仍可「改乘」细调 -->
-        <label class="fld"><span data-i18n="plan.transport">交通</span>
-          <select id="planTransport" title="默认按城市间距离自动选火车/飞机（600 公里以上选飞机）；作用于去程/途经/返程，规划后每段仍可改乘" data-i18n-title="plan.transport.title">
-            <option value="auto" data-i18n="plan.transport.auto">按距离自动</option>
-            <option value="train" data-i18n="plan.transport.train">🚄 火车</option>
-            <option value="flight" data-i18n="plan.transport.flight">✈️ 飞机</option>
-          </select>
+        <label class="fld leg-no"><span data-i18n="plan.legNo">交通</span>
+          <input type="text" id="planLeg1No" maxlength="12" spellcheck="false" placeholder="G1 / MU511" data-i18n-ph="plan.legNo.ph" title="中间城市1→中间城市2 的班次号（留空按距离自动选）" data-i18n-title="plan.legNo.title">
         </label>
         <label class="fld"><span data-i18n="plan.via2">中间城市2</span>
           <span style="display:flex;gap:4px;align-items:center">
@@ -486,16 +492,18 @@
             <input type="number" id="planVia2Days" min="1" max="30" value="1" style="width:3.2em"><span data-i18n="plan.dayUnit">天</span>
           </span>
         </label>
+        <label class="fld leg-no"><span data-i18n="plan.legNo">交通</span>
+          <input type="text" id="planLeg2No" maxlength="12" spellcheck="false" placeholder="G1 / MU511" data-i18n-ph="plan.legNo.ph" title="中间城市2→结束城市 的班次号（留空按距离自动选）" data-i18n-title="plan.legNo.title">
+        </label>
         <label class="fld"><span data-i18n="plan.cityEnd">结束城市</span>
           <span style="display:flex;gap:4px;align-items:center">
             <select id="planEndCity"></select>
             <input type="number" id="planEndDays" min="1" max="30" value="1" style="width:3.2em"><span data-i18n="plan.dayUnit">天</span>
           </span>
         </label>
-        <span class="sep"></span>
-        <label class="fld"><span data-i18n="plan.startDate">开始日期</span>
-          <input type="date" id="planStartDate">
-        </label>
+        <!-- 保留隐藏的旧全局交通字段：planTransportMode()/快照/回显等既有调用点
+             继续读它（值恒 auto=按距离），单个段的班次号走上面的 planLeg*No。 -->
+        <input type="hidden" id="planTransport" value="auto">
         <label class="fld grow"><span data-i18n="plan.pref">偏好</span>
           <input type="text" id="planPref" class="grow" placeholder="例如：喜欢博物馆、不吃辣" data-i18n-ph="plan.pref.ph">
         </label>
@@ -2351,6 +2359,12 @@ function planCard(plan) {
           legTail = ' <button class="btn mini ghost" data-action="tmode" data-item-id="' + esc(it.item_id) + '" data-mode="flight"' + (it.mode === "flight" ? " disabled" : "") + ' title="' + I18N.tf("card.tmode.flight.title", "改乘飞机：重查航班并自动更新时刻") + '">✈️</button>' +
             ' <button class="btn mini ghost" data-action="tmode" data-item-id="' + esc(it.item_id) + '" data-mode="train"' + (it.mode === "train" ? " disabled" : "") + ' title="' + I18N.tf("card.tmode.train.title", "改乘火车：重查车次并自动更新时刻") + '">🚄</button>' +
             ' <button class="btn mini ghost" data-action="tno" data-item-id="' + esc(it.item_id) + '" title="' + I18N.tf("card.tno.title", "输入航班号/车次号（如 CA1234 / G1234），校验后自动更新时刻") + '">' + I18N.tf("card.tno", "🔢 班次") + "</button>";
+          if (it.mode === "flight") {
+            legTail += ' <button class="btn mini ghost" data-action="checkin" data-item-id="' + esc(it.item_id) + '" title="' + I18N.tf("leg.checkin.title", "Open 航旅纵横") + '">📋</button>';
+          }
+          if (it.mode === "train") {
+            legTail += ' <button class="btn mini ghost" data-action="tbook" data-item-id="' + esc(it.item_id) + '" title="' + I18N.tf("leg.tbook.title", "Open 12306 English") + '">🎫</button>';
+          }
         }
         const legHandle = inSess // R57 后续（2026-11-29 用户令）：会话内仿 VisitItem 卡挂 ⠿ 把手，本行整行可拖换天/换序
           ? '<span class="drag-handle" title="' + I18N.tf("card.drag.title", "拖 ⠿ 排序 / 跨天") + '">⠿</span>' : "";
@@ -2981,6 +2995,18 @@ function planCard(plan) {
             if (cards.disclaimer) wrap.appendChild(el('<span class="muted" style="font-size:11px">' + esc(cards.disclaimer) + "</span>"));
           } catch (err) { failToast(err); }
         });
+        return;
+      }
+      if (tact === "checkin") {
+        // 航旅纵横 Check In：打开英文网页版（默认提示下载 App）
+        const webUrl = "https://flight.qunar.com/site/onewayList.htm";
+        window.open(webUrl, "_blank", "noopener");
+        return;
+      }
+      if (tact === "tbook") {
+        // 12306 English：打开12306英文版页面
+        const englishUrl = "https://en.12306.cn/hp/index";
+        window.open(englishUrl, "_blank", "noopener");
         return;
       }
     }
@@ -3680,6 +3706,14 @@ function planTransportMode() {
   const v = document.getElementById("planTransport").value;
   return (v === "train" || v === "flight") ? v : "auto";
 }
+// 段间班次号（2026-12-07 用户令）：[起始→中间1, 中间1→中间2, 中间2→结束]。
+// 空段填空串，后端按距离默认交通工具（>600km 飞机 / ≤600km 火车）取时刻。
+function planLegNumbers() {
+  return [0, 1, 2].map(i => {
+    const el = document.getElementById("planLeg" + i + "No");
+    return el ? el.value.trim().toUpperCase() : "";
+  });
+}
 // 合计天数 + 结束日期随表单刷新（顶层函数：重新规划预填表单后也要手动刷一次）
 function planTotalRefresh() {
   const r = planRouteForm();
@@ -3745,7 +3779,8 @@ window.addEventListener("i18n:change", planCityRender);
   // 用户亲手改过表单（2026-11-15 用户实报）：重新规划/自动载入的预填不算——
   // 文字开局只有亲手填过的表单参数才随请求带去后端做差异确认。
   ["planStartCity", "planStartDays", "planVia1", "planVia1Days", "planVia2",
-   "planVia2Days", "planEndCity", "planEndDays", "planStartDate", "planTransport"]
+   "planVia2Days", "planEndCity", "planEndDays", "planStartDate", "planTransport",
+   "planLeg0No", "planLeg1No", "planLeg2No"]
     .forEach(id => document.getElementById(id).addEventListener("change", () => { PLAN.formUserTouched = true; }));
 })();
 // 第 n 天的 ISO 日期（YYYY-MM-DD）；未设开始日期返回 ""
@@ -4322,7 +4357,8 @@ function planRenderSafe(holder, body, opts) {
 function planFormSnapshot() {
   const out = {};
   ["planStartCity", "planStartDays", "planVia1", "planVia1Days", "planVia2",
-   "planVia2Days", "planEndCity", "planEndDays", "planStartDate", "planTransport"]
+   "planVia2Days", "planEndCity", "planEndDays", "planStartDate", "planTransport",
+   "planLeg0No", "planLeg1No", "planLeg2No"]
     .forEach(id => { const e = document.getElementById(id); out[id] = e ? e.value : ""; });
   return out;
 }
@@ -4471,6 +4507,7 @@ async function planStartConfirmed(routeSource, overrides) {
       origin_days: s.originDays > 0 ? s.originDays : undefined,
       start_date: iv.start_date || s.startDate || undefined,
       intercity_mode: planTransportMode(),
+      leg_numbers: planLegNumbers(), // 段间班次号（2026-12-07）
       lang: I18N.locale(),
       // brief 随重发带上（2026-11-17「文字 2 天、弹窗 1 天没确认」案）：
       // 行前卡重发（routeSource=null）丢了这句，后端 confirm_route 的
@@ -4496,7 +4533,7 @@ async function planStartConfirmed(routeSource, overrides) {
     payload.confirm_sites = true; // 规划前景点清单确认轮（2026-11-29），与开局同口径
     const body = await api("/api/v1/plan/start", payload);
     planFormSyncFromPlan(body.plan);
-    planSetSession({ session_id: body.session_id, state: body.state, origin: { cities: s.formCities, days: s.formDays, preferences: s.prefs, city_days: s.cityDays, origin_days: s.originDays || 0, start_date: iv.start_date || s.startDate || undefined, intercity_mode: planTransportMode(), arrival_no: iv.arrival_no || undefined, arrival_time: iv.arrival_time || undefined, departure_no: iv.departure_no || undefined, departure_time: iv.departure_time || undefined, arrival_date: iv.arrival_date || undefined, departure_date: iv.departure_date || undefined, intake: true } });
+    planSetSession({ session_id: body.session_id, state: body.state, origin: { cities: s.formCities, days: s.formDays, preferences: s.prefs, city_days: s.cityDays, origin_days: s.originDays || 0, start_date: iv.start_date || s.startDate || undefined, intercity_mode: planTransportMode(), leg_numbers: planLegNumbers(), arrival_no: iv.arrival_no || undefined, arrival_time: iv.arrival_time || undefined, departure_no: iv.departure_no || undefined, departure_time: iv.departure_time || undefined, arrival_date: iv.arrival_date || undefined, departure_date: iv.departure_date || undefined, intake: true } });
     holder.textContent = "";
     if (PLAN.startDate) document.getElementById("bookStartDate").value = PLAN.startDate;
     planRenderSafe(holder, body, { first: true });
@@ -4545,10 +4582,19 @@ async function planStartCore(extraPref, images) {
     document.getElementById("planStartDate").value,
     useFormParams
   );
-  const tSel = document.getElementById("planTransport");
+  // 交通回显（2026-12-07）：planTransport 已改成隐藏 input（值恒 auto），
+  // 不能再读 .options/.selectedIndex —— 那会抛 TypeError，让「开始规划」静默失效。
+  // 这里按当前模式取词条，并把用户填的段间班次号一并回显。
+  const tMode = planTransportMode();
+  const tLabel = tMode === "train"
+    ? I18N.tf("plan.transport.train", "🚄 火车")
+    : tMode === "flight"
+      ? I18N.tf("plan.transport.flight", "✈️ 飞机")
+      : I18N.tf("plan.transport.auto", "按距离自动");
+  const legNos = textMode ? [] : planLegNumbers().filter(Boolean);
   addMsg("flow-plan", "user", textMode
     ? I18N.tf("plan.echo.text","开始规划：") + extraPref
-    : I18N.tf("plan.echo.start","开始规划：") + r.cities.map(c => I18N.city(c)).join("→") + I18N.tf("plan.echo.totalPre","，共 ") + r.total + I18N.tf("plan.echo.totalSuf"," 天") + (PLAN.startDate ? I18N.tf("plan.echo.datePre","，") + PLAN.startDate + I18N.tf("plan.echo.dateSuf"," 出发") : "") + I18N.tf("plan.echo.transport","；交通：") + tSel.options[tSel.selectedIndex].text + I18N.tf("plan.echo.prefPre","；偏好：") + (prefs || I18N.tf("plan.echo.none","无")));
+    : I18N.tf("plan.echo.start","开始规划：") + r.cities.map(c => I18N.city(c)).join("→") + I18N.tf("plan.echo.totalPre","，共 ") + r.total + I18N.tf("plan.echo.totalSuf"," 天") + (PLAN.startDate ? I18N.tf("plan.echo.datePre","，") + PLAN.startDate + I18N.tf("plan.echo.dateSuf"," 出发") : "") + I18N.tf("plan.echo.transport","；交通：") + tLabel + (legNos.length ? " " + legNos.join(" / ") : "") + I18N.tf("plan.echo.prefPre","；偏好：") + (prefs || I18N.tf("plan.echo.none","无")));
   const holder = addMsg("flow-plan", "sys", I18N.tf("plan.gen.running","⏳ 正在生成初版行程（约 5–15 秒，请稍候）…"));
   try {
     // brief：自由输入框里那一整句（2026-11-13）——它写出的路线优先于表单回填值，
@@ -4556,13 +4602,15 @@ async function planStartCore(extraPref, images) {
     planLastStart = { // 路线冲突确认卡选边重发要用的完整参数（2026-11-14）
       formCities: r.cities, formDays: r.total, prefs, cityDays: r.cityDays,
       originDays: r.startDays || 0,
-      brief: extraPref, images, intake, startDate: PLAN.startDate,
+      brief: extraPref, images, intake, startDate: PLAN.startDate, legNumbers: planLegNumbers(),
     };
     const body = await api("/api/v1/plan/start", {
       cities: r.cities, days: r.total, preferences: prefs, city_days: r.cityDays,
       origin_days: r.startDays > 0 ? r.startDays : undefined,
       start_date: PLAN.startDate || undefined,
-      intercity_mode: planTransportMode(), lang: I18N.locale(),
+      intercity_mode: planTransportMode(),
+      leg_numbers: planLegNumbers(), // 段间班次号（2026-12-07）
+      lang: I18N.locale(),
       brief: extraPref || undefined,
       images: images && images.length ? images : undefined,
       // 行前信息（2026-11-14）：去返程班次号或当地到达/离开时刻，后端 v0 后落位
@@ -4583,7 +4631,7 @@ async function planStartCore(extraPref, images) {
       planRenderSafe(holder, body);
     } else {
     planFormSyncFromPlan(body.plan); // 后端按简报改了路线时，表单/摘要跟着新行程走
-    planSetSession({ session_id: body.session_id, state: body.state, origin: { cities: r.cities, days: r.total, preferences: prefs, city_days: r.cityDays, origin_days: r.startDays || 0, start_date: PLAN.startDate || undefined, intercity_mode: planTransportMode(), arrival_no: intake.arrival_no || undefined, arrival_time: intake.arrival_time || undefined, departure_no: intake.departure_no || undefined, departure_time: intake.departure_time || undefined, arrival_date: intake.arrival_date || undefined, departure_date: intake.departure_date || undefined, intake: undefined } }); // origin 供会话丢失后自动重建（intake 标志仅卡提交重发携带）
+    planSetSession({ session_id: body.session_id, state: body.state, origin: { cities: r.cities, days: r.total, preferences: prefs, city_days: r.cityDays, origin_days: r.startDays || 0, start_date: PLAN.startDate || undefined, intercity_mode: planTransportMode(), leg_numbers: planLegNumbers(), arrival_no: intake.arrival_no || undefined, arrival_time: intake.arrival_time || undefined, departure_no: intake.departure_no || undefined, departure_time: intake.departure_time || undefined, arrival_date: intake.arrival_date || undefined, departure_date: intake.departure_date || undefined, intake: undefined } }); // origin 供会话丢失后自动重建（intake 标志仅卡提交重发携带）
     holder.textContent = "";
     if (PLAN.startDate) document.getElementById("bookStartDate").value = PLAN.startDate; // 统一预订/酒店按天卡的日期基准
     planRenderSafe(holder, body, { first: true });
@@ -4624,7 +4672,7 @@ function planAltChip(altId, altRole) {
   const b = el('<button class="chip">' + label + "</button>");
   b.onclick = (e) => busy(e.target, async () => {
     const altBody = await api("/api/v1/plan/" + altId, undefined, "GET");
-    planSetSession({ session_id: altBody.session_id, state: altBody.state, origin: planLastStart ? { cities: planLastStart.formCities, days: planLastStart.formDays, preferences: planLastStart.prefs, city_days: planLastStart.cityDays, origin_days: planLastStart.originDays || 0, start_date: planLastStart.startDate || undefined, intercity_mode: planTransportMode(), intake: undefined } : undefined });
+    planSetSession({ session_id: altBody.session_id, state: altBody.state, origin: planLastStart ? { cities: planLastStart.formCities, days: planLastStart.formDays, preferences: planLastStart.prefs, city_days: planLastStart.cityDays, origin_days: planLastStart.originDays || 0, start_date: planLastStart.startDate || undefined, intercity_mode: planTransportMode(), leg_numbers: planLegNumbers(), intake: undefined } : undefined });
     const holder = addMsg("flow-plan", "sys", "");
     planRenderSafe(holder, altBody, { first: false });
     document.getElementById("flow-plan").scrollTop = 1e9;
@@ -4778,7 +4826,7 @@ async function planSend(presetText) {
         state: body.state,
         // 景点清单确认轮的新会话不带行程（body.plan 缺省）：沿用旧会话的开局参数
         origin: body.plan
-          ? { cities: p.cities || [], days: (p.days || []).length, preferences: "", city_days: perCity, start_date: p.start_date || PLAN.startDate || undefined, intercity_mode: planTransportMode() }
+          ? { cities: p.cities || [], days: (p.days || []).length, preferences: "", city_days: perCity, start_date: p.start_date || PLAN.startDate || undefined, intercity_mode: planTransportMode(), leg_numbers: planLegNumbers() }
           : ((planSession && planSession.origin) || undefined),
       });
     }
