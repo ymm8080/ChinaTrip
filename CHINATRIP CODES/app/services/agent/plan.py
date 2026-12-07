@@ -173,7 +173,12 @@ from app.services.restaurants import (
 # 名录档位共享模块（2026-11-03 全站唯一定义点）：_source_tier 判档走
 # catalog_rank，本地不再抄一套 intl 站点/平台枚举
 from app.services.source_tier import catalog_rank, named_site_count
-from app.services.trains import MockTrainService, TrainService, build_transfer_item
+from app.services.trains import (
+    MockTrainService,
+    TrainService,
+    build_transfer_item,
+    pick_best_train,
+)
 from app.services.trip_items import (
     STATUS_BOOKED,
     STATUS_SCHEDULED,
@@ -1738,6 +1743,43 @@ def _enforce_full_day(
                 + " 为整日/远郊件腾整天（一天只排一件），本次未排入（要加回请说）"
             )
     return items
+
+
+def _drop_same_day_full_days(
+    items: list[dict], notes: list | None = None
+) -> list[dict]:
+    """必去合并后的整日件补闸：同一天只能留一件整日/远郊件。
+
+    ``_enforce_full_day`` 跑在必去合并之前，随后进来的整日必去可能在
+    同一天撞车（上海 D8 迪士尼 08:30-16:30 × 科技馆 09:00-17:00，
+    铁律 1/7 双 error）。这里按选点顺序保留第一件，多出的移出并点名——
+    与整日件既有口径一致（宁可少排一个有披露，也不造物理不可行的
+    重叠时刻）。同日两件都非整日时零动作。
+    """
+    kept: list[dict] = []
+    used_days: dict[int, dict] = {}
+    for spec in items:
+        day = spec.get("day")
+        if (
+            day
+            and str(spec.get("category") or "") not in ("food", "hotel")
+            and _needs_own_day(spec)
+        ):
+            if day in used_days:
+                if notes is not None:
+                    notes.append(
+                        L(
+                            f"「{spec.get('name')}」与「{used_days[day].get('name')}」"
+                            "同为整日件，一天排不下，本次未排入（要加回请说）",
+                            f'"{spec.get("name")}" and '
+                            f'"{used_days[day].get("name")}" both need a full day; '
+                            "only one could be scheduled (ask to swap)",
+                        )
+                    )
+                continue
+            used_days[day] = spec
+        kept.append(spec)
+    return kept
 
 
 def _cand_is_big(cand: dict) -> bool:
@@ -8890,9 +8932,11 @@ def _reunite_tight_kin(plan: ItineraryPlan) -> None:
         )
 
     def _countable(i, day: DayPlan) -> bool:
+        # 注意：entertainment 仍计入簇以便「演出/宴」类与同簇城walk/景区
+        # 保持同日（如长安十二时辰·唐宴 ↔ 主题街区 ≈0.1km 实录），
+        # 仅在 _can_join 等下游口径中才因类别歧视，此处统一计入。
         return (
             isinstance(i, VisitItem)
-            and str(i.category or "") not in ("food", "hotel", "entertainment")
             and _has_xy(i)
             and str(i.city or "") == str(day.base_city or "")
             # R19: access-chain render cards never join clusters
@@ -9224,9 +9268,11 @@ def _purify_cluster_days(plan: ItineraryPlan, *, relax_pins: bool = False) -> li
         )
 
     def _countable(i, day: DayPlan) -> bool:
+        # 注意：entertainment 仍计入簇以便「演出/宴」类与同簇城walk/景区
+        # 保持同日（如长安十二时辰·唐宴 ↔ 主题街区 ≈0.1km 实录），
+        # 仅在 _can_join 等下游口径中才因类别歧视，此处统一计入。
         return (
             isinstance(i, VisitItem)
-            and str(i.category or "") not in ("food", "hotel", "entertainment")
             and _has_xy(i)
             and str(i.city or "") == str(day.base_city or "")
             # R19: access-chain render cards never join clusters
@@ -24624,6 +24670,9 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     + ", ".join(e for _, e in _trimmed),
                 )
             )
+        # 必去合并后整日件补闸（迪士尼/科技馆同日案）：_enforce_full_day
+        # 跑在合并前，这里把后进来的第二件整日必去移出并披露，杜绝铁律 1/7。
+        picked = _drop_same_day_full_days(picked, llm_assumptions)
         # §8.2.6 计划级查全率：候选池 5A/UNESCO 未入选 → 假设区告警
         premium_gap = premium_coverage_gaps(
             [spec["name"] for spec in picked], candidates, same_site=_same_site
@@ -36334,7 +36383,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             )
         return kept, notes
 
-    def move_item(
+    async def move_item(
         self,
         session: PlanSession,
         item_id: str,
@@ -36355,7 +36404,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         if _find_transfer_item(plan, item_id) is not None:
             # R57（2026-11-29 用户令「城际交通腿跟其它景点一样可以挪到
             # 日期、景点顺序」）：transfer 整腿搬家，走改乘同款链。
-            return self._move_transfer_item(
+            return await self._move_transfer_item(
                 session, item_id, new_day=new_day, after_item_id=after_item_id
             )
         visit = next(
@@ -37241,7 +37290,100 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         )
         return report, summary, notes
 
-    def _move_transfer_item(
+    async def _moved_transfer_moment_from_schedule(
+        self, session: PlanSession, leg: TransferItem
+    ) -> int | None:
+        """手动挪动的城际腿时刻按时刻表固定（2026-12-07 用户令：「IF FLIGHT /
+        TRAIN MANUALLY MOVE, FLIGHT START TIME SHOULD BE FIXED FROM TABLE」）。
+
+        落点重排（_retime_transfer_at_drop）是「邻卡收尾 + 衔接缓冲」的插值，
+        不产真实班次时刻；用户把腿拖到别的天/别的位后，出发时刻应取时刻表
+        里该班次（班次号命中 → 该班次时刻；未命中班次 → 当日该城对最优班次），
+        与改乘链（set_transfer_number → _apply_transfer_schedule）同源口径。
+
+        命中 → 写回 start_time/end_time/duration_minutes（+班次号）并返回新
+        出发分钟（供落点清理/变更披露用）；表无班次/查询失败 → None，交调用方
+        退回落点重排兜底（_retime_transfer_at_drop）。
+        """
+        if str(leg.mode or "") not in ("flight", "train"):
+            return None
+        plan = session.plan
+        assert plan is not None  # 调用方已查过
+        date = _leg_date_iso(
+            getattr(session, "start_date", None) or plan.start_date, leg.day
+        )
+        try:
+            if str(leg.mode) == "flight":
+                options = await self._flights.search(
+                    str(leg.from_city or ""), str(leg.to_city or ""), date
+                )
+                hit = next(
+                    (
+                        o
+                        for o in options
+                        if str(o.flight_no or "").upper()
+                        == str(leg.flight_no or "").upper()
+                    ),
+                    None,
+                )
+                best = hit or await pick_best_flight(
+                    self._flights,
+                    str(leg.from_city or ""),
+                    str(leg.to_city or ""),
+                    date,
+                    preferred_window=(time(12, 0), time(21, 0)),
+                )
+                if best is None:
+                    return None
+                end = best.arr_time if best.arr_time >= best.dep_time else time(23, 59)
+                leg.start_time = best.dep_time
+                leg.end_time = end
+                leg.duration_minutes = int(best.duration_minutes or 0)
+                leg.flight_no = best.flight_no
+                leg.train_no = None
+                dep = best.dep_time
+            else:
+                options = await self._trains.search(
+                    str(leg.from_city or ""), str(leg.to_city or ""), date
+                )
+                hit = next(
+                    (
+                        o
+                        for o in options
+                        if str(o.train_no or "").upper()
+                        == str(leg.train_no or "").upper()
+                    ),
+                    None,
+                )
+                best = hit or await pick_best_train(
+                    self._trains,
+                    str(leg.from_city or ""),
+                    str(leg.to_city or ""),
+                    date,
+                    preferred_window=(time(12, 0), time(21, 0)),
+                )
+                if best is None:
+                    return None
+                end = best.arr_time if best.arr_time >= best.dep_time else time(23, 59)
+                leg.start_time = best.dep_time
+                leg.end_time = end
+                leg.duration_minutes = int(best.duration_minutes or 0)
+                leg.train_no = best.train_no
+                leg.flight_no = None
+                dep = best.dep_time
+            start_min = dep.hour * 60 + dep.minute
+            return start_min
+        except Exception:
+            logger.warning(
+                "plan: moved intercity leg schedule fix failed (%s→%s day %s)",
+                leg.from_city,
+                leg.to_city,
+                leg.day,
+                exc_info=True,
+            )
+            return None
+
+    async def _move_transfer_item(
         self,
         session: PlanSession,
         item_id: str,
@@ -37299,12 +37441,18 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         # 落点即时刻（2026-12-04 用户实报「拖到前一天晚上失败」）：拖到当天
         # 末尾＝当天玩完再走，腿要按前面的卡收尾往后退；只改列表序会让 9 点
         # 的腿被 fallback 按时刻顶回日首，落点等于白拖。
-        new_start = _retime_transfer_at_drop(dst_day, edited)
+        new_start = await self._moved_transfer_moment_from_schedule(session, edited)
+        if new_start is None:
+            # 时刻表无班次（降级/空源/查询失败）→ 落点重排兜底（2026-12-04 口径）。
+            new_start = _retime_transfer_at_drop(dst_day, edited)
         if new_start is not None:
-            # 腿上时刻一变，同日后面的卡原时刻可能压进腿窗——清掉非钉/非酒店
-            # 卡的时刻交 fallback 在腿窗前后重新落位（与景点搬家同口径）。
-            for it in dst_day.items[idx + 1 :]:
-                if not isinstance(it, VisitItem) or it.pinned:
+            # 腿上时刻一变（落点重排或按时刻表固定），同日其它卡原时刻可能压
+            # 进腿窗——清掉非钉/非酒店卡的时刻交 fallback 在腿窗前后重新落位
+            # （与景点搬家同口径）。腿窗内（前后均算）的时刻卡一并清掉，避免
+            # 时刻表固定后出现重叠残留。
+            leg_end = _item_end_minutes(edited) or new_start
+            for it in dst_day.items:
+                if it is edited or not isinstance(it, VisitItem) or it.pinned:
                     continue
                 if (it.category or "") in ("food", "hotel"):
                     continue
@@ -37312,7 +37460,7 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 if st is None:
                     continue
                 en = _item_end_minutes(it) or st
-                if st < (_item_end_minutes(edited) or new_start) and en > new_start:
+                if st < leg_end and en > new_start:
                     it.start_time = None
                     it.end_time = None
         for d in candidate.days:
