@@ -2337,6 +2337,95 @@ def test_absorb_wishlist_dedupes_same_site():
     assert rerun_absorbed == []  # rerun absorbs nothing new
 
 
+# --- 退役 POI 准入闸（2026-12-07 大明宫遗址博物馆案）----------------------
+
+
+class _RetiredStore(PoiDetailStore):
+    """内存模式 store，只回答「某城×名已下线」——模拟省级 city 的下线行：
+
+    真实库中 ``大明宫遗址博物馆`` 的 city 是 ``陕西``，按「city == 西安」收窄
+    会漏；这里直接让 ``nonactive_names(西安)`` 命中它，验证准入闸按名字拦下。
+    """
+
+    def __init__(self, retired, city: str):
+        super().__init__()
+        self._retired = set(retired)
+        self._city = city.removesuffix("市")
+
+    def nonactive_names(self, city):
+        c = (city or "").removesuffix("市")
+        return set(self._retired) if c == self._city else set()
+
+    def candidate_by_name(self, city, name):
+        return None
+
+
+class _WishRows:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def list_groups(self, *args, **kwargs):
+        return {"wishlist": list(self.rows)}
+
+    def update(self, *args, **kwargs):
+        pass
+
+
+def test_absorb_wishlist_skips_retired_poi():
+    agent = PlanningAgent(
+        ScriptedLLM([]),
+        trip_items=_WishRows(
+            [{"name": "大明宫遗址博物馆", "city": "西安", "id": "w1"}]
+        ),
+        poi_details=_RetiredStore({"大明宫遗址博物馆"}, "西安"),
+    )
+    session = PlanSession(session_id="s1", device_id="d1", cities=["西安"], days=2)
+    absorbed, notes = run(agent._absorb_wishlist(session))
+    assert absorbed == []
+    assert session.must_visits == []
+    assert any("大明宫遗址博物馆" in n and "已下线" in n for n in notes)
+
+
+def test_collect_candidates_skips_retired_must_visit():
+    agent = PlanningAgent(
+        ScriptedLLM([]), poi_details=_RetiredStore({"大明宫遗址博物馆"}, "西安")
+    )
+    candidates, assumptions = run(
+        agent._collect_candidates(["西安"], ["大明宫遗址博物馆"])
+    )
+    assert not any(c.get("name") == "大明宫遗址博物馆" for c in candidates)
+    assert any("已下线" in a for a in assumptions)
+
+
+def test_add_must_visits_skips_retired_poi():
+    agent = PlanningAgent(
+        ScriptedLLM([]), poi_details=_RetiredStore({"大明宫遗址博物馆"}, "西安")
+    )
+    item = VisitItem(
+        item_id="v1", name="兵马俑", city="西安", day=1, duration_minutes=90
+    )
+    session = PlanSession(
+        session_id="s1",
+        device_id="d1",
+        cities=["西安"],
+        days=1,
+        state="ready",
+        plan=ItineraryPlan(
+            itinerary_id="it_t",
+            cities=["西安"],
+            days=[DayPlan(day=1, base_city="西安", items=[item])],
+        ),
+    )
+    session.must_visits = ["大明宫遗址博物馆"]
+    session, summary, reply = run(agent._add_must_visits(session, ["大明宫遗址博物馆"]))
+    assert summary is None
+    assert "已下线" in reply
+    names = {
+        i.name for d in session.plan.days for i in d.items if isinstance(i, VisitItem)
+    }
+    assert "大明宫遗址博物馆" not in names
+
+
 def test_wishlist_coverage_mirrors_city_gate():
     # 2026-11-08 城市闸镜像：吸收端跳过的行（提示城不在行程 / 多城行程
     # 定不出城的专名心愿）不得从补排端回流成必去；行程内城市照补。

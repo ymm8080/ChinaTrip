@@ -1367,6 +1367,22 @@ def test_site_status_gate_active_row_wins_over_retired_twin(monkeypatch):
     assert _site_status_gate(s, s.pending_sites) == ["北京世园公园"]
 
 
+def test_site_status_gate_drops_province_city_tombstone(monkeypatch):
+    """下线行的 city 是省级（陕西），请求城是西安——``nonactive_names(西安)``
+    新口径（全库下线 − 本城 active 孪生）已覆盖它，卡闸据此剔除
+    大明宫遗址博物馆（2026-12-07 用户实报）。"""
+    store = _StatusStore(nonactive={"西安": ["大明宫遗址博物馆"]})
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", lambda: store)
+    s = _gate_session(
+        ["大明宫遗址博物馆", "秦始皇兵马俑博物馆"],
+        site_cities={
+            "大明宫遗址博物馆": "西安",
+            "秦始皇兵马俑博物馆": "西安",
+        },
+    )
+    assert _site_status_gate(s, s.pending_sites) == ["秦始皇兵马俑博物馆"]
+
+
 def test_site_status_gate_multi_city_unmapped_name_kept(monkeypatch):
     store = _StatusStore({"北京": ["世园公园"]})
     monkeypatch.setattr("app.api.plan.get_poi_detail_store", lambda: store)

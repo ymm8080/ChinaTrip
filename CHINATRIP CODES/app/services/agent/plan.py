@@ -21745,6 +21745,9 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         self._wish_bindings: dict[str, dict] = {}
         self._wish_bind_misses: set[str] = set()
         self._poi_details = poi_details
+        # 下线名集按城缓存（30s TTL）：准入闸按名判退役，全库下线名查询
+        # ~20–70ms，逐名重查会在心愿行多时拖慢 v0 装配（2026-12-07）。
+        self._retired_names_cache: dict[str, tuple[float, set[str]]] = {}
         # 到达方式档案源（接驳链）：规则层不自动读库，这里显式注入一次。
         from app.services.poi_access import configure_profiles
 
@@ -22260,6 +22263,22 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         for name in missing:
             kind = session.site_kinds.get(name, "sight")
             city = session.site_cities.get(name) or default_city
+            if self._name_retired(name, city):
+                # 2026-12-07 退役闸：库内已下线（含省级 city 的下线行）不得
+                # 借聊天点名/必去通道经图商补量复活。披露不静默。
+                notes.append(
+                    L(
+                        f"「{name}」已下线，未排入本次行程",
+                        f'"{name}" is no longer available and was not '
+                        "scheduled into this trip",
+                    )
+                )
+                logger.info(
+                    "plan: must-visit retired in POI db, skip: %s city=%s",
+                    name,
+                    city or "*",
+                )
+                continue
             # 心愿没写城市：先自己找（WISH_CITY_HINTS）；提示城市在行程
             # 里→落城市，不在→提示用户；推断不出→城市留空（未标注），
             # 搜索圆心回退就近落实（空闲时段可执行点）。
@@ -22630,6 +22649,43 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                             _h.setdefault("rating_source", _rs)
                 return hits
         return []
+
+    def _name_retired(self, name: str, city: str) -> bool:
+        """名字是否已在 POI 底库下线（inactive/retired/duplicate）——规划准入闸。
+
+        2026-12-07（大明宫遗址博物馆案）：下线行的 ``city`` 可能是省级/归属
+        地（该行记 ``陕西`` 而非 ``西安``），按「city == 请求城」收窄会漏掉
+        它，心愿吸收/聊天点名/候选补量会把它重新拉进行程。口径与确认卡
+        status 闸一致：``nonactive_names(city)`` 取「全库下线 − 本城 active
+        孪生」，按归一精确名/别名命中才算下线；无 store / 库不可达 / 有
+        active 同名行都不拦（故障降级与用户自建点不误杀）。按城缓存 30s。
+        """
+        if not name or self._poi_details is None:
+            return False
+        n = _norm_site_name(name)
+        if not n:
+            return False
+        key = (city or "").strip().removesuffix("市")
+        now = monotonic()
+        cached = self._retired_names_cache.get(key)
+        if cached is None or now - cached[0] > 30.0:
+            try:
+                names = {
+                    _norm_site_name(x)
+                    for x in (self._poi_details.nonactive_names(key) or set())
+                    if x
+                }
+            except Exception:
+                return False
+            cached = (now, names)
+            self._retired_names_cache[key] = cached
+        if n not in cached[1]:
+            return False
+        try:
+            alive = self._poi_details.candidate_by_name(key, name)
+        except Exception:
+            alive = None
+        return alive is None
 
     async def _lookup_poi(self, name: str, city: str) -> dict | None:
         if not self._search_chain:
@@ -23899,6 +23955,22 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     trip_cities,
                 )
                 continue
+            if self._name_retired(name, city):
+                # 2026-12-07 退役闸：库内已下线（含省级 city 的下线行）不得
+                # 再经心愿吸收进 must_visits 复活。留痕披露，不静默跳过。
+                skipped_notes.append(
+                    L(
+                        f"心愿「{name}」已下线，未排入本次行程",
+                        f'Wish "{name}" is no longer available and was not '
+                        "scheduled into this trip",
+                    )
+                )
+                logger.info(
+                    "plan: wish row retired in POI db, skip: %s city=%s",
+                    name,
+                    city or "*",
+                )
+                continue
             if it.get("source") == "manual":
                 # 手建卡走 CREATED 通道（2026-11-08 拍板「低于心愿、高于
                 # 其它TAG」）：不进 must_visits 强钉——入池置顶+让位档 0；
@@ -25079,6 +25151,20 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                             better.get("name"),
                         )
                 continue
+            if self._name_retired(name, site_cities.get(name) or fallback_city):
+                # 2026-12-07 退役闸：库内已下线（含省级 city 的下线行）不得
+                # 经图商补量重新进候选池。披露不静默。
+                assumptions.append(
+                    L(
+                        f"必去 {name} 已下线，未纳入本次行程",
+                        f"Must-visit {name} is no longer available and was left out",
+                    )
+                )
+                logger.info(
+                    "plan: must-visit candidate retired in POI db, skip: %s",
+                    name,
+                )
+                continue
             kind = "food" if kinds.get(name) == "food" else "sight"
             # A video-extracted city beats the session-level fallback: the
             # POI search must be scoped to where the site actually is.
@@ -25222,6 +25308,20 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             # 行程外城同拦但只披露不回写心愿城；全落空不落无坐标占位卡
             # （数据闸口径）——卡留心愿单可见。
             covered = any(_name_dup(name, c["name"]) for c in candidates)
+            if not covered and self._name_retired(
+                name, site_cities.get(name) or fallback_city
+            ):
+                # 2026-12-07 退役闸：手建卡若与库内下线行同名（旧会话/手填
+                # 带进来的），不得经图商补量重新进池；无 active 孪生才拦。
+                assumptions.append(
+                    L(
+                        f"手建「{name}」已下线，未纳入本次行程",
+                        f'Created site "{name}" is no longer available and was '
+                        "left out",
+                    )
+                )
+                logger.info("plan: created site retired in POI db, skip: %s", name)
+                continue
             if not covered:
                 hint = site_cities.get(name) or fallback_city
                 bound = self._wish_bind_candidate(name, candidates)
@@ -25892,6 +25992,14 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         """
         probe = (name or "").strip()
         if len(probe) < 2 or not self._search_chain:
+            return None
+        if self._name_retired(probe, city):
+            # 2026-12-07 退役闸（大明宫遗址博物馆案）：底库已下线的名字不得
+            # 经 ensure_poi 从图商补建成新的 active 行复活——那会让下一轮
+            # 候选/检索又把它捞回来。这里直接落空，走占位/LLM 兜底。
+            logger.info(
+                "plan: wish map bind skipped retired %s city=%s", probe, city or "*"
+            )
             return None
         try:
             from app.services.poi_ingest import ensure_poi

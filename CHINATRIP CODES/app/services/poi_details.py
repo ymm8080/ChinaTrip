@@ -1579,21 +1579,44 @@ class PoiDetailStore:
         return self._nonactive_pids_cache or set()
 
     def nonactive_names(self, city: str | None) -> set[str]:
-        """同城下线行名字集（含别名）——图商补量旁路的退役闸：库命中
-        <10 时 live 捞回的同名行若在库已下线，不得重新进候选池
-        （2026-11-04）。DB 不可达时返回空集（有日志，不拦）。"""
+        """下线行名字集（含别名）——图商补量旁路的退役闸：库命中 <10 时
+        live 捞回的同名行若在库已下线，不得重新进候选池（2026-11-04）。
+
+        2026-12-07 跨市口径修正：下线行的 ``city`` 可能是省级/归属地
+        （如 ``大明宫遗址博物馆`` 记的是 ``陕西`` 而非 ``西安``），按
+        「city == 请求城」收窄会漏掉它，确认卡与规划都照常放行。现在
+        以**全库下线名集**为底，city 给定时再减掉「该城有 active 同名/
+        别名行」的名字（active 孪生胜过下线孪生，不误杀）；city 为空
+        （多城会话定不出城）时直接返回全库下线名集。DB 不可达时返回
+        空集（有日志，不拦）。"""
         names: set[str] = set()
         if not self._db_available():
             return names
+        c = (city or "").strip().removesuffix("市")
         try:
             with self._factory() as session:
-                q = session.query(Poi.name_zh, Poi.name_aliases).filter(
-                    Poi.status.isnot(None), Poi.status != "active"
+                rows = (
+                    session.query(Poi.name_zh, Poi.name_aliases)
+                    .filter(Poi.status.isnot(None), Poi.status != "active")
+                    .all()
                 )
-                c = (city or "").strip().removesuffix("市")
+                alive: set[str] = set()
                 if c:
-                    q = q.filter(Poi.city.in_({c, f"{c}市"} - {""}))
-                for name, aliases in q.all():
+                    live_rows = (
+                        session.query(Poi.name_zh, Poi.name_aliases)
+                        .filter(
+                            (Poi.status.is_(None)) | (Poi.status == "active"),
+                            Poi.city.in_({c, f"{c}市"}),
+                        )
+                        .all()
+                    )
+                    for name, aliases in live_rows:
+                        if name:
+                            alive.add(str(name))
+                        for a in aliases or []:
+                            if a:
+                                alive.add(str(a))
+                for name, aliases in rows:
                     if name:
                         names.add(name)
                     for a in aliases or []:
@@ -1602,6 +1625,9 @@ class PoiDetailStore:
         except Exception:
             self._note_db_failure()
             logger.warning("poi_details: nonactive names query failed", exc_info=True)
+            return set()
+        if c:
+            names -= alive
         return names
 
     def top_pois_in_city(

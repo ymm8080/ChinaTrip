@@ -3665,6 +3665,9 @@ def _site_status_gate(session, names: list[str]) -> list[str]:
       「北外滩国客中心」不能被 inactive 的「…沙滩嘉年华」带下去。
     - 库里查不到 / 有 active 同名行 / store 不可达时都保留（用户自建点与
       故障降级不误杀）；只静默剔除，不改写会话结构。
+    - 2026-12-07：下线名集按城预取并缓存（全库下线名查询 ~20–70ms，按名
+      重查会让整卡多出秒级开销）；``nonactive_names(city)`` 已按「全库
+      下线 − 本城 active 孪生」口径覆盖省级 city 的下线行。
     """
     names = [n for n in names if n]
     if not names:
@@ -3676,10 +3679,22 @@ def _site_status_gate(session, names: list[str]) -> list[str]:
             _canonical_city(c) for c in (getattr(session, "cities", None) or []) if c
         ]
         default_city = default_cities[0] if len(default_cities) == 1 else ""
+        retired_cache: dict[str, set[str]] = {}
+
+        def retired_for(city: str) -> set[str]:
+            key = city or ""
+            if key not in retired_cache:
+                retired_cache[key] = {
+                    _norm_site_name(x)
+                    for x in (store.nonactive_names(key) or set())
+                    if x
+                }
+            return retired_cache[key]
+
         kept: set[str] = set()
         for name in names:
             city = _canonical_city(city_of.get(name)) or default_city
-            if not _name_is_offline(store, city, name):
+            if not _name_is_offline_in(store, city, name, retired_for(city)):
                 kept.add(name)
             else:
                 logger.info("plan: site status gate dropped %s / %s", city or "*", name)
@@ -3691,13 +3706,12 @@ def _site_status_gate(session, names: list[str]) -> list[str]:
         return names
 
 
-def _name_is_offline(store, city: str, name: str) -> bool:
-    """名字是否在库里明确下线（inactive/retired/duplicate）。
+def _name_is_offline_in(store, city: str, name: str, retired: set[str]) -> bool:
+    """名字是否在库里明确下线——retired 为调用方按城预取并归一的名集。
 
-    口径与原先 _site_status_gate 内联逻辑一致：
+    口径：
     - 城市已知时按「城市 + 精确名/别名」判，不做包含匹配；
-    - 城市未知（多城会话里没标城）时按全库名集复查，避免把已下线
-      点在无城归属时照常保留（「库里明确下线的名字不进卡」）；
+    - 城市未知（多城会话里没标城）时用全库名集（``nonactive_names("")``）；
     - 库里查不到 / 有 active 同名行 / store 出错时都不算下线（不误杀
       用户自建点与故障降级）。
     """
@@ -3705,18 +3719,6 @@ def _name_is_offline(store, city: str, name: str) -> bool:
         return False
     n = _norm_site_name(name)
     if not n:
-        return False
-    try:
-        if city:
-            retired = {
-                _norm_site_name(x) for x in (store.nonactive_names(city) or set()) if x
-            }
-        else:
-            # 无城归属：用全库（所有城市）下线名集复查，仍不做包含匹配。
-            retired = {
-                _norm_site_name(x) for x in (store.nonactive_names("") or set()) if x
-            }
-    except Exception:
         return False
     if n not in retired:
         return False
@@ -3726,6 +3728,24 @@ def _name_is_offline(store, city: str, name: str) -> bool:
         alive = None
     # 同名 active 行（多源行复活 / active 孪生）胜过下线孪生，不误杀。
     return alive is None
+
+
+def _name_is_offline(store, city: str, name: str) -> bool:
+    """单名复查（保留给既有调用/测试）：按城取一次下线名集再判。
+
+    批量路径（``_site_status_gate``）走 ``_name_is_offline_in`` 预取缓存，
+    避免每个名字都重查全库。"""
+    if not name:
+        return False
+    try:
+        retired = {
+            _norm_site_name(x)
+            for x in (store.nonactive_names(city or "") or set())
+            if x
+        }
+    except Exception:
+        return False
+    return _name_is_offline_in(store, city, name, retired)
 
 
 def _site_card_names(session) -> list[str]:
