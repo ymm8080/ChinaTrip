@@ -12,8 +12,8 @@
 from datetime import time
 
 from app.services.itinerary.models import (
-    UnplacedCandidate,
     ItineraryPlan,
+    UnplacedCandidate,
     VisitItem,
 )
 from app.services.itinerary.rules import travel_gap_needed
@@ -22,7 +22,11 @@ from app.services.lang_ctx import L
 
 # 与 agent.plan.MEAL_CARD_SLOT_DURATIONS 的紧凑档一致：午/茶 30，晚 45。
 _MEAL_MIN_MINUTES = {"lunch": 30, "tea": 30, "dinner": 45}
-_MEAL_WINDOW = {"lunch": (11 * 60, 15 * 60), "tea": (14 * 60, 17 * 60), "dinner": (17 * 60, 22 * 60)}
+_MEAL_WINDOW = {
+    "lunch": (11 * 60, 15 * 60),
+    "tea": (14 * 60, 17 * 60),
+    "dinner": (17 * 60, 22 * 60),
+}
 
 
 def _mins(t: time) -> int:
@@ -48,11 +52,17 @@ def _is_full_day(item: VisitItem) -> bool:
     """与 agent.plan._is_full_day_item 同口径（整日件 ≥360 分钟），只看
     已排时刻的非餐宿非换乘卡；不靠 duration 字段——出站副本可能被收口
     改过时长，实际窗口才是交付真相。"""
-    if not isinstance(item, VisitItem) or item.start_time is None or item.end_time is None:
+    if (
+        not isinstance(item, VisitItem)
+        or item.start_time is None
+        or item.end_time is None
+    ):
         return False
     if _category(item) in ("food", "hotel", "transfer", "transport"):
         return False
-    minutes = int(item.duration_minutes or 0) or _end_minutes(item) - _mins(item.start_time)
+    minutes = int(item.duration_minutes or 0) or _end_minutes(item) - _mins(
+        item.start_time
+    )
     return minutes >= DAY_VISIT_BUDGET_MINUTES
 
 

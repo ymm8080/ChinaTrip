@@ -159,9 +159,7 @@ class StartNluMixin:
             intake_done=bool(intake),
         )
         # 与 seam 直建 PlanSession 同一口径：去空白、大写、最多三段。
-        session.leg_numbers = [
-            str(x).strip().upper() for x in (leg_numbers or [])
-        ][:3]
+        session.leg_numbers = [str(x).strip().upper() for x in (leg_numbers or [])][:3]
         # 自由输入框里的「新行程简报」（2026-11-13）：表单可能是上一次行程
         # 的回填（重新规划/自动打开后），而用户刚打的这句才是新设置——它写出
         # 的路线与表单不同时以简报为准，旧路线不参与本趟生成。

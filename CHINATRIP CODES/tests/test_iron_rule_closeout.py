@@ -68,9 +68,27 @@ def _errors(plan: ItineraryPlan) -> list[tuple[int, str]]:
 
 def test_must_merge_full_day_collision_dropped_at_source():
     picked = [
-        {"day": 8, "name": "上海迪士尼乐园", "category": "theme_park", "duration_minutes": 480, "city": "上海"},
-        {"day": 8, "name": "上海科技馆", "category": "museum", "duration_minutes": 480, "city": "上海"},
-        {"day": 8, "name": "晚饭（自由安排）", "category": "food", "duration_minutes": 90, "city": "上海"},
+        {
+            "day": 8,
+            "name": "上海迪士尼乐园",
+            "category": "theme_park",
+            "duration_minutes": 480,
+            "city": "上海",
+        },
+        {
+            "day": 8,
+            "name": "上海科技馆",
+            "category": "museum",
+            "duration_minutes": 480,
+            "city": "上海",
+        },
+        {
+            "day": 8,
+            "name": "晚饭（自由安排）",
+            "category": "food",
+            "duration_minutes": 90,
+            "city": "上海",
+        },
     ]
     notes: list = []
     kept = _drop_same_day_full_days(picked, notes)
@@ -80,22 +98,60 @@ def test_must_merge_full_day_collision_dropped_at_source():
 
 def test_response_drops_second_full_day_and_discloses():
     plan = _plan(
-        _visit("v18", "上海迪士尼乐园", time(8, 30), time(16, 30), category="theme_park", duration=480),
-        _visit("v17", "上海科技馆", time(9, 0), time(17, 0), category="museum", duration=480),
-        _visit("food-dinner-ph-d8", "晚饭（自由安排）", time(19, 0), time(20, 30), category="food"),
+        _visit(
+            "v18",
+            "上海迪士尼乐园",
+            time(8, 30),
+            time(16, 30),
+            category="theme_park",
+            duration=480,
+        ),
+        _visit(
+            "v17",
+            "上海科技馆",
+            time(9, 0),
+            time(17, 0),
+            category="museum",
+            duration=480,
+        ),
+        _visit(
+            "food-dinner-ph-d8",
+            "晚饭（自由安排）",
+            time(19, 0),
+            time(20, 30),
+            category="food",
+        ),
         day=8,
     )
     notes = close_out_response(plan)
     assert [i.item_id for i in plan.days[0].items] == ["v18", "food-dinner-ph-d8"]
-    assert [(u.name, u.reason) for u in plan.unplaced] == [("上海科技馆", "yield_full_day")]
+    assert [(u.name, u.reason) for u in plan.unplaced] == [
+        ("上海科技馆", "yield_full_day")
+    ]
     assert any("整日件" in str(n) for n in notes)
     assert _errors(plan) == []
 
 
 def test_response_closes_cruise_to_dinner_to_bund_gaps():
     plan = _plan(
-        _visit("v35", "黄浦江游览（东方明珠码头）", time(17, 15), time(19, 15), category="theme_park", duration=120, location=_CRUISE),
-        _visit("food-dinner-ph-d9", "上海浦东丽思卡尔顿酒店·FLAIR顶层餐厅酒吧", time(19, 15), time(20, 45), category="food", soft_pin=True, location=_FLAIR),
+        _visit(
+            "v35",
+            "黄浦江游览（东方明珠码头）",
+            time(17, 15),
+            time(19, 15),
+            category="theme_park",
+            duration=120,
+            location=_CRUISE,
+        ),
+        _visit(
+            "food-dinner-ph-d9",
+            "上海浦东丽思卡尔顿酒店·FLAIR顶层餐厅酒吧",
+            time(19, 15),
+            time(20, 45),
+            category="food",
+            soft_pin=True,
+            location=_FLAIR,
+        ),
         _visit("v39", "外滩", time(21, 0), time(23, 0), duration=120, location=_BUND),
     )
     assert len(_errors(plan)) >= 2
@@ -112,21 +168,55 @@ def test_response_closes_cruise_to_dinner_to_bund_gaps():
 
 def test_response_closeout_is_idempotent():
     plan = _plan(
-        _visit("v35", "黄浦江游览（东方明珠码头）", time(17, 15), time(19, 15), category="theme_park", duration=120, location=_CRUISE),
-        _visit("food-dinner-ph-d9", "晚饭（自由安排）", time(19, 15), time(20, 45), category="food", soft_pin=True, location=_FLAIR),
+        _visit(
+            "v35",
+            "黄浦江游览（东方明珠码头）",
+            time(17, 15),
+            time(19, 15),
+            category="theme_park",
+            duration=120,
+            location=_CRUISE,
+        ),
+        _visit(
+            "food-dinner-ph-d9",
+            "晚饭（自由安排）",
+            time(19, 15),
+            time(20, 45),
+            category="food",
+            soft_pin=True,
+            location=_FLAIR,
+        ),
         _visit("v39", "外滩", time(21, 0), time(23, 0), duration=120, location=_BUND),
     )
     first = close_out_response(plan)
     snapshot = [(i.item_id, i.start_time, i.end_time) for i in plan.days[0].items]
     assert first
     assert close_out_response(plan) == []
-    assert [(i.item_id, i.start_time, i.end_time) for i in plan.days[0].items] == snapshot
+    assert [
+        (i.item_id, i.start_time, i.end_time) for i in plan.days[0].items
+    ] == snapshot
 
 
 def test_response_drops_meal_when_no_slot_fits_legs():
     plan = _plan(
-        _visit("v35", "黄浦江游览（东方明珠码头）", time(18, 0), time(20, 30), category="theme_park", duration=150, location=_CRUISE),
-        _visit("food-dinner-ph-d9", "晚饭（自由安排）", time(20, 30), time(22, 0), category="food", soft_pin=True, location=_FLAIR),
+        _visit(
+            "v35",
+            "黄浦江游览（东方明珠码头）",
+            time(18, 0),
+            time(20, 30),
+            category="theme_park",
+            duration=150,
+            location=_CRUISE,
+        ),
+        _visit(
+            "food-dinner-ph-d9",
+            "晚饭（自由安排）",
+            time(20, 30),
+            time(22, 0),
+            category="food",
+            soft_pin=True,
+            location=_FLAIR,
+        ),
         _visit("v39", "外滩", time(21, 20), time(23, 59), duration=159, location=_BUND),
     )
     notes = close_out_response(plan)
