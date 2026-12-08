@@ -99,6 +99,10 @@ class StartNluMixin:
         departure_no_override: str | None = None,
         images: list[tuple[bytes, str]] | None = None,
         account_id: str | None = None,
+        # 用户给的三段城际班次号（起始→中间1 / 中间1→中间2 / 中间2→结束）。
+        # API 的 legacy 回退路径按同名关键字传入，签名必须收，否则整段
+        # start 抛 TypeError（2026-12-08 pre-push 全套件 102 例实录）。
+        leg_numbers: list[str] | None = None,
         confirm_sites_first: bool = False,
     ) -> PlanSession:
         # legacy 共享名：顶层反向 import agent.plan 会循环——运行时取同一对象
@@ -154,6 +158,10 @@ class StartNluMixin:
             departure_date=(departure_date or "").strip() or None,
             intake_done=bool(intake),
         )
+        # 与 seam 直建 PlanSession 同一口径：去空白、大写、最多三段。
+        session.leg_numbers = [
+            str(x).strip().upper() for x in (leg_numbers or [])
+        ][:3]
         # 自由输入框里的「新行程简报」（2026-11-13）：表单可能是上一次行程
         # 的回填（重新规划/自动打开后），而用户刚打的这句才是新设置——它写出
         # 的路线与表单不同时以简报为准，旧路线不参与本趟生成。
