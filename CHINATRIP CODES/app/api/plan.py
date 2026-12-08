@@ -3376,6 +3376,16 @@ def _with_free_meal_fill(plan, session):
         reconcile_return_projection(_resp_final)
     except Exception:
         logger.warning("plan: return projection reconcile failed", exc_info=True)
+    # 交付前最后一道物理闸（2026-12-07 上海 D8/D9 实报）：上面所有收口
+    # 都跑在自由餐填充/桥卡重挂之前，出站盘仍可能带两件整日件同日重叠、
+    # 真餐厅 0/15 分钟贴排。这里按校验器同一口径再收一次；修不动的移出
+    # 并披露，保证 body["violations"] 看到的就是这份已收口的盘。
+    from app.services.itinerary.closeout import close_out_response
+
+    _resp_final = _copy.deepcopy(_resp_final)
+    for _note in close_out_response(_resp_final):
+        if _note not in _resp_final.assumptions:
+            _resp_final.assumptions.append(_note)
     # R12 桥卡必须在自由餐卡填充/顺延**之后**重挂（幂等先清后挂）：餐卡会
     # 占用/移动时间线，按旧形状算出的桥卡会与午晚餐厅卡重叠（it-665d00e2bea1
     # 出站副本实录：午餐 12:45-13:15 与同窗 leg-bridge 双卡）。重挂后桥卡
