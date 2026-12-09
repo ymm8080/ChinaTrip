@@ -66,9 +66,29 @@ def _is_full_day(item: VisitItem) -> bool:
     return minutes >= DAY_VISIT_BUDGET_MINUTES
 
 
+#: 系统自动餐卡 id 双家族：legacy/荐点占位卡（`food-lunch-ph*` /
+#: `food-dinner-ph*`）与装配占位卡（`meal-lunch-<day>` / `meal-dinner-<day>`）。
+#: 2026-12-09 用户实报 Day8「弦月窗LUNETTE BY AMANDA(复兴路店) 21:37 散场到
+#: M50创意园 21:37 开场仅 0 分钟」：自由餐推荐把占位卡**原地换成真餐厅**
+#: （名字/坐标/poi_id 都换、item_id 不动），旧判据只认 `food-` 前缀，换店后
+#: 新址与下一站之间才出现的真实车程没有任何一道闸收口（`enforce_travel_gaps`
+#: 在 keep/both 读路径上刻意不跑），错误一路交付到用户眼前。两族必须同认。
+_MEAL_CARD_ID_PREFIXES = ("food-", "meal-lunch-", "meal-dinner-")
+
+
+def _is_system_meal_card(item: VisitItem) -> bool:
+    """系统自动餐卡（两族 id 同认）；用户手钉由 close_out_meal_gaps 另判。"""
+    if _category(item) != "food":
+        return False
+    raw = str(getattr(item, "item_id", "") or "")
+    return raw.startswith(_MEAL_CARD_ID_PREFIXES)
+
+
 def _meal_slot(item: VisitItem) -> str:
     """餐卡槽位：id 优先（food-dinner-ph-d9），名字兜底。"""
-    raw = f"{getattr(item, 'item_id', '') or ''} {getattr(item, 'name', '') or ''}".lower()
+    raw = (
+        f"{getattr(item, 'item_id', '') or ''} {getattr(item, 'name', '') or ''}"
+    ).lower()
     if "dinner" in raw or "晚饭" in raw or "晚餐" in raw:
         return "dinner"
     if "tea" in raw or "下午茶" in raw:
@@ -120,10 +140,11 @@ def drop_full_day_collisions(plan: ItineraryPlan) -> list[str]:
 def close_out_meal_gaps(plan: ItineraryPlan) -> list[str]:
     """餐卡与前后站的通勤腿按铁律 7 口径收口。
 
-    只处理系统自动餐卡（``food-*`` 且非硬钉）：在不挪动前后景点时刻的前
-    提下，把餐卡挪进「前站收尾 + 腿」到「后站开场 − 腿」之间；放不下完
-    整 60/90 分钟时缩到紧凑档（30/45），再放不下就移出并披露。与其留
-    0 分钟贴排的假行程，不如明说这顿饭排不进去。
+    只处理系统自动餐卡（``food-*`` / ``meal-lunch-*`` / ``meal-dinner-*`` 且
+    非硬钉；自由餐推荐会把占位卡原地换成真餐厅而 id 不变，两族都必须收口）：
+    在不挪动前后景点时刻的前提下，把餐卡挪进「前站收尾 + 腿」到「后站开场
+    − 腿」之间；放不下完整 60/90 分钟时缩到紧凑档（30/45），再放不下就移出
+    并披露。与其留 0 分钟贴排的假行程，不如明说这顿饭排不进去。
     """
     notes: list[str] = []
     for day in plan.days:
@@ -140,9 +161,7 @@ def close_out_meal_gaps(plan: ItineraryPlan) -> list[str]:
             key=lambda i: (i.start_time, i.end_time),
         )
         for idx, meal in enumerate(chain):
-            if _category(meal) != "food" or not str(
-                getattr(meal, "item_id", "") or ""
-            ).startswith("food-"):
+            if not _is_system_meal_card(meal):
                 continue
             if meal.pinned and not meal.must and not meal.soft_pin:
                 continue  # 用户手钉（铁律 19）

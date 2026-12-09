@@ -421,3 +421,46 @@ def test_filled_dinner_retimes_next_site_with_travel_leg():
     assert need, "晚饭→钟鼓楼应有车程"
     assert _min(nxt.start_time) >= _min(dinner.end_time) + need
     assert _min(nxt.start_time) > _min(time(18, 0))
+
+
+def _rule7_errors(plan):
+    from app.services.itinerary.rules import validate_plan
+
+    return [
+        v
+        for v in validate_plan(plan, poi_hours=[]).violations
+        if v.rule_id == 7 and v.severity.value == "error"
+    ]
+
+
+def test_keep_path_fill_leaves_leg_to_outbound_closeout():
+    """2026-12-09 用户实报 Day8 的完整链路回归：keep/both 盘「只换店不重排」
+    （retime=False，`enforce_travel_gaps` 刻意不跑），换店后餐卡新址到下一站
+    才出现的车程必须由出站收口（close_out_response）兜底——不能把「名字换了、
+    腿没人算」的 0 分钟贴排交付出去。
+
+    实报原文：弦月窗LUNETTE BY AMANDA(复兴路店) 21:37 散场到 M50创意园
+    21:37 开场仅 0 分钟（打车约需 30 分钟）。
+    """
+    from app.services.itinerary.closeout import close_out_response
+
+    day = DayPlan(
+        day=1,
+        base_city="北京",
+        items=[
+            _sight("v3", "天坛", 116.4128, 39.8836, time(9, 0), dur=120),
+            _placeholder("meal-lunch-2", "午餐", time(11, 15), dur=60),
+            # 换店后「午餐→颐和园」才是真车程（~17km，34 分钟）；12:40 开场
+            # 只留 25 分钟，腿被吞掉
+            _sight("v9", "颐和园", 116.2720, 39.9990, time(12, 40), dur=120),
+        ],
+    )
+    session = _session([day])
+    heal_free_meal_cards(session, store=_Store(_ROWS), retime=False)
+    lunch = session.plan.days[0].items[1]
+    assert lunch.name == "南门涮肉(天坛店)"
+    # keep 契约：换店不跳时刻（错位留给下一道闸）
+    assert (lunch.start_time, lunch.end_time) == (time(11, 15), time(12, 15))
+    assert _rule7_errors(session.plan), "换店后应有 0 分钟贴排等收口"
+    close_out_response(session.plan)
+    assert _rule7_errors(session.plan) == []

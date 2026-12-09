@@ -91,7 +91,6 @@ from app.services.agent.plan import (
     _resolve_brief_cities,
     _trip_brief,
     clarify_questions,
-    current_violations,
     dedupe_plan_visits,
     drop_dangling_visits,
     enforce_entry_gate,
@@ -800,7 +799,7 @@ async def start_plan_from_itinerary(
     body: dict = {"session_id": session.session_id, "state": session.state}
     body["plan"] = _with_free_meal_fill(_plan_for_response(session.plan), session)
     body["assumptions"] = session.assumptions
-    body["violations"] = current_violations(session)
+    body["violations"] = delivered_violations(body["plan"])
     return body
 
 
@@ -2549,7 +2548,7 @@ async def start_plan(
             session.assumptions.append(_note)
         body["plan"] = _with_free_meal_fill(_plan_for_response(session.plan), session)
     body["assumptions"] = session.assumptions
-    body["violations"] = current_violations(session)
+    body["violations"] = delivered_violations(body["plan"])
     return body
 
 
@@ -3414,7 +3413,34 @@ def _with_free_meal_fill(plan, session):
         _resp_final = attach_gap_bridges(_resp_final)
     except Exception:
         logger.warning("plan: response gap bridges reattach failed", exc_info=True)
+    # 观光日终闸（2026-12-09，交付口径）：响应副本收口结束后复核一次——
+    # 自由餐填充后跑过的 enforce 顺延出站盘，最后补上这道 21:00 日终闸，
+    # 交付的 plan/violations 与用户看到的卡永远同源同一份、不留 >21:00
+    # 的观光假行程。这里是交付副本（没有营救窗口），排不下就明说让位。
+    if _resp_final is not None:
+        try:
+            from app.services.itinerary.solver import enforce_sightseeing_day_end
+
+            _resp_final.assumptions.extend(
+                enforce_sightseeing_day_end(_resp_final, demote_musts=True)
+            )
+        except Exception:  # noqa: BLE001 - 收口失败绝不能挡住出站
+            logger.warning("plan: response day-end gate failed", exc_info=True)
     return _resp_final
+
+
+def delivered_violations(plan) -> list:
+    """交付盘口径的校验结果（2026-12-09 Day8 实报）：`violations` 描述的对象
+    必须是用户**实际看到**的那份盘。
+
+    读口径（GET / from-itinerary / start）此前直接校验 `session.plan`（收口与
+    自由餐推荐之前的底稿）：交付副本已被 `_with_free_meal_fill` 收口的贴排，
+    刷新后仍会把旧错报回来；只在交付副本里补出来的真餐厅，其通勤腿错误又
+    没人看见。统一改为校验 `body["plan"]`（与 `_plan_turn_body` 同款）。
+    """
+    if plan is None:
+        return []
+    return validate_plan(plan, poi_hours=[]).violations
 
 
 def _plan_for_response(plan):
@@ -4191,7 +4217,7 @@ def _plan_turn_body(
         # 形状），不再只校验 session.plan：旧口径会漏掉出站副本里餐卡/桥卡
         # 的重叠，也会把只在内存里临时补卡的 session 报错带出去
         # （it-665d00e2bea1：正文有 food-dinner-ph-d6 重叠，库里却没有这张卡）。
-        body["violations"] = validate_plan(body["plan"], poi_hours=[]).violations
+        body["violations"] = delivered_violations(body["plan"])
     if change is not None:
         body["change"] = change
     return body
