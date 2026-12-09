@@ -485,6 +485,121 @@ def push_after_intercity(plan: ItineraryPlan) -> ItineraryPlan:
     return plan
 
 
+def _capacity_site_rank(item: VisitItem) -> int:
+    """容量删除序：site_rank 越大越先删；无秩按最不重要档。"""
+    try:
+        rank = int(getattr(item, "site_rank", None))
+    except (TypeError, ValueError):
+        rank = None
+    return 50 if rank is None else rank
+
+
+def _capacity_still_over_soft_after(
+    day: DayPlan, soft: int, victims: list[VisitItem]
+) -> bool:
+    """R91：模拟删 victims 后，剩余时间轴是否仍会越过软线。
+
+    复用 enforce_travel_gaps 的口径：只对「会被顺延的非保护卡」做
+    单遍前移模拟；钉住/保护/餐酒/交通不动，避免把不会移动的卡也
+    推进越线判断。
+    """
+    victim_ids = {id(i) for i in victims}
+    remaining = [
+        i
+        for i in day.items
+        if isinstance(i, VisitItem)
+        and i.start_time is not None
+        and i.end_time is not None
+        and not _is_night_card(i)
+        and id(i) not in victim_ids
+    ]
+    if not remaining:
+        return False
+    movable = [
+        i
+        for i in remaining
+        if not (
+            i.pinned
+            or i.created
+            or i.curated
+            or getattr(i, "fixed_sessions", None)
+            or (i.category or "") in ("food", "hotel", "transport", "transfer")
+        )
+    ]
+    movable_ids = {id(i) for i in movable}
+    simulated = []
+    for item in sorted(remaining, key=lambda i: (_hhmm_of(i), _end_hhmm_of(i))):
+        start = _hhmm_of(item)
+        end = _end_hhmm_of(item)
+        dur = int(item.duration_minutes or 0) or max(0, end - start)
+        if id(item) in movable_ids:
+            prev_end = simulated[-1][1] if simulated else None
+            if prev_end is not None:
+                start = max(start, prev_end)
+                end = start + dur
+        simulated.append((start, end))
+    return max((e for _, e in simulated), default=0) > soft
+
+
+def _plan_capacity_removals(day: DayPlan, soft: int) -> list[VisitItem]:
+    """R91：先算完整删除集合，不做真实重排。
+
+    只用当前时间轴做低优先级前缀模拟：非保护观光卡按 site_rank 从低到
+    高试删，直到模拟收口后末日不超 soft。返回的集合一次删除；调用方
+    之后只做一次既有顺延/重排。钉住、场次锚、created/curated、餐酒、
+    酒店和交通不进池；必去最后才进池，且被删必报。"""
+    timed = [
+        i
+        for i in day.items
+        if isinstance(i, VisitItem)
+        and i.start_time is not None
+        and i.end_time is not None
+        and not _is_night_card(i)
+    ]
+    if not timed:
+        return []
+    overflow = max(0, max(_end_hhmm_of(i) for i in timed) - soft)
+    if overflow <= 0:
+        return []
+
+    def protected(item: VisitItem) -> bool:
+        return bool(
+            item.pinned
+            or item.created
+            or item.curated
+            or getattr(item, "fixed_sessions", None)
+            or (item.category or "") in ("food", "hotel", "transport", "transfer")
+        )
+
+    pool = [
+        i
+        for i in timed
+        if not protected(i)
+        and int(i.duration_minutes or 0) > 0
+    ]
+    # 非必去按名录秩降序（40/其它→30/5A→20→10→0）；同秩先删更晚卡
+    # （兼容既有「顺延溢出的晚场可选卡让位」）；必去整体放最后。
+    pool.sort(
+        key=lambda i: (
+            1 if getattr(i, "must", False) else 0,
+            -_capacity_site_rank(i),
+            -_end_hhmm_of(i),
+            str(i.item_id or i.name),
+        )
+    )
+
+    victims: list[VisitItem] = []
+    saved = 0
+    for item in pool:
+        victims.append(item)
+        saved += int(item.duration_minutes or 0)
+        # 预计算一次带走「删后仍越线」所需集合：删掉当前这张后，剩余
+        # 时间轴若仍会越过软线，就继续删下一张低优卡。
+        if not _capacity_still_over_soft_after(day, soft, victims):
+            break
+    return victims
+
+
 def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
     """R87 装配出口铁律 7 收口：与 rules.travel_gap_violations 逐对同口径
     （同一条 travel_gap_needed 腿公式、同样的透明/断链语义），把间隔不足
@@ -511,6 +626,38 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
     day_end_soft = 21 * 60 + 30
     day_end_hard = 23 * 60
     for day in plan.days:
+        # R91：容量删除先算集合、一次删除；随后的单遍顺延是唯一重排。
+        capacity_notes: list[str] = []
+        victims = _plan_capacity_removals(day, 21 * 60 + 30)
+        if victims:
+            for victim in victims:
+                day.items.remove(victim)
+                plan.unplaced.append(
+                    UnplacedCandidate(
+                        name=str(victim.name or victim.item_id),
+                        poi_id=getattr(victim, "poi_id", None),
+                        category=getattr(victim, "category", None),
+                        duration_minutes=int(victim.duration_minutes or 0),
+                        reason="capacity",
+                    )
+                )
+                if getattr(victim, "must", False):
+                    name = str(victim.name or victim.item_id)
+                    if name not in plan.unarranged_musts:
+                        plan.unarranged_musts.append(name)
+            shown = "、".join(str(v.name or v.item_id) for v in victims[:3])
+            capacity_notes.append(
+                L(
+                    f"第{day.day}天容量超出，{shown} 已让位删除"
+                    + (f" 等 {len(victims)} 处" if len(victims) > 3 else ""),
+                    f"Day {day.day} exceeded capacity; {shown} yielded"
+                    + (f" and {len(victims) - 3} more" if len(victims) > 3 else ""),
+                )
+            )
+            plan.assumptions = (
+                list(getattr(plan, "assumptions", []) or []) + capacity_notes
+            )
+
         timed = [
             i
             for i in day.items
@@ -519,6 +666,7 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
             and i.end_time is not None
         ]
         timed.sort(key=lambda i: (i.start_time, i.end_time))
+        notes.extend(capacity_notes)
         orig = {id(i): (i.start_time, i.end_time) for i in timed}
         dropped: list = []
         # (zh 名, en 名) 双份：顺延披露要跟请求语言（EN 会话不能吐中文）。
@@ -1391,6 +1539,11 @@ def assemble(
 
     intake_notes = apply_intake_legs(plan, snapshot)
     plan = compact_days(plan, snapshot)
+    # R91：普通餐厅后置物化——日期/方向已定、餐槽语境已知后，才按前后
+    # 景点与用餐时刻从快照餐厅池选店；景区内嵌餐优先同址且无外部腿。
+    from .meal_fill import fill_placeholder_meals
+
+    plan = fill_placeholder_meals(plan, snapshot)
     # R13o①：城际腿屏障日右推（compact 只拉左；腿卡是装配期屏障）。
     plan = push_after_intercity(plan)
     # R87：装配出口铁律 7 收口（attach_meal_cards 贴缝/push 游标/模型

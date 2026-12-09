@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..inputs.hours_caps import EVENING_OK_BEST
-from ..inputs.weather import RAIN_INDOOR_PENALTY, is_rainy
 from .c01_c04 import day_date
 from .slack import SlackFlags
 
@@ -326,10 +325,8 @@ def _preference(
     snapshot = enriched.snapshot
     model = bundle.model
     relax_tod = bool(slack and slack.relax_time_of_day)
-    relax_wx = bool(slack and slack.relax_weather)
     positive: list = []
     negative: list = []
-    weather_by_key = {(poi, day): cond for poi, day, cond in snapshot.weather}
     # R12-D 同菜系不重样（软罚，见 _same_cuisine_penalty）
     negative += _same_cuisine_penalty(bundle, enriched)
     # R29→R41：餐卡按天就近由 c09_c16._meal_near_gate 的餐馆侧硬闸承担，
@@ -445,29 +442,16 @@ def _preference(
                     model.AddBoolOr([blit.Not(), band.Not()]).OnlyEnforceIf(both.Not())
                     positive.append(MEAL_SLOT_BAND_REWARD * both)
 
+            # R91：天气只进选日层（weather_days），不进日内 preference，
+            # 更不参与正/反向选择；周末是日历偏好，不是天气状态。
             day_dt = day_date(snapshot.request.start_date, day)
-            iso = day_dt.isoformat() if day_dt is not None else None
-            condition = weather_by_key.get((cand.poi_id, iso))
-            rainy = is_rainy(condition)
             if (
                 cand.rid
                 and day_dt is not None
                 and day_dt.weekday() >= 5
-                and not (relax_tod or relax_wx)
+                and not relax_tod
             ):
                 negative.append(WEEKEND_PENALTY * lit)
-                if rainy:
-                    negative.append(RAIN_WEEKEND_EXTRA * lit)
-            if rainy and not relax_wx:
-                weather = enriched.weather.get((cand.cid, iso))
-                if weather:
-                    negative.append(int(weather["penalty"]) * lit)
-                else:
-                    # Indoor requested/fill items retain the legacy lighter
-                    # rainy-day cost instead of the outdoor 240-minute cost.
-                    negative.append(RAIN_INDOOR_PENALTY * lit)
-                if cand.rid and cand.remote:
-                    negative.append(REMOTE_RAIN_EXTRA * lit)
 
             if (cand.best_visit_time or "").lower() == "show" and not relax_tod:
                 early = model.NewBoolVar("obj_se_%s_%d" % (cand.cid, day))
@@ -717,6 +701,18 @@ def _makespan(bundle: "VarBundle", enriched: "EnrichedSnapshot") -> ObjectiveTie
     return ObjectiveTier("makespan_early_access", sum(terms), "min")
 
 
+def _geo_direction(
+    bundle: "VarBundle", enriched: "EnrichedSnapshot"
+) -> ObjectiveTier | None:
+    """R91 末级平手破除：同簇地理路径只允许正/反向时，优先正向。
+
+    上层已按覆盖/选日/偏好/车程/时刻完整评估；这一层只在全部平手时破平，
+    不改变可行性，也不重新引入天气。"""
+    if not bundle.geo_direction_terms:
+        return None
+    return ObjectiveTier("geo_direction", sum(bundle.geo_direction_terms), "min")
+
+
 def _remote_first(bundle: "VarBundle", enriched: "EnrichedSnapshot") -> ObjectiveTier:
     """末级平手破除：按重要性选天，远郊额外争取好天并拉早开场/返程。
 
@@ -822,4 +818,7 @@ def build_objectives(
             _remote_first(bundle, enriched),
         ]
     )
+    _geo = _geo_direction(bundle, enriched)
+    if _geo is not None:
+        tiers.append(_geo)
     return tiers

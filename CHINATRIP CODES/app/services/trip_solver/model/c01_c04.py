@@ -224,6 +224,8 @@ def add_c03_travel(bundle: VarBundle, enriched: "EnrichedSnapshot") -> None:
                     continue
                 order = bundle.model.NewBoolVar("o_%s_%s_%d" % (a.cid, b.cid, day))
                 both = bundle.model.NewBoolVar("both_%s_%s_%d" % (a.cid, b.cid, day))
+                bundle.travel_order[(a.cid, b.cid, day)] = order
+                bundle.travel_both[(a.cid, b.cid, day)] = both
                 bundle.model.AddBoolAnd([pa, pb]).OnlyEnforceIf(both)
                 bundle.model.AddBoolOr([pa.Not(), pb.Not()]).OnlyEnforceIf(both.Not())
                 bundle.model.Add(order <= pa)
@@ -325,11 +327,14 @@ def build_model(
     from .c25_must_days import add_c25_day_blocks
 
     add_c25_day_blocks(bundle, enriched)
-
     # C-26（2026-12-08 用户拍板）：同 geo_cluster = 同一天，硬约束。
     # 放在所有选天/归日约束之后——它只约束「已排入」的同簇点，不改变
     # 覆盖层；末级 slack 可带披露放松（整城一簇且天数不足时兜底）。
     from .c26_geo_cluster_day import add_c26_geo_cluster_day
 
     add_c26_geo_cluster_day(bundle, enriched, relax=flags.relax_geo_cluster)
+
+    from .c27_day_sequence import add_c27_day_sequence
+
+    add_c27_day_sequence(bundle, enriched)
     return bundle

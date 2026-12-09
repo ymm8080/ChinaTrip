@@ -196,6 +196,28 @@ def _apply_hint(bundle: "VarBundle", hint: "Solution") -> None:
             model.AddHint(lit, 1)
 
 
+def _freeze_cluster_dates(
+    bundle: "VarBundle", enriched: "EnrichedSnapshot", solver
+) -> None:
+    """R91：cluster 选日结束后冻结日期。
+
+    选日层=coverage/weather_days/day_hint。这些层接受当前解后，把带
+    geo_cluster 的观光候选逐日 presence 锁死；后续 preference/travel/
+    makespan/direction 只能做日内安排与餐厅绑定，不得换日。天气已经
+    在前层生效，不会经此函数进入日内方向。"""
+    from .c09_c16 import NON_SIGHT_CATEGORIES
+
+    for cand in enriched.snapshot.candidates:
+        if not getattr(cand, "geo_cluster", None):
+            continue
+        if (cand.category or "") in NON_SIGHT_CATEGORIES:
+            continue
+        for day in bundle.days:
+            lit = bundle.presence[(cand.cid, day)]
+            bundle.model.Add(lit == solver.Value(lit))
+    bundle.cluster_dates_frozen = True
+
+
 def solve(
     bundle: "VarBundle",
     enriched: "EnrichedSnapshot",
@@ -400,6 +422,13 @@ def solve(
             # FEASIBLE 也等式锁（与 OPTIMAL 同式）：锁死已找到的值，
             # 后续层在同值空间优化——与既有词典序行为一致，形状不漂移
             bundle.model.Add(tier.expression == best)
+        if (
+            index < len(tiers) - 1
+            and tiers[index + 1].name == "preference"
+            and not getattr(bundle, "cluster_dates_frozen", False)
+        ):
+            # R91：日期层（coverage/weather/day_hint）已收口；cluster 日期冻结。
+            _freeze_cluster_dates(bundle, enriched, solver)
 
     wall_ms = int((time.perf_counter() - started) * 1000)
     if solver is None:
@@ -546,7 +575,8 @@ def solve_snapshot(
         )
         if requested.status != "UNKNOWN":
             requested.disclosures = list(requested.disclosures) + [
-                "完整候选池搜索超时；本次由 CP-SAT 优先排入用户输入点，自动补点和普通餐厅候选未参与，指定餐厅保留。"
+                "完整候选池搜索超时；本次由 CP-SAT 优先排入用户输入点，"
+                "自动补点和普通餐厅候选未参与，指定餐厅保留。"
             ]
             requested.wall_ms = int((_time.perf_counter() - started) * 1000)
             return requested
