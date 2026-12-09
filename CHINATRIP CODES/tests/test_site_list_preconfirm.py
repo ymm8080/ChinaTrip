@@ -153,9 +153,7 @@ def test_preconfirm_wishlist_does_not_push_card_over_capacity():
     class _Items:
         def list_groups(self, *a, **k):
             return {
-                "wishlist": [
-                    {"name": f"心愿{i}", "city": "上海"} for i in range(1, 4)
-                ],
+                "wishlist": [{"name": f"心愿{i}", "city": "上海"} for i in range(1, 4)],
                 "scheduled": [],
             }
 

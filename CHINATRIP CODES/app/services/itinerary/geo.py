@@ -202,10 +202,13 @@ def cluster_tight(
             continue
         target: int | None = None
         for cid, leader in enumerate(clusters):
-            if haversine_km(
-                GeoPoint(lon=xy[0], lat=xy[1]),
-                GeoPoint(lon=leader[0], lat=leader[1]),
-            ) <= radius_km:
+            if (
+                haversine_km(
+                    GeoPoint(lon=xy[0], lat=xy[1]),
+                    GeoPoint(lon=leader[0], lat=leader[1]),
+                )
+                <= radius_km
+            ):
                 target = cid
                 break
         if target is None:

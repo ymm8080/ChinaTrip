@@ -105,7 +105,9 @@ def _apply_pin_ops(
         pins = [p for p in pins if p.cid != op.cid and p.rid != (cand.rid or "")]
         if op.kind == "retime":
             pins.append(
-                FixedPin(rid=cand.rid or "", day=op.day, start_min=op.start_min, cid=op.cid)
+                FixedPin(
+                    rid=cand.rid or "", day=op.day, start_min=op.start_min, cid=op.cid
+                )
             )
             continue
 

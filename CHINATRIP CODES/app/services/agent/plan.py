@@ -14705,6 +14705,7 @@ def _meal_card_back_to_default(
 #: （慕田峪/朱家角这类目的地日）；市区串门日（外滩→豫园）不换。
 _LUNCH_FIRST_MIN_KM = 15.0
 
+
 def _open_form_gate_exempt(item: VisitItem, window: PoiHours | None) -> bool:
     """开放形态 16:30 入场闸豁免（2026-12-09 二拍）。
 

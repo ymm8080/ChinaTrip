@@ -331,7 +331,5 @@ def build_model(
     # 覆盖层；末级 slack 可带披露放松（整城一簇且天数不足时兜底）。
     from .c26_geo_cluster_day import add_c26_geo_cluster_day
 
-    add_c26_geo_cluster_day(
-        bundle, enriched, relax=flags.relax_geo_cluster
-    )
+    add_c26_geo_cluster_day(bundle, enriched, relax=flags.relax_geo_cluster)
     return bundle

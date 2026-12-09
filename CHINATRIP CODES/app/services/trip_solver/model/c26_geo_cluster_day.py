@@ -67,7 +67,9 @@ def _required_cluster_days(members: list, enriched: "EnrichedSnapshot") -> int:
 
     # C-11：同一天最多一场 show；两个 MUST GO 演出不能硬塞进一个簇日。
     by_shows = sum(
-        1 for c in musts if (getattr(c, "best_visit_time", None) or "").lower() == "show"
+        1
+        for c in musts
+        if (getattr(c, "best_visit_time", None) or "").lower() == "show"
     )
     return max(1, by_count, by_duration, by_shows)
 

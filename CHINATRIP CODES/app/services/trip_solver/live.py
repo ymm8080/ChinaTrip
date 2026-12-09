@@ -37,7 +37,6 @@ from .types import (
     AccessProfile,
     CandidateItem,
     FactSnapshot,
-    FixedPin,
     RequestedItem,
     TripRequest,
 )

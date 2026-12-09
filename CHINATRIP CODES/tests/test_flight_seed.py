@@ -150,15 +150,9 @@ def test_seed_service_never_invents_flights(tmp_path):
 def test_build_without_key_prefers_seed(tmp_path):
     path = _write_seed(
         tmp_path,
-        {
-            "BJS|SIA": [
-                {"flight_no": "CA1203", "dep": "13:20", "arr": "15:25"}
-            ]
-        },
+        {"BJS|SIA": [{"flight_no": "CA1203", "dep": "13:20", "arr": "15:25"}]},
     )
-    svc = build_flight_service(
-        Settings(flight_api_key="", flight_seed_path=str(path))
-    )
+    svc = build_flight_service(Settings(flight_api_key="", flight_seed_path=str(path)))
     assert isinstance(svc, SeedFlightService)
     assert [o.flight_no for o in _search(svc)] == ["CA1203"]
 
@@ -177,11 +171,7 @@ def test_build_without_key_and_without_seed_is_mock(tmp_path):
 def test_live_failure_falls_back_to_seed(tmp_path):
     path = _write_seed(
         tmp_path,
-        {
-            "BJS|SIA": [
-                {"flight_no": "MU2116", "dep": "07:45", "arr": "09:55"}
-            ]
-        },
+        {"BJS|SIA": [{"flight_no": "MU2116", "dep": "07:45", "arr": "09:55"}]},
     )
     seed_svc = SeedFlightService(load_seed(path))
     svc = VariFlightFlightService(
@@ -195,11 +185,7 @@ def test_live_failure_falls_back_to_seed(tmp_path):
 def test_live_empty_result_falls_back_to_seed(tmp_path):
     path = _write_seed(
         tmp_path,
-        {
-            "BJS|SIA": [
-                {"flight_no": "HU7137", "dep": "18:10", "arr": "20:20"}
-            ]
-        },
+        {"BJS|SIA": [{"flight_no": "HU7137", "dep": "18:10", "arr": "20:20"}]},
     )
     seed_svc = SeedFlightService(load_seed(path))
     svc = VariFlightFlightService(

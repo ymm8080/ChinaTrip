@@ -62,14 +62,10 @@ def season_window(today: date) -> SeasonWindow:
     summer_start = last_sunday(y, 3)
     winter_start = last_sunday(y, 10)
     if today >= winter_start:
-        return SeasonWindow(
-            f"{y}-{y + 1} winter", winter_start, last_sunday(y + 1, 3)
-        )
+        return SeasonWindow(f"{y}-{y + 1} winter", winter_start, last_sunday(y + 1, 3))
     if today >= summer_start:
         return SeasonWindow(f"{y} summer", summer_start, winter_start)
-    return SeasonWindow(
-        f"{y - 1}-{y} winter", last_sunday(y - 1, 10), summer_start
-    )
+    return SeasonWindow(f"{y - 1}-{y} winter", last_sunday(y - 1, 10), summer_start)
 
 
 def next_refresh_date(today: date) -> date:

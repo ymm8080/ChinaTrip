@@ -18,7 +18,15 @@ from app.services.trip_solver.types import CandidateItem, FactSnapshot, TripRequ
 
 
 def _cand(
-    cid, name, lon, lat, *, city="西安", rid=None, geo_cluster=None, category="attraction"
+    cid,
+    name,
+    lon,
+    lat,
+    *,
+    city="西安",
+    rid=None,
+    geo_cluster=None,
+    category="attraction",
 ):
     return CandidateItem(
         cid=cid,
