@@ -141,11 +141,10 @@ def test_within_gate_kept():
     assert plan.days[0].items[0].start_time is not None
 
 
-def test_open_form_street_after_gate_kept():
-    # 2026-11-17 拍板：M50创意园/武康路类商业街 citywalk 无营业窗=
-    # 开放形态，晚闸豁免——16:58 开场照排不清时刻（与出站闸
-    # _evict_evening_gate_breachers 同口径）；全天窗（00:00-24:00）
-    # 的新天地同理。
+def test_open_form_after_gate_kept():
+    # 2026-12-09 二拍：开放形态（无窗城市街区 + 全天营业文本）豁免 16:30
+    # 入场闸——M50 类 citywalk 16:58 照排；新天地（00:00-24:00）17:10 也
+    # 不再清时刻，夜晚收尾交给 21:00 日终闸。
     plan = _plan(
         _item("m50", "M50创意园", "16:58", "19:28", dur=150, category="citywalk")
     )

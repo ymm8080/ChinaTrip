@@ -130,6 +130,7 @@ from app.services.itinerary.solver import (
     is_sessionless_show,
     is_show_banquet_item,
     show_session_starts,
+    sightseeing_day_end_cap,
     solve_plan,
     tight_cluster_split_violations,
 )
@@ -14704,6 +14705,20 @@ def _meal_card_back_to_default(
 #: （慕田峪/朱家角这类目的地日）；市区串门日（外滩→豫园）不换。
 _LUNCH_FIRST_MIN_KM = 15.0
 
+def _open_form_gate_exempt(item: VisitItem, window: PoiHours | None) -> bool:
+    """开放形态 16:30 入场闸豁免（2026-12-09 二拍）。
+
+    用户拍板：**全天营业文本（00:00-24:00 / 全天开放 / 24小时营业）可以
+    豁免 16:30 入场闸，但必须接受 21:00 观光日终闸**（
+    _evict_past_day_end_sights 与 solver.sightseeing_day_end_cap 负责收尾）。
+
+    因此本函数只回答「入场闸是否豁免」：无窗（开放形态未知，R39 合成盘
+    的 v9/v10 无 hours 加时件）与全天窗（含显式全天文本，_hours_from_visit
+    对 "24:00" 越界返回 None）都算开放形态、不拦开场。夜晚收尾不在这里
+    管——田子坊若被排到 21:00 之后，由日终闸清时刻/移出转想排。
+    """
+    return _hours_open_form(window)
+
 
 def _evict_evening_gate_breachers(plan: ItineraryPlan) -> list[str]:
     """白天晚闸出站闸（2026-11-17）：把开场晚于 generic_entry_cap 的
@@ -14713,10 +14728,10 @@ def _evict_evening_gate_breachers(plan: ItineraryPlan) -> list[str]:
     顺序兜底排时（求解器未收敛）与换序/顺延链不复检入场闸——上海案
     静安寺 16:15 即此漏出。口径全部复用 solver.generic_entry_cap：
     大点 15:30/其余 16:30 开场带（2026-11-17 拍板）；开放形态（无
-    营业窗/全天窗，M50创意园/武康路/新天地类）在本地 _hours_open_form
-    判定不拦；开场过闸才违规，时长自然跨闸合法；pinned+有时刻=铁律19
-    用户确认时刻同样不拦。餐卡/酒店卡不是观光件，跳过。幂等：移出件
-    落 unplaced 后无时刻，重跑不再命中。
+    营业窗/全天窗，M50创意园/武康路/新天地/田子坊类）在本地
+    _hours_open_form 判定不拦入场；开场过闸才违规，时长自然跨闸合法；
+    pinned+有时刻=铁律19 用户确认时刻同样不拦。餐卡/酒店卡不是观光件，
+    跳过。幂等：移出件落 unplaced 后无时刻，重跑不再命中。
 
     R91（2026-12-05 用户拍板，会话 it-fc76fdeb4b1c）：有闸的必去
     （景山公园 bvt=any）不再豁免——越闸改清时刻、留在行程内，由
@@ -14735,10 +14750,14 @@ def _evict_evening_gate_breachers(plan: ItineraryPlan) -> list[str]:
                 and (it.category or "") not in ("food", "hotel")
             ):
                 win = hours_by_poi.get(it.poi_id) or _hours_from_visit(it)
-                # 开放形态豁免（2026-11-17 拍板「M50/武康路类商业街
-                # citywalk 不是封闭景区没有开放时间，晚闸豁免」）在
-                # 删除层本地判定：无窗/全天窗不拦；排程内部带照旧。
-                cap = None if _hours_open_form(win) else generic_entry_cap(it, win)
+                # 开放形态豁免（2026-12-09 二拍）：无窗与全天营业文本
+                # （00:00-24:00/全天/24小时）都不拦 16:30 入场；夜晚收尾
+                # 由 21:00 日终闸 _evict_past_day_end_sights 负责。
+                cap = (
+                    None
+                    if _open_form_gate_exempt(it, win)
+                    else generic_entry_cap(it, win)
+                )
                 if (
                     cap is not None
                     and (it.start_time.hour * 60 + it.start_time.minute) > cap
@@ -14795,17 +14814,26 @@ def _evict_past_midnight_sights(plan: ItineraryPlan) -> list[str]:
     把光标推过 1440，_time_of 钳制把越界时刻统一钳成 23:59（北京中轴线
     23:59-23:59 实录，且被挪日链拽到前一天尾巴上）——观感垃圾条目。
     口径：观光件（非餐/住）start_time ≥23:00 或 end≤start（零长钳制
-    特征）→ 移出行程转 unplaced（reason=day_overflow）+ 披露。真实
-    夜间活动（夜游/演出）开始 ≤23:00 不受影响；幂等：移出件无时刻。
+    特征）→ 非必去移出行程转 unplaced（reason=day_overflow）+ 披露。
+    真实夜间活动（夜游/演出）开始 ≤23:00 不受影响；幂等：移出件无时刻。
 
     2026-12-06 it-5f87bf5a8859 Day7（M50创意园 00:13–01:53 实录）：溢出
     不止 23:59 一种——光标推过午夜后按 %24 回绕成 00:13，H5 反而把它排成
     当天**第一站**。当日另有白天卡时，开始 <04:00 的观光件同样是「当天
     窗口装不下」的溢出，与 23:00 假条目同口径移出转想排并披露；整天卡都
-    在 04:00 之前的异常日不触发（避免整批误清）。"""
+    在 04:00 之前的异常日不触发（避免整批误清）。
+
+    R91 口径（2026-12-09 二拍，用户令「把 R91 口径也套到越午夜闸」）：
+    **必去不清场**——与日终闸/入场闸一致，越午夜只清时刻、留在行程内，
+    由 _audit_must_coverage 的 rescue_entry_gated_musts 顶进白天窗；
+    营救不了才由 demote_untimed_musts 诚实落 unplaced。会话
+    it-5fb55be2345c Day7 的田子坊 22:43-00:13（必去）此前被本闸直接丢进
+    想去，用户要求先尝试救回白天。
+    """
     from app.services.itinerary.models import OVERNIGHT_CUTOFF_MINUTES
 
     evicted: list[tuple[int, VisitItem]] = []
+    stripped_musts: list[VisitItem] = []
     for day in plan.days:
         starts = [
             it.start_time.hour * 60 + it.start_time.minute
@@ -14827,8 +14855,13 @@ def _evict_past_midnight_sights(plan: ItineraryPlan) -> list[str]:
                     or e <= s
                     or (has_daytime and s < OVERNIGHT_CUTOFF_MINUTES)
                 ):
-                    evicted.append((day.day, it))
-                    continue
+                    if getattr(it, "must", False):
+                        it.start_time = None
+                        it.end_time = None
+                        stripped_musts.append(it)
+                    else:
+                        evicted.append((day.day, it))
+                        continue
             keep.append(it)
         day.items = keep
     notes = []
@@ -14850,6 +14883,80 @@ def _evict_past_midnight_sights(plan: ItineraryPlan) -> list[str]:
         notes.append(
             "第%d天「%s」被排到了深夜/越午夜（当天窗口装不下），"
             "已移出行程转想排——前一天的空档白天可手动加回" % (day_no, it.name)
+        )
+    for it in stripped_musts:
+        notes.append(
+            "「%s」被排到了深夜/越午夜（当天窗口装不下），必去留在行程内"
+            "待白天时段重排" % it.name
+        )
+    return notes
+
+
+def _evict_past_day_end_sights(plan: ItineraryPlan) -> list[str]:
+    """观光日终闸（2026-12-09 用户拍板）：日间观光不得排过 21:00 日终。
+
+    会话 it-5fb55be2345c Day7 实录：田子坊被排 22:43-00:13、外滩被排
+    00:43-02:05——入场闸只拦「几点开场」，不拦「几点收尾」，夜属性卡
+    （外滩 bvt=evening）又整类豁免入场闸，于是夜景点被顺延到半夜。
+    本闸按 sightseeing_day_end_cap（solver 同源）收口：观光件 start≥21:00
+    或 start+时长>21:00 即越闸。餐/住/交通/转场/演出/夜游/用户钉住时刻
+    不属于日间观光，不拦（夜游班次、晚场演出仍可跨 21:00）。
+
+    R91 同口径（2026-12-05 用户拍板）：必去越闸不清场——先清时刻、留在
+    行程内，由 _audit_must_coverage 的 rescue_entry_gated_musts 顶进白天
+    窗；营救不了再由 demote_untimed_musts 诚实落 unplaced。非必去卡直接
+    移出转想排（reason=day_overflow）并披露。幂等：清时刻/移出后不再命中。
+
+    与 _evict_past_midnight_sights 分工：后者治越午夜（00:xx 回绕/
+    23:59 钳制），本闸治 21:00-23:59 之间仍落在「当天内」的晚场观光。
+    """
+    evicted: list[tuple[int, VisitItem]] = []
+    stripped_musts: list[VisitItem] = []
+    for day in plan.days:
+        keep = []
+        for it in day.items:
+            cap = (
+                sightseeing_day_end_cap(it)
+                if isinstance(it, VisitItem) and it.start_time is not None
+                else None
+            )
+            if cap is not None:
+                start = it.start_time.hour * 60 + it.start_time.minute
+                end = _item_end_minutes(it)
+                if start >= cap or (end is not None and end > cap):
+                    if getattr(it, "must", False):
+                        it.start_time = None
+                        it.end_time = None
+                        stripped_musts.append(it)
+                    else:
+                        evicted.append((day.day, it))
+                        continue
+            keep.append(it)
+        day.items = keep
+    notes = []
+    for day_no, it in evicted:
+        plan.unplaced = list(plan.unplaced or []) + [
+            UnplacedCandidate(
+                name=it.name,
+                name_en=getattr(it, "name_en", None),
+                poi_id=it.poi_id,
+                category=it.category,
+                duration_minutes=it.duration_minutes,
+                location=it.location,
+                city=it.city,
+                day_hint=day_no,
+                reason="day_overflow",
+                best_visit_time=getattr(it, "best_visit_time", None),
+            )
+        ]
+        notes.append(
+            "第%d天「%s」排到了 21:00 日终之后，已移出行程转想排——"
+            "可改约白天时段或指定其他天" % (day_no, it.name)
+        )
+    for it in stripped_musts:
+        notes.append(
+            "「%s」超出 21:00 日终（日间观光收尾闸），必去留在行程内待白天"
+            "时段重排" % it.name
         )
     return notes
 
@@ -20748,11 +20855,10 @@ def enforce_entry_gate(plan: ItineraryPlan) -> list[str]:
             if not isinstance(it, VisitItem) or it.start_time is None:
                 continue
             win = hours_by_poi.get(it.poi_id) or _hours_from_visit(it)
-            if _hours_open_form(win):
-                # 开放形态豁免（2026-11-17 拍板「M50/武康路类商业街
-                # citywalk 不是封闭景区没有开放时间，晚闸豁免」）——
-                # 无窗/全天窗的开放街区不清时刻，与出站闸
-                # _evict_evening_gate_breachers 同口径。
+            if _open_form_gate_exempt(it, win):
+                # 开放形态豁免（2026-12-09 二拍）：无窗与全天营业文本
+                # （00:00-24:00/全天/24小时）不清时刻；夜晚收尾由 21:00
+                # 日终闸 _evict_past_day_end_sights 负责。
                 continue
             cap = generic_entry_cap(it, win)
             if cap is None:
@@ -24826,6 +24932,13 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 annotate_legs(session.plan)
                 session.plan.assumptions.extend(overflow_notes)
                 session.assumptions.extend(overflow_notes)
+            # 观光日终闸（2026-12-09）：21:00-23:59 之间仍落在当天内的
+            # 晚场观光同样收口——必去清时刻待营救，非必去移出转想排。
+            day_end_notes = _evict_past_day_end_sights(session.plan)
+            if day_end_notes:
+                annotate_legs(session.plan)
+                session.plan.assumptions.extend(day_end_notes)
+                session.assumptions.extend(day_end_notes)
             # 清出来立即重补（2026-11-22）：被推过午夜撤下的天（Day2 全空
             # 实录）在 fill 已跑完、短路口不再进——带 reopen 越过短路口
             # 重开一次，空档由 unplaced/库件回填（探针裁决，装不下留想去）。
@@ -33147,6 +33260,9 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         # 日把光标推过 1440、_time_of 钳成 23:59 假条目（北京中轴线实录）
         # ——交付边界最后一道扫掉，转想排+披露。
         plan.assumptions.extend(_evict_past_midnight_sights(plan))
+        # 观光日终闸（2026-12-09）：日间观光 21:00 前收尾；与越午夜闸
+        # 相邻跑，交付边界最后一道。
+        plan.assumptions.extend(_evict_past_day_end_sights(plan))
         plan.assumptions = _dedupe_assumptions(plan.assumptions)
         annotate_legs(plan)
         if self._leg_cache:
@@ -35344,6 +35460,17 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                 if note not in session.assumptions:
                     session.assumptions.append(note)
             evicted.extend(overflow)
+        # 观光日终闸（2026-12-09）：21:00-23:59 的晚场观光收口——必去
+        # 清时刻交 audit 营救，非必去移出转想排。与越午夜闸相邻跑。
+        day_end = _evict_past_day_end_sights(session.plan)
+        if day_end:
+            annotate_legs(session.plan)
+            for note in day_end:
+                if note not in session.plan.assumptions:
+                    session.plan.assumptions.append(note)
+                if note not in session.assumptions:
+                    session.assumptions.append(note)
+            evicted.extend(day_end)
         # 降级灰卡撤下（2026-11-22 尾城日案）：排不进时刻的自动观光件不能
         # 只靠下发层剔除——撤下、留痕、同天按市区圈重开补点。这不是「往
         # 行程里加卡」而是「修被灰卡占掉的空档」，所以 `reopen_days` 会越过
@@ -39397,6 +39524,9 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         # 越午夜假条目清闸（2026-11-22 起始城停留案）：兜底/legacy 交付
         # 分支同样要扫——补点/顺延链推过午夜的 23:59 假条目，转想排+披露。
         plan.assumptions.extend(_evict_past_midnight_sights(plan))
+        # 观光日终闸（2026-12-09）：兜底/legacy 分支同样要收口——顺延链
+        # 把观光推到 21:00 之后的，移出/清时刻并披露。
+        plan.assumptions.extend(_evict_past_day_end_sights(plan))
         # 行程单模糊去重收口（2026-10-28）：三条交付分支（干净落定/
         # 保底原样/半成品）统一过闸——2026-10-24 版只挂在「无硬校验错误」
         # 分支，编辑失败回合会跳过合并，历史脏对子继续露出。

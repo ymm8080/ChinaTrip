@@ -67,9 +67,9 @@ def test_parse_first_window_allday_statement_r36():
 
 
 def test_entry_cap_nanluoguxiang_vs_qianmen_r36():
-    """R36：同构行（attraction / 全年全天开放 / 90min）必须同口径——
-    南锣鼓巷不再是 big-site 960，与前门大街同为 open-form 豁免。
-    另兜无 hours 数据的胡同行（street_like 补「巷/胡同」）。"""
+    """R36→2026-12-09 二拍：全天声明解析为 (0,1440)，作为开放形态豁免
+    16:30 入场闸（南锣鼓巷/前门大街照排，夜晚收尾归 21:00 日终闸）；
+    无 hours 的胡同行（五道营胡同）仍由街区语义兜住。"""
 
     def cap(**kw):
         return entry_cap_minutes(**kw)
@@ -119,6 +119,49 @@ def test_open_form_semantics():
     assert is_open_form((210, 1230)) is False  # 03:30-20:30, close < 22:00
     assert is_open_form((390, 1320)) is False  # 06:30 open > 06:00
     assert is_open_form((360, 1320)) is True  # 06:00-22:00 boundary
+
+
+def test_entry_cap_allday_text_exempt():
+    """2026-12-09 二拍：全天营业文本豁免 16:30 入场闸（夜晚收尾归
+    21:00 日终闸）——田子坊/798 不再吃大点/普通晚闸。"""
+
+    def cap(**kw):
+        return entry_cap_minutes(**kw)
+
+    assert cap(
+        name="田子坊",
+        category="ancient_town",
+        best_visit_time="any",
+        opening_hours_text="周一至周日 00:00-24:00具体营业状态以当天开放情况为准",
+        duration_min=90,
+        tier=None,
+    ) == (None, "open-form")
+    assert cap(
+        name="798艺术区",
+        category="attraction",
+        best_visit_time="any",
+        opening_hours_text="全天开放",
+        duration_min=150,
+        tier=None,
+    ) == (None, "open-form")
+    # 街区语义全天窗（武康路-安福路街区）照旧豁免。
+    assert cap(
+        name="武康路-安福路街区",
+        category="historic",
+        best_visit_time="any",
+        opening_hours_text="周一至周日 00:00-24:00",
+        duration_min=90,
+        tier=8,
+    ) == (None, "open-form")
+    # P2-B3 不动：无 hours 文本的非街区行仍吃普通晚闸。
+    assert cap(
+        name="老舍茶馆",
+        category="tea_experience",
+        best_visit_time="any",
+        opening_hours_text=None,
+        duration_min=60,
+        tier=None,
+    ) == (990, "generic")
 
 
 def test_entry_cap_g01_values():
@@ -305,13 +348,23 @@ def test_cluster_weather_follows_anchor_but_hard_gate_stays_per_site():
     c3 = next(c for c in snapshot.candidates if c.cid == "c3")
     c4 = next(c for c in snapshot.candidates if c.cid == "c4")
     outdoor = replace(
-        c3, geo_cluster="北京#0", poi_id="ct_北京_8",
-        rain_ok="no", indoor="no", site_rank=40, quality=70,
+        c3,
+        geo_cluster="北京#0",
+        poi_id="ct_北京_8",
+        rain_ok="no",
+        indoor="no",
+        site_rank=40,
+        quality=70,
         suggested_duration_min=180,
     )
     indoor_low = replace(
-        c4, geo_cluster="北京#0", poi_id="ct_北京_8",
-        rain_ok="yes", indoor="yes", site_rank=40, quality=90,
+        c4,
+        geo_cluster="北京#0",
+        poi_id="ct_北京_8",
+        rain_ok="yes",
+        indoor="yes",
+        site_rank=40,
+        quality=90,
         suggested_duration_min=60,
     )
     day = "2026-11-25"
@@ -342,9 +395,7 @@ def test_cluster_weather_follows_anchor_but_hard_gate_stays_per_site():
     # 低分串号点不得压过高分普通点当代表。
     serial = replace(outdoor, site_rank=20, quality=10, suggested_duration_min=300)
     plain = replace(indoor_low, site_rank=40, quality=80, suggested_duration_min=60)
-    out3 = weather_conditions(
-        (("ct_北京_8", day, "moderate rain"),), [serial, plain]
-    )
+    out3 = weather_conditions((("ct_北京_8", day, "moderate rain"),), [serial, plain])
     assert out3.get(("c3", day), {}).get("penalty", 0) == 0
 
 

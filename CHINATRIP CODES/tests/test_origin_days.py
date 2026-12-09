@@ -120,3 +120,51 @@ def test_evict_past_midnight_sights():
     assert len(notes) == 2
     # 幂等
     assert _evict_past_midnight_sights(plan) == []
+
+
+def test_evict_past_midnight_sights_must_stripped_not_evicted():
+    """R91（2026-12-09 二拍）：越午夜闸对必去只清时刻、留在行程内，
+    交给 audit 营救；营救不了才落 unplaced。"""
+    from datetime import date, time
+
+    from app.services.agent.plan import _evict_past_midnight_sights
+    from app.services.itinerary.models import DayPlan, ItineraryPlan, VisitItem
+
+    def _v(item_id, name, start, end, *, must=False, cat="historic"):
+        return VisitItem(
+            item_id=item_id,
+            name=name,
+            city="上海",
+            day=2,
+            category=cat,
+            duration_minutes=90,
+            start_time=start,
+            end_time=end,
+            must=must,
+        )
+
+    plan = ItineraryPlan(
+        itinerary_id="t",
+        cities=["上海"],
+        days=[
+            DayPlan(
+                day=2,
+                base_city="上海",
+                date=date(2026, 12, 9),
+                items=[
+                    _v("d", "上午卡", time(10, 0), time(11, 30)),
+                    # 田子坊 22:43-00:13 回绕（会话 it-5fb55be2345c Day7 实录）
+                    _v("tzf", "田子坊", time(22, 43), time(0, 13), must=True),
+                ],
+            )
+        ],
+    )
+    notes = _evict_past_midnight_sights(plan)
+    kept = plan.days[0].items
+    assert [i.name for i in kept] == ["上午卡", "田子坊"]
+    tzf = kept[1]
+    assert tzf.start_time is None and tzf.end_time is None
+    assert plan.unplaced == []  # 必去不直接丢进想去
+    assert notes and "田子坊" in notes[0] and "必去" in notes[0]
+    # 幂等：清时刻后不再命中
+    assert _evict_past_midnight_sights(plan) == []

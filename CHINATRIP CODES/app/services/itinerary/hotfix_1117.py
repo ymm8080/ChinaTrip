@@ -528,7 +528,10 @@ def rescue_entry_gated_musts(
     不与邻卡重叠）。营救不了的（无填充可让/窗放不下）保持无时刻，由
     evict_fillers_when_must_unseated 清场兜底。幂等：有时刻的必去不再触发。
     """
-    from app.services.itinerary.solver import generic_entry_cap
+    from app.services.itinerary.solver import (
+        generic_entry_cap,
+        sightseeing_day_end_cap,
+    )
 
     names = {str(n or "").strip() for n in (must_names or [])}
     # R91（2026-12-05，会话 it-fc76fdeb4b1c）：出站闸现在对所有有闸必去
@@ -566,6 +569,9 @@ def rescue_entry_gated_musts(
         for must in stripped:
             dur = int(must.duration_minutes or 120)
             cap = generic_entry_cap(must, None)
+            # 观光日终闸（2026-12-09）：营救同样不得把日间观光顶过 21:00
+            # ——否则入场闸剥掉的外滩类夜属性必去会被塞回晚场填充窗。
+            day_end = sightseeing_day_end_cap(must)
             placed = False
             for fill in fills:
                 if fill in day.items and not _is_filler(fill):
@@ -583,6 +589,8 @@ def rescue_entry_gated_musts(
                         prev_end = ve
                 start = max(fs, prev_end + 30)
                 if cap is not None and start > cap:
+                    continue
+                if day_end is not None and start + dur > day_end:
                     continue
                 # 后一卡开场 = 最晚须收
                 next_start = 24 * 60

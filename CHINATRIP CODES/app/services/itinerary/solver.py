@@ -781,6 +781,35 @@ def generic_entry_cap(item: VisitItem, window: PoiHours | None) -> int | None:
     return _GENERIC_ENTRY_CAP_MINUTES
 
 
+#: 日终闸不拦的非日间观光件类别（餐/住/交通/转场/演出）。真正进出城/
+#: 班次的 TransferItem 不在 VisitItem 面，这里列 transport/transfer 只为
+#: 兜底旧数据把交通占位写成 VisitItem 的情况。
+_DAY_END_EXEMPT_CATEGORIES = frozenset(
+    {"food", "hotel", "transport", "transfer", "entertainment"}
+)
+
+
+def sightseeing_day_end_cap(item: VisitItem) -> int | None:
+    """观光件日终上限（2026-12-09 用户拍板）：日间观光须在 21:00 前收尾；
+    None = 不受日终闸。
+
+    与入场闸（generic_entry_cap）互补：入场闸管「几点前必须开场」，日终
+    闸管「几点前必须结束」。夜属性（bvt=evening/sunset）**不豁免**——
+    外滩这类夜景卡同样 21:00 收口（用户点名：可以排晚一点，但不能排过
+    21:00 日终）。餐/住/交通/转场/演出、夜游班次、用户钉住时刻（铁律 19）
+    不属于日间观光，返回 None 不拦。
+    """
+    if item.pinned and item.start_time is not None:
+        return None
+    if (item.category or "") in _DAY_END_EXEMPT_CATEGORIES:
+        return None
+    if (item.best_visit_time or "") == "show":
+        return None
+    if is_night_cruise_item(item):
+        return None
+    return DAY_END_MINUTES
+
+
 def _after_transfer_buffer(transfer: TransferItem, visit: VisitItem) -> int:
     """落地侧缓冲（2026-11-01 用户拍板「落地→酒店→到店 1 小时后出发；
     无酒店首停 ≥ 落地 2.5 小时」）：火车/飞机的到达侧，非餐/非酒店条目

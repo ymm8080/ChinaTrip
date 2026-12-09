@@ -1440,6 +1440,15 @@ async def get_plan_session(
         logger.warning("plan/session %s past-midnight evict: %s", session_id, note)
         if note not in (session.plan.assumptions or []):
             session.plan.assumptions.append(note)
+    # 观光日终读闸（2026-12-09）：旧会话/引擎盘把日间观光排到 21:00 之后
+    # （田子坊 22:43 / 外滩 00:43 实录）——打开即与入场闸同源收口。必去
+    # 清时刻由下方 _audit_must_coverage 的 rescue 顶进白天窗。
+    from app.services.agent.plan import _evict_past_day_end_sights
+
+    for note in _evict_past_day_end_sights(session.plan):
+        logger.warning("plan/session %s day-end evict: %s", session_id, note)
+        if note not in (session.plan.assumptions or []):
+            session.plan.assumptions.append(note)
     # 雨日调换读闸（2026-11-11 拍板「天气真值每日漂移，打开行程自动更
     # 新天气，同时根据雨天走调换逻辑」）：现查天气库——雨日不耐雨组合
     # 与干日耐雨组合对调，钉/场次/餐酒店不动；双语披露进 assumptions。
@@ -3751,12 +3760,41 @@ def _r87_close_out(session) -> list[str]:
             note,
         )
         notes.append(note)
+    # 观光出站三闸（2026-12-09）：收口阶段补的 enforce/heal 可能把观光卡
+    # 顺延过入场闸或 21:00 日终，而此处此前完全不复检——库里与交付体都
+    # 停在闸前（会话 it-5fb55be2345c Day7 田子坊 22:43-00:13、外滩
+    # 00:43-02:05 实录）。三闸与读闸同源、幂等：
+    #   1) 越午夜清闸：00:xx 回绕 / 23:59 钳制假条目直接移出；
+    #   2) 入场闸：16:30/15:30 后开场的日间观光，必去清时刻交 audit 营救；
+    #   3) 日终闸：21:00 后仍在当天内的晚场观光，同理收口。
+    from app.services.agent.plan import (
+        _evict_past_day_end_sights,
+        _evict_past_midnight_sights,
+        enforce_entry_gate,
+    )
+
+    for gate in (
+        _evict_past_midnight_sights,
+        enforce_entry_gate,
+        _evict_past_day_end_sights,
+    ):
+        for note in gate(session.plan):
+            logger.warning(
+                "plan/session %s sight gate (%s): %s",
+                session.session_id,
+                gate.__name__,
+                note,
+            )
+            notes.append(note)
     if notes:
         assumptions = list(getattr(session.plan, "assumptions", None) or [])
         for note in notes:
             if note not in assumptions:
                 assumptions.append(note)
         session.plan.assumptions = assumptions
+    # 闸后必去营救/披露：清掉时刻的必去必须顶回白天窗，营救不了才诚实
+    # 落 unplaced——保存路径也要跑到，否则落库的盘面会留下无时刻必去。
+    _audit_must_coverage(session)
     return notes
 
 
@@ -4135,6 +4173,9 @@ def _plan_turn_body(
         # 返回体都还是 16:30 贴排，日志却有 travel-gap enforce）。幂等。
         if _r87_guard:
             _r87_close_out(session)
+            # 收口三闸可能清掉必去时刻——audit 必须在其后重跑，才能把
+            # 必去顶回白天窗或诚实落 unplaced（2026-12-09）。
+            _audit_must_coverage(session)
         # 2026-11-13 快路径：备选 chip 装配是整池扫描（18 件 ~4.5s），
         # 加心愿回合先跳过——卡片本体完整，备选在下次普通回合/打开行程补回。
         _resp_plan = (

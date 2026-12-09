@@ -7,7 +7,10 @@ from __future__ import annotations
 
 from datetime import time
 
-from app.services.agent.plan import _evict_evening_gate_breachers
+from app.services.agent.plan import (
+    _evict_evening_gate_breachers,
+    _evict_past_day_end_sights,
+)
 from app.services.itinerary.models import (
     DayPlan,
     GeoPoint,
@@ -48,8 +51,8 @@ def test_open_form_no_hours_kept_m50_case():
     assert plan.days[0].items[0].name == "M50创意园"
 
 
-def test_open_form_allday_hours_kept_xintiandi_case():
-    """新天地/田子坊类 00:00-24:00 全天窗 → 不设限，不吃晚闸。"""
+def test_open_form_allday_street_kept():
+    """全天窗 + 街区语义（category=citywalk）→ 仍属开放形态，不吃晚闸。"""
     plan = _plan(
         [
             _v(
@@ -57,12 +60,39 @@ def test_open_form_allday_hours_kept_xintiandi_case():
                 "新天地",
                 time(16, 58),
                 time(19, 28),
-                cat="attraction",
+                cat="citywalk",
                 opening_hours="周一至周日 00:00-24:00",
             )
         ]
     )
     assert _evict_evening_gate_breachers(plan) == []
+
+
+def test_open_form_allday_text_exempt_entry_but_day_end_gates():
+    """2026-12-09 二拍：全天营业文本豁免 16:30 入场闸，但必须接受 21:00
+    日终闸——田子坊（ancient_town，00:00-24:00）22:43 不再被入场闸清退，
+    改由日终闸移出转想排。"""
+    plan = _plan(
+        [
+            _v(
+                "tzf",
+                "田子坊",
+                time(22, 43),
+                time(23, 59),
+                cat="ancient_town",
+                poi_id="tzf",
+                opening_hours="周一至周日 00:00-24:00具体营业状态以当天开放情况为准",
+            )
+        ]
+    )
+    # 入场闸放行（全天营业文本豁免 16:30）。
+    assert _evict_evening_gate_breachers(plan) == []
+    assert [i.name for i in plan.days[0].items] == ["田子坊"]
+    # 日终闸收口（21:00 后不得有日间观光）。
+    notes = _evict_past_day_end_sights(plan)
+    assert notes and "田子坊" in notes[0] and "21:00" in notes[0]
+    assert plan.days[0].items == []
+    assert plan.unplaced and plan.unplaced[0].reason == "day_overflow"
 
 
 def test_enclosed_big_site_past_band_evicted_jingan_case():
