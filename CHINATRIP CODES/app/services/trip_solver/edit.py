@@ -1,16 +1,16 @@
 """F-50 edit re-solve + F-51 pin provenance (P4).
 
-Edit vocabulary (``DiffOp``): ``move`` (cid → day), ``retime``/``pin``
-(cid, day, start → a USER pin: immovable, iron rule 19, cap-exempt),
+Edit vocabulary (``DiffOp``): ``move`` (cid → day), ``retime`` (explicit
+fixed day/time), ``pin`` (protect from deletion; day/time remain movable),
 ``duration`` (cid → minutes, clamped into its tier), ``delete`` (fill →
 absent; must → removed from the request, no unplaced obligation).
 
 Semantics:
-- user edits are FACTS: retime/pin become first-class C-04 pins on the
-  request (cap exemption + horizon rules apply); everything else re-solves
-  freely with the previous solution as hint (F-24) — deterministic (F-41);
-- F-51 provenance: ``EditOutcome.user_pins`` records every user pin this
-  edit created (``source: "user"``); the solver itself never moves one;
+- user edits are FACTS: retime creates a C-04 fixed placement; pin only adds
+  a must-coverage obligation; everything re-solves with the previous solution
+  as hint (F-24) — deterministic (F-41);
+- F-51 provenance: ``EditOutcome.user_pins`` records pin/retime provenance;
+  explicit retime stays fixed, while protect-only PIN may change day/time;
 - M12/Q7 envelope: ≤ 800 ms with hint. On overrun the CURRENT plan is kept
   and a bilingual 「重排中，稍后自动更新」 disclosure is returned instead —
   interactions never block on the solver.
@@ -83,26 +83,48 @@ def _apply_days_op(
 def _apply_pin_ops(
     snapshot: FactSnapshot, ops: list[DiffOp]
 ) -> tuple[FactSnapshot, list[DiffOp]]:
-    """retime/pin → first-class C-04 pins on the request (cap-exempt, iron
-    rule 19). Returns the patched snapshot + the remaining ops."""
-    pins = list(snapshot.request.pins)
+    """retime 固定日/时刻；PIN 只保证保留，不固定日/时刻。
+
+    PIN 会升格为 must（fill 也获得 rid），由覆盖约束保证不删除。明确的
+    retime 才创建 C-04 FixedPin。返回修补后的快照和其余操作。
+    """
+    from .types import RequestedItem
+
+    request = snapshot.request
+    candidates = list(snapshot.candidates)
+    pins = list(request.pins)
     remaining: list[DiffOp] = []
     for op in ops:
         if op.kind not in ("retime", "pin") or op.day is None or op.start_min is None:
             remaining.append(op)
             continue
-        cand = next((c for c in snapshot.candidates if c.cid == op.cid), None)
+        cand = next((c for c in candidates if c.cid == op.cid), None)
         if cand is None:
             remaining.append(op)  # unknown cid: surface downstream honestly
             continue
         pins = [p for p in pins if p.cid != op.cid and p.rid != (cand.rid or "")]
-        pins.append(
-            FixedPin(rid=cand.rid or "", day=op.day, start_min=op.start_min, cid=op.cid)
-        )
-    if pins != list(snapshot.request.pins):
-        snapshot = replace(
-            snapshot, request=replace(snapshot.request, pins=tuple(pins))
-        )
+        if op.kind == "retime":
+            pins.append(
+                FixedPin(rid=cand.rid or "", day=op.day, start_min=op.start_min, cid=op.cid)
+            )
+            continue
+
+        rid = cand.rid or "pin-%s" % cand.cid
+        if not cand.rid:
+            cand = replace(cand, kind="requested", rid=rid)
+            candidates = [cand if c.cid == op.cid else c for c in candidates]
+        if not any(r.rid == rid for r in request.musts):
+            request = replace(
+                request,
+                musts=tuple(request.musts)
+                + (RequestedItem(rid=rid, name=cand.name, kind="must"),),
+                wishes=tuple(w for w in request.wishes if w.rid != rid),
+            )
+    snapshot = replace(
+        snapshot,
+        request=replace(request, pins=tuple(pins)),
+        candidates=tuple(candidates),
+    )
     return snapshot, remaining
 
 

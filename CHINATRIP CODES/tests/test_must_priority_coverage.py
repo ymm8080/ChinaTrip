@@ -197,10 +197,8 @@ def test_high_tier_last_in_list_beats_low_tier_first_under_capacity():
     assert "r1" in unplaced, sol.unplaced
 
 
-def test_r88_wish_with_remote_access_stays_at_floor():
-    """2026-12-06 it-3adf41ed279c：带接驳/remote 档案的「想去」wish（八达岭）
-    旧实现经**全局** others_top+1 抬权到 32769，与慕田峪 must **同权** → 求
-    解器任选其一，实盘把用户必去慕田峪长城换掉。wish 永不进优先梯（地板 1）。"""
+def test_remote_does_not_change_priority_and_wish_stays_at_floor():
+    """remote 不是优先级：同名录档仍按 quality 排序，wish 保持地板 1。"""
     musts = [_req("r1", "慕田峪长城"), _req("r2", "故宫博物院")]
     cands = [
         CandidateItem(
@@ -237,18 +235,16 @@ def test_r88_wish_with_remote_access_stays_at_floor():
         musts=tuple(musts),
         wishes=(RequestedItem(rid="hw1", name="八达岭长城", kind="wish"),),
     )
-    w = must_coverage_weights(request, cands, remote_rids={"r1", "hw1"})
+    w = must_coverage_weights(request, cands)
     # 想去 wish（八达岭）未进梯 → 地板 1，且不能顶替用户 must
     assert w["hw1"] == 1
-    # 慕田峪（远郊必去）在本城梯内升到梯首 → 严格超递增
-    _super_increasing(w, ["r1", "r2"])
-    assert w["r1"] > w["r2"]
+    # 两点同为 rank0：故宫 quality=79 高于远郊慕田峪的 78，remote 不得置顶。
+    _super_increasing(w, ["r2", "r1"])
+    assert w["r2"] > w["r1"]
 
 
-def test_r88_remote_must_stays_in_own_city_ladder():
-    """2026-12-06 it-3adf41ed279c：远郊必去只在其**本城**梯内升至梯首，
-    跨城不抬权。北京远郊 must 不得压过整个上海必去梯（旧全局 others_top+1
-    把跨城抬权炸穿了城内超递增）。"""
+def test_remote_must_uses_normal_priority_in_own_city_ladder():
+    """远郊只影响独立日/早出发；覆盖权重仍按各城自己的优先级梯计算。"""
     musts = [
         _req("r1", "慕田峪长城"),
         _req("r4", "北京尾"),
@@ -278,6 +274,19 @@ def test_r88_remote_must_stays_in_own_city_ladder():
     # 北京本城 3 位 → 最高位 = 2^2 = 4；上海本城 2 位 → 最高位 = 2^1 = 2。
     # 旧全局抬权会让 r1 超过全部（同级膨胀），本城口径必须收回各自的梯子。
     assert w["r1"] == 4 and w["r2"] == 2
-    # 北京：remote 梯首（4）严格高于其下两点之和（1+1）；上海：2 高于 1。
+    # 北京：rank0 自然居首（4），严格高于其下两点之和（1+1）；上海：2 高于 1。
     assert w["r1"] > w["r4"] + w["r5"]
     assert w["r2"] > w["r3"]
+
+
+def test_serial_component_rank_20_is_normal_tier():
+    """串号子项 rank20 与普通 rank40 同档，由 quality 决定保留顺序。"""
+    musts = [_req("serial", "串号子项"), _req("plain", "普通高分点")]
+    cands = [
+        _cand("cs", "串号子项", rid="serial", site_rank=20, quality=10),
+        _cand("cp", "普通高分点", rid="plain", site_rank=40, quality=80),
+    ]
+    w = must_coverage_weights(
+        _snap(musts, cands, days=1, cities=["北京"]).request, cands
+    )
+    assert w["plain"] > w["serial"]

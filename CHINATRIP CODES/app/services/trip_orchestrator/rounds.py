@@ -121,7 +121,7 @@ _SITE_LIST_SYSTEM_ID_PREFIXES = (
 _SITE_LIST_MAX_ALTS = 12  # 每城「未纳入」备选上限
 _SITE_LIST_ALT_POOL = 40  # 取引擎候选池同源的头部若干行
 # 每城每天能排的景点上限：与 cp-sat 模型同口径（model/c09_c16.py
-# SIGHT_CAP_PER_DAY=4）。清单卡用它算「本城还能排几个」，超选按它扣减并
+# SIGHT_CAP_PER_DAY=4（2026-12-06 系統恢復每日上限，避免初選過多）。清單卡用它算「本城还能排几个」，超选按它扣减并
 # 明确告诉用户扣了哪些（2026-12-03 用户令「超出安排容量要回应扣减」）。
 _SITE_CAP_PER_DAY = 4
 # 清单轮打字回答的保守读法：「去掉 X」只取消点到的、「加上 X」只加入点到的。
@@ -454,6 +454,33 @@ class RoundsMixin:
                 _canonical_city(session.site_cities.get(name) or ""), []
             ).append(name)
         session.pending_site_wishes = self._site_list_wishes(session, groups_like)
+        # 2026-12-06（上海 3 天卡面出 15 个）：默认勾选的心愿点也要占同一份
+        # 容量。预选 12 + 心愿 3 = 15 > 12，必须按「心愿 > 候选池」把预选
+        # 压回本城容量，让位的点仍留在「未纳入」备选里，不静默丢。
+        cap = self._site_capacity_by_city(session)
+        pending_by_city: dict[str, list[str]] = {}
+        for name in pending:
+            key = _canonical_city(session.site_cities.get(name) or "")
+            pending_by_city.setdefault(key, []).append(name)
+        rebuilt: list[str] = []
+        for key, city_pending in pending_by_city.items():
+            limit = max(cap.get(key, _SITE_CAP_PER_DAY), 0)
+            wishes = list(dict.fromkeys(session.pending_site_wishes.get(key) or []))
+            wish_keep = wishes[:limit]
+            city_keep = list(dict.fromkeys([*wish_keep, *city_pending]))[:limit]
+            overflow = [
+                n for n in [*city_pending, *wishes[limit:]] if n not in city_keep
+            ]
+            rebuilt.extend(city_keep)
+            session.pending_site_wishes[key] = wish_keep
+            if overflow:
+                existing = session.pending_site_alts.get(key) or []
+                # 让位点优先于原备选入列——它们本来是预选点，不能被
+                # 后排的候选池名字挤出「未纳入」，否则就是静默丢弃。
+                session.pending_site_alts[key] = list(
+                    dict.fromkeys([*overflow, *existing])
+                )[:_SITE_LIST_MAX_ALTS]
+        session.pending_sites = rebuilt
         for mapping in (session.pending_site_wishes, session.pending_site_alts):
             for city, names in mapping.items():
                 for name in names:
@@ -671,8 +698,12 @@ class RoundsMixin:
 
     @staticmethod
     def _site_capacity_by_city(session: PlanSession) -> dict[str, int]:
-        """每城本次能排的景点位数：城基准天数 × SIGHT_CAP_PER_DAY（与 cp-sat
-        同口径）。清单卡用它给出「还能加几个」，超选时按它扣减并披露。"""
+        """每城本次能排的景点位数：该城活动天数 × 4（与 cp-sat 同口径）。
+
+        有盘逐日数；无盘（生成前候选卡）用 _city_day_ranges 按 city_days /
+        出发城 / 闭合尾城算真实活动窗——不能拿总天数直接除以城市数，否则
+        「北京→西安→上海 9 天、上海 3 天」这类行程会把上海算错容量。
+        """
         cap: dict[str, int] = {}
         plan = session.plan
         if plan is not None:
@@ -682,13 +713,46 @@ class RoundsMixin:
                     continue
                 cap[key] = cap.get(key, 0) + _SITE_CAP_PER_DAY
         if not cap:
-            # 无盘（理论不达）：按总天数均摊给每城，宁可宽一点也不误扣。
-            keys = [_canonical_city(c) for c in (session.cities or []) if c]
-            keys = [k for k in keys if k]
-            if keys:
-                per = max(1, (session.days or 1) * _SITE_CAP_PER_DAY // len(keys))
-                cap = {k: per for k in keys}
+            from app.services.agent.plan import _city_day_ranges
+
+            ranges = _city_day_ranges(
+                list(session.cities or []),
+                session.days or 1,
+                session.city_days,
+                session.origin_days or 0,
+            )
+            for city, (lo, hi) in ranges.items():
+                key = _canonical_city(city)
+                if not key:
+                    continue
+                days = max(0, hi - lo + 1)
+                if days:
+                    cap[key] = days * _SITE_CAP_PER_DAY
         return cap
+
+    @staticmethod
+    def _fit_sites_to_capacity(
+        session: PlanSession, names: list[str]
+    ) -> tuple[list[str], list[str]]:
+        """把候选名单裁到每城容量（活动天数×4），保文本顺序。
+
+        用于读点确认卡：用户一句话点出的名字全数读出，但卡面默认勾选不得
+        超过本城可排位数；让位的名字回披露，不静默吞掉。
+        """
+        cap = RoundsMixin._site_capacity_by_city(session)
+        fallback_city = next((c for c in (session.cities or []) if c), "")
+        used: dict[str, int] = {}
+        kept: list[str] = []
+        overflow: list[str] = []
+        for name in names:
+            city = _canonical_city(session.site_cities.get(name) or fallback_city)
+            limit = max(cap.get(city, 0), 0)
+            if used.get(city, 0) < limit:
+                kept.append(name)
+                used[city] = used.get(city, 0) + 1
+            else:
+                overflow.append(name)
+        return kept, overflow
 
     async def _answer_plan_site_confirm(
         self, session: PlanSession, text: str

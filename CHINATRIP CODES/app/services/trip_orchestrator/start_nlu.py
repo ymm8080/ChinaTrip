@@ -443,6 +443,25 @@ class StartNluMixin:
                     session.site_cities.setdefault(name, city)
             if rows:
                 source = "image"
+        # 2026-12-06：候选卡默认勾选不得超过本城容量（4 个/天）。
+        # 超出部分不静默丢——随追问披露，仍可由用户在后续对话点名加回。
+        added, overflow = self._fit_sites_to_capacity(session, added)
+        for name in overflow:
+            session.site_days.pop(name, None)
+        if overflow:
+            notes.append(
+                L(
+                    "另有 "
+                    + str(len(overflow))
+                    + " 处超出本城容量（每天最多 4 个），未列入本次候选："
+                    + "、".join(overflow),
+                    "Another "
+                    + str(len(overflow))
+                    + " places exceed this city's capacity (max 4 per day) "
+                    + "and are not on this card: "
+                    + ", ".join(overflow),
+                )
+            )
         if not added:
             return notes
         session.pending_sites = list(added)

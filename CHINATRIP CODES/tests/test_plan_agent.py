@@ -2477,6 +2477,74 @@ def test_wishlist_coverage_mirrors_city_gate():
     assert "看变脸" not in names and "李子坝站" not in names
 
 
+def test_wishlist_coverage_skips_excluded_rows_from_other_itineraries():
+    """2026-12-08 it-376f6fa5fa0f 上海 ADD ON 串北京案：输入只说「上海中心
+    大厦 ADD ON DAY8 MORNING」，全量重排后的铁律19 却在 incompatible 的
+    北京第1天/西安第4天报「必去/钉住条目未排入时刻」。根因是补排兜底
+    _ensure_wishlist_coverage 漏了吸收端 _absorb_wishlist 的两道闸——用户
+    明确删掉（EXCLUSION 标记）或清单点掉（avoid_sites）的站点回心愿单后，
+    被任何回合的补排扫回、无时刻钉死。补排必须与吸收同口径：这类行永不回流。"""
+    from app.services.itinerary.models import DayPlan, ItineraryPlan
+
+    excluded_bj = "北京市东城区王府井商业街区"
+    excluded_xa = "西安博物院"
+    kept = "博物馆"
+
+    class Rows:
+        def list_groups(self, *a, **k):
+            return {
+                "wishlist": [
+                    # 别的行程删掉、回心愿单的行（源码实测 exclusion_flag=True）
+                    {
+                        "name": excluded_bj,
+                        "city": "北京",
+                        "id": "w-bj",
+                        "exclusion_flag": True,
+                        "itinerary_id": "it-5d081f36ea34",
+                    },
+                    {
+                        "name": excluded_xa,
+                        "city": "西安",
+                        "id": "w-xa",
+                        "exclusion_flag": True,
+                        "itinerary_id": "it-0b412b052661",
+                    },
+                    {"name": kept, "city": "上海", "id": "w-ok"},
+                ]
+            }
+
+        def update(self, *a, **k):
+            pass
+
+    agent = PlanningAgent(ScriptedLLM([]), trip_items=Rows())
+    item = VisitItem(item_id="v1", name="豫园", city="上海", day=1, duration_minutes=90)
+    session = PlanSession(
+        session_id="s-sh-addon",
+        device_id="d1",
+        cities=["北京", "西安", "上海"],
+        days=3,
+        state="ready",
+        avoid_sites=[excluded_xa],  # 另测 avoid 闸：即使无 EXCLUSION 也不回流
+        plan=ItineraryPlan(
+            itinerary_id="it-376f6fa5fa0f",
+            cities=["北京", "西安", "上海"],
+            days=[
+                DayPlan(day=1, base_city="北京", items=[]),
+                DayPlan(day=2, base_city="西安", items=[]),
+                DayPlan(day=3, base_city="上海", items=[item]),
+            ],
+        ),
+    )
+    run(agent._ensure_wishlist_coverage(session))
+    names = {
+        i.name for d in session.plan.days for i in d.items if isinstance(i, VisitItem)
+    }
+    # 上海行程内、未删的心愿照补；两条被排除的异地心愿一条都不回流。
+    assert any(kept in n for n in names)
+    assert not any(excluded_bj in n for n in names)
+    assert not any(excluded_xa in n for n in names)
+
+
 def test_wishlist_coverage_reads_account_owned_rows():
     """2026-11-22 F2 同型补齐：常规消息轮的心愿补排兜底（_ensure_wishlist_coverage）
     的 docstring 承诺 same filter as _absorb_wishlist，账号归属口径必须一致。

@@ -15,13 +15,14 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Optional
 
 from ortools.sat.python import cp_model
 
 from ..types import Solution, SolutionItem
 from .certificate import explain_infeasibility, unplaced_reasons
-from .objectives import access_remote_rids, build_objectives, must_coverage_weights
+from .objectives import build_objectives, must_coverage_weights
 from .slack import SlackFlags, ladder_levels, slack_disclosures
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -248,10 +249,6 @@ def solve(
         _weights = must_coverage_weights(
             enriched.snapshot.request,
             enriched.snapshot.candidates,
-            remote_rids=access_remote_rids(
-                enriched.snapshot.candidates,
-                getattr(enriched, "access_by_poi", None) or {},
-            ),
         )
         _locked = None
         bundle.model.AddAssumptions([v.Not() for v in _unp.values()])
@@ -526,6 +523,34 @@ def solve_snapshot(
     solution = solve(bundle, enriched, remaining_after_build, **solve_kwargs)
     if extra and solution.disclosures is not None:
         solution.disclosures = list(solution.disclosures) + extra
+
+    # 大池 UNKNOWN 时，优先交付由同一 CP-SAT 求出的用户输入点行程，绝不
+    # 回退 legacy。自动补点和普通餐候选（rid 为空）只会争夺可选容量，不能
+    # 让它们的搜索空间拖垮 MUST GO 覆盖层；用户指定餐厅有 rid，会保留。
+    # 这是有披露的可选项裁剪，不是删除 POI 数据，也不是顺序规划 fallback。
+    if solution.status == "UNKNOWN" and any(
+        not c.rid for c in enriched.snapshot.candidates
+    ):
+        from ..inputs.enrich import enrich
+
+        requested_snapshot = replace(
+            enriched.snapshot,
+            candidates=tuple(c for c in enriched.snapshot.candidates if c.rid),
+        )
+        requested = solve_snapshot(
+            enrich(requested_snapshot, flag_times=enriched.flag_times),
+            budget_s=budget_s,
+            use_ladder=use_ladder,
+            tier_det=tier_det,
+            tier2_det=tier2_det,
+        )
+        if requested.status != "UNKNOWN":
+            requested.disclosures = list(requested.disclosures) + [
+                "完整候选池搜索超时；本次由 CP-SAT 优先排入用户输入点，自动补点和普通餐厅候选未参与，指定餐厅保留。"
+            ]
+            requested.wall_ms = int((_time.perf_counter() - started) * 1000)
+            return requested
+
     if solution.status != "INFEASIBLE":
         # R13d：budget_used_ms 记提升后总预算（F-62 收敛口径=引擎段
         # build+solve 对总预算；solve() 内部记的是扣建模后的余量，

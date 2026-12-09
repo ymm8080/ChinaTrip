@@ -101,6 +101,16 @@ def test_entry_cap_nanluoguxiang_vs_qianmen_r36():
         duration_min=60,
         tier=None,
     ) == (990, "generic")
+    # 2026-12：景观点商圈步行街（南京东路步行街，category=attraction，
+    # hours 缺口）——「名含街」豁免面不再放行，照晚闸 16:30/15:30 吃闸。
+    assert cap(
+        name="南京东路步行街",
+        category="attraction",
+        best_visit_time="any",
+        opening_hours_text=None,
+        duration_min=56,
+        tier=None,
+    ) == (990, "generic")
 
 
 def test_open_form_semantics():
@@ -285,6 +295,57 @@ def test_weather_penalizes_rainy_outdoor_only():
     assert heavy[key]["forbid"] is True
     # indoor candidate (故宫) gets no penalty
     assert not any(k[0] == "c4" for k in out)
+
+
+def test_cluster_weather_follows_anchor_but_hard_gate_stays_per_site():
+    """簇选日偏好看最高优先级代表点；硬闸逐点，不被代表点覆盖。"""
+    from dataclasses import replace
+
+    snapshot, _, _ = load_golden(G01)
+    c3 = next(c for c in snapshot.candidates if c.cid == "c3")
+    c4 = next(c for c in snapshot.candidates if c.cid == "c4")
+    outdoor = replace(
+        c3, geo_cluster="北京#0", poi_id="ct_北京_8",
+        rain_ok="no", indoor="no", site_rank=40, quality=70,
+        suggested_duration_min=180,
+    )
+    indoor_low = replace(
+        c4, geo_cluster="北京#0", poi_id="ct_北京_8",
+        rain_ok="yes", indoor="yes", site_rank=40, quality=90,
+        suggested_duration_min=60,
+    )
+    day = "2026-11-25"
+
+    # quality 更高（priority 更高）的室内点当代表 → 选日天气偏好按室内，
+    # 簇内室外点不再各自拿 240 罚把整簇拖向晴天。
+    out = weather_conditions(
+        (("ct_北京_8", day, "moderate rain"),), [outdoor, indoor_low]
+    )
+    assert out.get(("c3", day), {}).get("penalty", 0) == 0
+
+    # 同 priority → 时长更长者当代表（室外点）→ 罚只记在代表点。
+    indoor_tie = replace(indoor_low, quality=70, suggested_duration_min=60)
+    out2 = weather_conditions(
+        (("ct_北京_8", day, "moderate rain"),), [outdoor, indoor_tie]
+    )
+    assert out2[("c3", day)]["penalty"] == 240
+    assert out2.get(("c4", day), {}).get("penalty", 0) == 0
+
+    # 硬闸逐点：代表点是室内，但簇内室外点遇大雨仍必须禁排（C-26 同日
+    # 约束把这条单点硬闸升级为整簇不可排该日）。
+    heavy = weather_conditions(
+        (("ct_北京_8", day, "heavy rain"),), [outdoor, indoor_low]
+    )
+    assert heavy[("c3", day)]["forbid"] is True
+
+    # 串号子项(site_rank=20)不算高优先级：与普通档(40)同级比 quality，
+    # 低分串号点不得压过高分普通点当代表。
+    serial = replace(outdoor, site_rank=20, quality=10, suggested_duration_min=300)
+    plain = replace(indoor_low, site_rank=40, quality=80, suggested_duration_min=60)
+    out3 = weather_conditions(
+        (("ct_北京_8", day, "moderate rain"),), [serial, plain]
+    )
+    assert out3.get(("c3", day), {}).get("penalty", 0) == 0
 
 
 # ---------- F-14 access intervals (E-1 shape) ----------

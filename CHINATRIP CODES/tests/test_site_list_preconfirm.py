@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 
+from app.api.plan import _site_capacity_payload
 from app.services.agent.plan import PlanningAgent, PlanSession
 
 _CITY_ROWS = [
@@ -105,3 +106,98 @@ def test_preconfirm_flag_survives_session_roundtrip():
     restored = PlanSession.model_validate_json(session.model_dump_json())
     assert restored.site_list_preconfirm is True
     assert restored.pending_sites == session.pending_sites
+
+
+# --- 2026-12-06：上海 3 天卡面出 15 个（12 预选 + 3 心愿）----------------
+
+
+def test_preconfirm_wishlist_does_not_push_card_over_capacity():
+    """预选景点 + 默认勾选的心愿点必须共用同一份容量。
+
+    上海 3 天 = 12 位；先前 12 个候选 + 3 个心愿 = 15，卡面超选。
+    """
+    names = [
+        "外滩",
+        "豫园",
+        "南京东路步行街",
+        "上海博物馆",
+        "田子坊",
+        "城隍庙",
+        "静安寺",
+        "东方明珠",
+        "陆家嘴",
+        "人民广场",
+        "上海科技馆",
+        "世纪公园",
+        "朱家角",
+        "七宝古镇",
+        "武康路",
+    ]
+    rows = [
+        {
+            "name": name,
+            "city": "上海",
+            "category": "attraction",
+            "source": "tripadvisor",
+            "tags": ["lp"],
+            "_tier": 0,
+            "rating": 4.7,
+        }
+        for name in names
+    ]
+
+    class _Store:
+        def top_pois_in_city(self, city, limit=30, *, exclude_food=True):
+            return [dict(r) for r in rows][:limit]
+
+    class _Items:
+        def list_groups(self, *a, **k):
+            return {
+                "wishlist": [
+                    {"name": f"心愿{i}", "city": "上海"} for i in range(1, 4)
+                ],
+                "scheduled": [],
+            }
+
+    agent = PlanningAgent.__new__(PlanningAgent)
+    agent._poi_details = _Store()
+    agent._trip_items = _Items()
+    agent._wish_bindings = {}
+    session = PlanSession(session_id="s-sh", device_id="d", cities=["上海"], days=3)
+
+    assert agent.open_site_list_preconfirm(session) is True
+    cap = _site_capacity_payload(session)["上海"]
+    selected = set(session.pending_sites) | set(session.pending_site_wishes["上海"])
+    assert cap == 12
+    assert len(selected) == 12
+    # 心愿按优先级占位，让位的是尾部候选；让位点仍留在「未纳入」里。
+    assert {"心愿1", "心愿2", "心愿3"} <= selected
+    displaced = [n for n in names[:12] if n not in selected]
+    assert displaced
+    assert set(displaced) <= set(session.pending_site_alts["上海"])
+
+
+def test_capacity_without_plan_uses_city_day_windows():
+    """无盘候选卡的容量按每城真实活动天数算，不是总天数除以城市数。"""
+    session = PlanSession(
+        session_id="s-multi",
+        device_id="d",
+        cities=["北京", "西安", "上海"],
+        days=9,
+        city_days={"西安": 3, "上海": 3},
+        origin_days=3,
+    )
+    assert _site_capacity_payload(session) == {"北京": 12, "西安": 12, "上海": 12}
+
+
+def test_brief_candidates_fit_capacity_and_report_overflow():
+    """文字读点：点名 15 处、上海 3 天 → 卡上只默认选 12，其余披露。"""
+    agent = PlanningAgent.__new__(PlanningAgent)
+    session = PlanSession(session_id="s-brief", device_id="d", cities=["上海"], days=3)
+    names = [f"上海景点{i}" for i in range(1, 16)]
+    for name in names:
+        session.site_cities[name] = "上海"
+
+    kept, overflow = agent._fit_sites_to_capacity(session, names)
+    assert kept == names[:12]
+    assert overflow == names[12:]

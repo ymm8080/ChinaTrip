@@ -1,31 +1,23 @@
-"""候选站点地理聚类（CP-SAT 第一现场）。
+"""用户输入观光点的纯地理紧凑聚簇（CP-SAT 第一现场）。
 
-2026-12-05 用户令：「candidate sites cluster on geographic at the first
-place, not last step」。引擎此前只有求解后的拆簇软奖励（`objectives`
-里的 near-pair reward，且落在 preference 层），同址/同片区站点仍可能被
-每天的容量/偏好拉散，最后靠 legacy `_bind_block_family` 收口——正是
-「last step」形态。
+只使用用户输入观光候选的坐标，不读 MUST GO、PRIORITY/TIER、天气、
+单日容量或远郊标记。自动补点、普通餐卡、酒店和交通不参与聚簇，避免
+它们改变用户已确认景点的分组；用户指定餐厅（带 rid）除外，保留其
+指定关系与午晚餐时间约束，普通餐厅仍在观光排序后按附近逻辑选择。
 
-本模块在**快照装配阶段**（候选池刚成形、求解之前）给每个候选打上
-`geo_cluster`：同城、按 `cluster_days`（最远点种子 + 10km 归属上限 +
-同片区合并）分片；分片数 = 该城停留天数窗。CP-SAT 的同日粘合奖励
-（`objectives._near_colocate_pairs`）直接消费该簇键：同簇 requested 对
-放宽到簇半径（>5km 也算同片），地理聚类从候选阶段就参与求解，而不是
-装配后再补。同址家族（街区 + 声明场次宴秀）另有更强的硬约束：
-`inputs.same_venue` 在 enrich 入口统一打 `same_venue`，C-09 强制同日。
-
-只做确定性几何聚类，不读网络/不依赖 LLM；无坐标候选不参与（保持
-None），不影响旧语料。
+固定 2km 紧凑簇。旅游天数不是簇数上限：一天可组合多个相邻小簇；不再
+为凑「簇数 ≤ 天数」扩大到 5/7km，把十几张市中心卡合成巨型簇。超大簇
+是否拆分、小簇如何组合到各天，交给后续 CP-SAT 选日和容量裁决。
 """
 
 from __future__ import annotations
 
 from typing import Iterable, Optional
 
-from app.services.itinerary.geo import cluster_days
+from app.services.itinerary.geo import TIGHT_CLUSTER_KM, cluster_tight
 
-#: 聚类分片键分隔符：`city#cid`（重编号后的簇号）。
 CLUSTER_KEY_SEP = "#"
+NON_GEO_CATEGORIES = frozenset({"hotel", "transport", "transfer"})
 
 
 def _candidate_xy(cand) -> Optional[tuple[float, float]]:
@@ -45,17 +37,21 @@ def _norm_city(city: object) -> str:
 
 def assign_geo_clusters(
     candidates: Iterable,
-    city_spans: dict[str, int],
+    city_spans: dict[str, int] | None = None,
 ) -> dict[str, str]:
-    """候选 cid → 地理簇键 `city#cid`（无坐标候选不返回）。
+    """用户输入观光候选 cid → `city#cluster`，只按 2km 几何紧凑度聚簇。
 
-    `city_spans`：规范城名 → 该城停留天数（= 聚类分片数 k）。缺省 1。
-    每城独立聚类；`cluster_days` 的 None（超 10km 归属上限的离群点）在
-    本层各自成为单点簇（不与其他点同簇，下游目标层对单点簇零奖励）。
+    `city_spans` 为旧调用方兼容保留，刻意不参与聚簇。无坐标、自动补点、
+    普通餐卡及酒店/交通均不返回；用户指定餐厅带 rid，可以参与。MUST GO
+    与否只决定覆盖保护，不改变几何分组。
     """
-    cands = list(candidates)
+    del city_spans  # 防止未来再把旅游天数误用作聚簇半径/容量依据。
     by_city: dict[str, list] = {}
-    for cand in cands:
+    for cand in candidates:
+        if not getattr(cand, "rid", None):
+            continue
+        if str(getattr(cand, "category", "") or "") in NON_GEO_CATEGORIES:
+            continue
         if _candidate_xy(cand) is None:
             continue
         city = _norm_city(getattr(cand, "city", None))
@@ -63,14 +59,12 @@ def assign_geo_clusters(
 
     out: dict[str, str] = {}
     for city, group in by_city.items():
-        span = int(city_spans.get(city) or city_spans.get(city + "市") or 1)
         entries = [{"location": _candidate_xy(cand)} for cand in group]
-        cluster_ids = cluster_days(entries, max(1, span))
+        cluster_ids = cluster_tight(entries, TIGHT_CLUSTER_KM)
         for cand, cid in zip(group, cluster_ids):
             cid_str = str(getattr(cand, "cid", "") or "")
             if not cid_str:
                 continue
-            # None = 超限离群点：给单点簇键（city#solo-<cid>），不跨点成簇。
             token = str(cid) if cid is not None else f"solo-{cid_str}"
             out[cid_str] = f"{city}{CLUSTER_KEY_SEP}{token}"
     return out

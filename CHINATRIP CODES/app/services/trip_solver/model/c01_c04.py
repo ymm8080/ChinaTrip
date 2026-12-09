@@ -325,4 +325,13 @@ def build_model(
     from .c25_must_days import add_c25_day_blocks
 
     add_c25_day_blocks(bundle, enriched)
+
+    # C-26（2026-12-08 用户拍板）：同 geo_cluster = 同一天，硬约束。
+    # 放在所有选天/归日约束之后——它只约束「已排入」的同簇点，不改变
+    # 覆盖层；末级 slack 可带披露放松（整城一簇且天数不足时兜底）。
+    from .c26_geo_cluster_day import add_c26_geo_cluster_day
+
+    add_c26_geo_cluster_day(
+        bundle, enriched, relax=flags.relax_geo_cluster
+    )
     return bundle

@@ -9037,11 +9037,13 @@ def _reunite_tight_kin(plan: ItineraryPlan) -> None:
         }
 
         def _movable(m: VisitItem) -> bool:
-            if (
-                getattr(m, "pinned", False)
-                or getattr(m, "soft_pin", False)
-                or getattr(m, "must", False)
-            ):
+            # 2026-12-08 用户拍板「只有手工 PIN 的 site 禁止移动必去点，
+            # 其它都可以移动」：唯一不可动判据=pinned（铁律 19 用户手钉）。
+            # must（必去）只是库/清单标记，不等于用户手钉；soft_pin 是系统
+            # 软锚（本就允许拖/改时/LLM 挪）。旧版把 must/soft_pin 一起挡掉，
+            # 导致密集城心的必去点（it-376f6fa5fa0f 上海 12 点全 must=True
+            # 却 pinned=False）永远无法归位到同簇那天——「一簇一天」形同虚设。
+            if getattr(m, "pinned", False):
                 return False
             home = home_day[id(m)]
             edge = _day_is_edge(home, str(m.city or ""))
@@ -9345,15 +9347,12 @@ def _purify_cluster_days(plan: ItineraryPlan, *, relax_pins: bool = False) -> li
         for v in list(day.items):
             if not _countable(v, day) or id(v) in kin_ids:
                 continue
-            # 引擎钉住件 pinned-only 不算强约束（2026-11-16「按族定天」）：
-            # must/soft_pin 是用户意图，pinned 只是引擎排期占位。只在补点/
-            # 装配这类引擎重建路径放开（relax_pins=True）；用户拖卡/改时
-            # 之后的 refresh 保持铁律 19，不抢用户的 pin。
-            if (
-                getattr(v, "soft_pin", False)
-                or getattr(v, "must", False)
-                or (getattr(v, "pinned", False) and not relax_pins)
-            ):
+            # 2026-12-08 用户拍板「只有手工 PIN 的 site 禁止移动必去点，
+            # 其它都可以移动」：唯一不可动判据=pinned（铁律 19 用户手钉，
+            # 且 refresh 非重建路径才护 pin）。must（必去标记，不等于手钉）
+            # 与 soft_pin（系统软锚）都可被当异簇楔子挪走——旧版把两者一起
+            # 护住，密集城心的必去点既归不回簇、也清不走，一簇一天无从落地。
+            if getattr(v, "pinned", False) and not relax_pins:
                 continue
             vxy = v.location
             near_km = min(
@@ -39010,6 +39009,21 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
         ).get("wishlist", []):
             name = (it.get("name") or "").strip()
             if not name or name.startswith(("http://", "https://")):
+                continue
+            # 2026-12-08（it-376f6fa5fa0f 上海 ADD ON 串北京案）：补排兜底
+            # 必须与吸收端 _absorb_wishlist 同过滤——用户明确删掉/点掉的
+            # 站点会回心愿单并打 EXCLUSION，规划不得在任何回合（含纯上海
+            # 输入触发的全量重排）把它重新钉成必去。此前这里漏了两道闸，
+            # 别的行程删掉的王府井/西安博物院被回钉成无时刻必去 → 铁律19
+            # 在北京第1天、西安第4天报错，与本次输入的城市毫无关系。
+            if it.get("exclusion_flag"):
+                logger.info("plan: coverage skip excluded wish row: %s", name)
+                continue
+            if any(
+                _same_site(name, a)
+                for a in (getattr(session, "avoid_sites", None) or [])
+            ):
+                logger.info("plan: coverage skip avoided wish row: %s", name)
                 continue
             city = (it.get("city") or "").strip().removesuffix("市")
             if city and city not in trip_cities:

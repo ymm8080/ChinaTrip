@@ -136,9 +136,9 @@ def test_snapshot_from_request_wires_same_venue_anchor():
     block = next(c for c in snap.candidates if c.name == "长安十二时辰主题街区")
     tang = next(c for c in snap.candidates if c.name == "长安十二时辰·唐宴")
     assert tang.same_venue == block.cid
-    # 第一现场聚类：同址两点必须落在同一 geo_cluster。
-    assert tang.geo_cluster
-    assert tang.geo_cluster == block.geo_cluster
+    # 普通餐候选不参与景点聚簇；同址绑定由 same_venue/C-09 独立保证。
+    assert tang.geo_cluster is None
+    assert block.geo_cluster
 
 
 # ---------------------------------------------------------------------------

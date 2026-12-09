@@ -1326,28 +1326,11 @@ def snapshot_from_request(
     # 求解期即保证同日同窗（与 legacy _bind_block_family 同语义）。
     candidates = _bind_block_family_candidates(candidates)
 
-    # 候选站点地理聚类（2026-12-05 用户令「candidate sites cluster on
-    # geographic at the first place, not last step」）：求解前给每个候选
-    # 打 `geo_cluster`（同城 + cluster_days 分片，k=该城停留天数）。
-    # CP-SAT 的 near-colocate 同日奖励用它给同簇 requested 对放宽半径，
-    # 地理聚类从候选阶段就参与求解，而不是装配后再修补。
-    _geo_spans: dict[str, int] = {}
-    try:
-        from .model.c17_city_days import city_day_windows as _cdw_geo
-
-        _wins_geo = _cdw_geo(
-            city_list, days, dict(city_days or {}), origin_days=int(origin_days or 0)
-        )
-        _geo_spans = {c: max(1, w[1] - w[0] + 1) for c, w in _wins_geo.items()}
-    except Exception:
-        _geo_spans = {}
-    for _c in city_list:
-        _geo_spans.setdefault(
-            _c, max(1, round(float(days or 1) / max(1, len(city_list))))
-        )
+    # 用户输入点先做纯地理 2km 紧凑聚簇；普通餐卡/自动补点不参与，
+    # 用户指定餐厅（rid）保留。旅游天数不限制簇数，一天可组合多个小簇。
     from .inputs.geo_clusters import assign_geo_clusters as _assign_geo
 
-    _geo_map = _assign_geo(candidates, _geo_spans)
+    _geo_map = _assign_geo(candidates)
     if _geo_map:
         candidates = [
             replace(cand, geo_cluster=_geo_map[cand.cid])
@@ -1525,13 +1508,13 @@ def _musts_all_placed(outcome, snapshot) -> bool:
 
 
 def _musts_priority_cost(outcome, snapshot) -> tuple[int, int]:
-    """R32/R88: must-visits missing = (missing_count, priority-weighted sum).
+    """R32: must-visits missing = (missing_count, priority-weighted sum).
 
     weighted follows the CP-SAT coverage layer's per-city strictly
-    super-increasing priority ladder (``must_coverage_weights``, R88: remote
-    musts seat at the head of their own city ladder, wishes/fills stay at floor 1).
-    The weighted sum is thus a faithful "did the solver respect user-input →
-    tier → rate → rate-count delete order" score.
+    super-increasing priority ladder (``must_coverage_weights``). Remote does
+    not affect priority; wishes/fills stay at floor 1. The weighted sum is thus
+    a faithful "did the solver respect user-input → tier → rate → rate-count
+    delete order" score.
 
     Returns (missing_count, weighted_sum); weighted_sum is always computable via
     ``.get(rid, 1)`` so callers need no special-casing for an unrankable weight.
@@ -1555,15 +1538,11 @@ def _musts_priority_cost(outcome, snapshot) -> tuple[int, int]:
 
     missing = 0
     weighted = 0
-    from .model.objectives import access_remote_rids, must_coverage_weights
+    from .model.objectives import must_coverage_weights
 
     weights = must_coverage_weights(
-        getattr(getattr(snapshot, "request", None), "musts", ()) or (),
+        getattr(snapshot, "request", None),
         getattr(snapshot, "candidates", ()) or (),
-        remote_rids=access_remote_rids(
-            getattr(snapshot, "candidates", ()) or (),
-            getattr(snapshot, "access_by_poi", None) or {},
-        ),
     )
 
     for req in getattr(getattr(snapshot, "request", None), "musts", ()) or ():
@@ -2443,51 +2422,9 @@ def replan_session_via_trip_solver(
     if snapshot is None:
         return _disclosed_fallback()
 
-    # R8b 钉位保全（铁律 19 全保位）：用户钉住的卡按 C-04 FixedPin 钉死
-
-    # 日+时刻（NEVER_RELAX——钉冲突只会 INFEASIBLE 回落 legacy 原生保钉，
-
-    # 绝不静默挪位）；绑定链=精确名→包含匹配；钉名同时留在 musts 里保证
-
-    # 候选行存在（must+pin 双表示自洽：must 保存在，pin 保槽位）。
-
-    pinned_cards = _pinned_cards(session)
-
-    if pinned_cards:
-        pins = list(getattr(snapshot.request, "pins", ()) or [])
-
-        for card in pinned_cards:
-            cand = next(
-                (c for c in snapshot.candidates if c.name == card["name"]),
-                None,
-            )
-
-            if cand is None:
-                cand = next(
-                    (
-                        c
-                        for c in snapshot.candidates
-                        if _name_hits(card["name"], c.name)
-                    ),
-                    None,
-                )
-
-            if cand is not None:
-                pins.append(
-                    FixedPin(
-                        rid="",
-                        day=card["day"],
-                        start_min=card["start_min"],
-                        cid=cand.cid,
-                    )
-                )
-
-        if pins:
-            snapshot = replace(
-                snapshot,
-                request=replace(snapshot.request, pins=tuple(pins)),
-            )
-
+    # PIN=保护不删除，不锁日期/时刻。_session_snapshot 已通过 _pinned_names
+    # 把钉卡并入 musts，覆盖层保证其在场；不要再生成 C-04 FixedPin。
+    # 只有明确 retime 或演出/餐卡等硬时间窗才限制具体日期和时刻。
     if validate_snapshot(snapshot):
         return None
 
@@ -2535,7 +2472,14 @@ def replan_session_via_trip_solver(
             getattr(outcome.plan, "assumptions", []) or []
         ) + ["部分日期未排满（必去已全部排入，可继续补点）"]
 
+    # 必须在替换 plan 前读取旧卡 PIN；新模型卡尚未带回该展示标记。
+    pinned_names = set(_pinned_names(session))
     session.plan = outcome.plan
+    # 保留 PIN 的展示/保护标记，但不要把新日期或新时刻再钉死。
+    for day in session.plan.days:
+        for item in day.items:
+            if str(getattr(item, "name", "") or "") in pinned_names:
+                item.pinned = True
 
     session.assumptions = (
         list(getattr(outcome.plan, "assumptions", []) or [])
@@ -2653,7 +2597,7 @@ def _fill_detail_from_store(plan, store) -> int:
 
 
 def _pinned_names(session) -> list:
-    """用户钉住的卡折进必去（在场保证；槽位由 _pinned_cards→C-04 钉死）。"""
+    """用户 PIN 的卡折进必去：保证不删除，日期和时刻仍可重解。"""
 
     from app.services.itinerary.models import VisitItem
 
@@ -2671,47 +2615,6 @@ def _pinned_names(session) -> list:
 
                 if name:
                     out.append(name)
-
-    return out
-
-
-def _pinned_cards(session) -> list:
-    """带时刻的钉卡 → [{name, day, start_min}]（C-04 全保位素材）。
-
-
-
-    无时刻的钉卡不进 pin（只靠 musts 在场保证）——C-04 的钉是时刻级
-
-    硬钉，无时刻可钉。"""
-
-    from app.services.itinerary.models import VisitItem
-
-    plan = getattr(session, "plan", None)
-
-    if plan is None:
-        return []
-
-    out = []
-
-    for day in plan.days:
-        for item in day.items:
-            if (
-                isinstance(item, VisitItem)
-                and getattr(item, "pinned", False)
-                and item.start_time is not None
-                and item.day
-            ):
-                name = str(item.name or "").strip()
-
-                if name:
-                    out.append(
-                        {
-                            "name": name,
-                            "day": int(item.day),
-                            "start_min": item.start_time.hour * 60
-                            + item.start_time.minute,
-                        }
-                    )
 
     return out
 
@@ -3103,12 +3006,29 @@ def edit_session_via_trip_solver(
 
     by_name = {c.name: c.cid for c in snapshot.candidates if c.name}
 
+    # 用户移动一个点时，其他同簇卡不能再被系统 keep 硬钉在原日，否则
+    # C-26 与 keep 必然冲突。PIN 只防删除、可以随簇换日换时；明确的
+    # FixedPin 硬约束仍由 C-04 固定，冲突时诚实报不可行。
+    moved_cids = {op.cid for op in engine_ops if op.kind == "move"}
+    moved_clusters = {
+        c.geo_cluster
+        for c in snapshot.candidates
+        if c.cid in moved_cids and c.geo_cluster
+    }
+    movable_cluster_mates = {
+        c.cid
+        for c in snapshot.candidates
+        if c.geo_cluster and c.geo_cluster in moved_clusters
+    }
+
     keep_ops = []
 
     for card in _seated_cards(session):
         cid = by_poi.get(card["poi_id"]) or by_name.get(card["name"])
 
         if not cid or cid in {op.cid for op in engine_ops}:
+            continue
+        if cid in movable_cluster_mates:
             continue
 
         keep_ops.append(_EditOp(kind="keep", cid=cid, day=card["day"]))

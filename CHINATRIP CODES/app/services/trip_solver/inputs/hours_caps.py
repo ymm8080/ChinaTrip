@@ -164,11 +164,14 @@ def entry_cap_minutes(
         return None, "theme-block"
     if is_open_form(window):
         # 真开放形态（全天窗）或街区语义行豁免；hours 缺失（window
-        # None）的非街区行落回普通/大点闸（晚闸拍板 2026-11-17）。
-        # R36：街区语义补「巷/胡同」——南锣鼓巷/五道营胡同类与
-        # 前门大街（名含「街」）同形态，历史上只有「街」字命中。
+        # None）时豁免面收窄为「真开放形态」行——commercial street /
+        # 主题街区类（category in OPEN_FORM_CATEGORIES，或名含「街区」
+        # 的沉浸街区）；其余无窗行（景观点商圈步行街，如南京东路步行街）
+        # 按 2026-11-17 晚闸拍板吃 16:30/15:30。2026-12 南京东路步行街
+        # 被名含「街」误豁免、落在 19:20 晚场——与用户拍板「最佳时段不
+        # 晚」冲突，豁免面不再靠子串猜测，只认类别 / 街区语义 / 胡巷行。
         street_like = (category or "") in OPEN_FORM_CATEGORIES or any(
-            _w in (name or "") for _w in ("街", "巷", "胡同")
+            _w in (name or "") for _w in ("街区", "胡同")
         )
         if window is not None or street_like:
             return None, "open-form"

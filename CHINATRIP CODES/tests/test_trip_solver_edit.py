@@ -153,3 +153,22 @@ def test_reopen_preserves_user_pins():
     )
     a = next(i for i in again.solution.items if i.cid == "c7")
     assert (a.day, a.start_min) == (2, 9 * 60)
+
+
+def test_pin_protects_from_deletion_without_locking_day_or_time():
+    """PIN 只加覆盖保护；明确 retime 才创建 FixedPin。"""
+    from app.services.trip_solver.edit import _apply_pin_ops
+
+    snap = _g01()
+    patched, remaining = _apply_pin_ops(
+        snap, [DiffOp(kind="pin", cid="c7", day=2, start_min=9 * 60)]
+    )
+    assert patched.request.pins == ()
+    assert remaining == []
+    rid = next(c.rid for c in patched.candidates if c.cid == "c7")
+    assert any(r.rid == rid for r in patched.request.musts)
+    out = edit_resolve(
+        snap, None, [DiffOp(kind="pin", cid="c7", day=2, start_min=9 * 60)]
+    )
+    assert any(i.cid == "c7" for i in out.solution.items)
+    assert out.user_pins[0]["source"] == "user"

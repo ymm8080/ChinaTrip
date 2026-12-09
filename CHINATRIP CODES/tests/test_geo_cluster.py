@@ -97,6 +97,36 @@ def test_cluster_days_co_located_pair_beyond_seed_cap_stays_together():
     assert clusters[1] == clusters[2], "同址点不得各自 None 漂到不同天"
 
 
+def test_cluster_days_no_transitive_single_linkage_collapse():
+    # 2026-12-07：旧事后合并在 A-B≤10km、B-C≤10km 时链式把整条线并成
+    # 一簇（k 形同虚设，「一簇一天」无从落地）。种子互距 >10km 后，18km
+    # 跨度的三点必须分成两簇，城心点不再被近邻拖走。
+    cands = [
+        _c("A", 108.900, 34.0),
+        _c("B", 108.998, 34.0),  # A+~9km
+        _c("C", 109.096, 34.0),  # B+~9km，A+~18km
+    ]
+    clusters = cluster_days(cands, 3)
+    assert clusters[0] == clusters[1]
+    assert clusters[2] != clusters[0]
+
+
+def test_cluster_days_unassigned_group_not_reabsorbed_by_near_member():
+    # 超 10km 上限的 None 成组簇不得经「某个已归属成员离它 <10km」被
+    # 重新拖回原簇——那等于绕过归属上限，把远点塞回城心日。
+    cands = [
+        _c("锚", 108.900, 34.0),
+        _c("近", 108.998, 34.0),  # ~9km，归属锚
+        _c("远1", 109.090, 34.0),  # ~17.5km from 锚 / ~8.5km from 近
+        _c("远2", 109.091, 34.0),  # 与远1 同址
+    ]
+    clusters = cluster_days(cands, 1)
+    assert clusters[0] == clusters[1] == 0
+    assert clusters[2] is not None
+    assert clusters[2] == clusters[3]
+    assert clusters[2] != clusters[0]
+
+
 def test_cluster_days_lone_far_point_still_unassigned():
     # 距离上限语义不变：孤零零的超限点（10km 内没有同类 None 点）仍 None。
     cands = [
