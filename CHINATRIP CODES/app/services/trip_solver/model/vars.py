@@ -59,6 +59,8 @@ class VarBundle:
     geo_direction_terms: list = field(default_factory=list)
     # R91：cluster 选日层收口后置真，防止后续层换日或重复冻结。
     cluster_dates_frozen: bool = False
+    # R91b：多成员地理簇数（C-26 统计），供覆盖层按簇规模放大搜索预算。
+    multi_geo_clusters: int = 0
 
 
 def define_variables(enriched: "EnrichedSnapshot") -> VarBundle:

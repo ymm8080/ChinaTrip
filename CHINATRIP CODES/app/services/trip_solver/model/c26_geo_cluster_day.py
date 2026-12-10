@@ -90,6 +90,7 @@ def add_c26_geo_cluster_day(
         if key:
             by_cluster[str(key)].append(cand)
 
+    bundle.multi_geo_clusters = sum(1 for m in by_cluster.values() if len(m) > 1)
     for key, members in by_cluster.items():
         if len(members) < 2:
             continue

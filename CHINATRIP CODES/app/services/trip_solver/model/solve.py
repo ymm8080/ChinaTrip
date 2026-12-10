@@ -347,6 +347,15 @@ def solve(
             if (tier.name == "preference" and tier2_det is not None)
             else tier_det
         )
+        # R91b：多成员地理簇的 C-27 全序约束显著放大覆盖层搜索空间；
+        # 大池下 0.5 dtime 连首个可行点都找不到（UNKNOWN→回落 legacy）。
+        # 按簇数抬覆盖层 dtime（封顶 3.0），小模型/无簇盘零影响。
+        if (
+            index == 0
+            and bundle.multi_geo_clusters > 0
+            and len(enriched.snapshot.candidates) > 20
+        ):
+            _det = max(_det, min(3.0, 0.35 * bundle.multi_geo_clusters))
         if tier.name in ("day_hint", "weather_days"):
             _det = max(_det, 1.2)
         candidate_solver.parameters.max_deterministic_time = _det
