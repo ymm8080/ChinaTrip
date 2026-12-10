@@ -4207,7 +4207,9 @@ def _plan_turn_body(
         _resp_plan = (
             _plan_for_response(session.plan)
             if alternatives
-            else _with_gap_bridges(_strip_untimed_items(session.plan))
+            else _with_gap_bridges(
+                _strip_untimed_items(_sweep_orphan_render_cards(session.plan))
+            )
         )
         # R41e/R41h-b + R57c-final：自由餐卡就近推荐与 board-day 打车段
         # 清零（scrub 收在 _with_free_meal_fill 内、出站副本交付前）——

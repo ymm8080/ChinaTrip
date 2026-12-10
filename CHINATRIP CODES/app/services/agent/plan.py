@@ -5682,39 +5682,49 @@ def _apply_geo_invariants(
     notes: list[str] = []
     _reunite_tight_kin(plan)
     dropped = _purify_cluster_days(plan, relax_pins=relax_pins)
-    if relax_pins and any(
+    # 归位/纯度挪日或剔除只动 VisitItem 本体，旧日的 access-out/access-return
+    # 接驳卡会成孤儿（生产会话 6fc8bb7c Day1：慕田尧移出后两张 98 分班车卡
+    # 空跑一整天）。复用 R93 同口径终闸立即清孤儿，不留给腿链/出站。
+    from app.services.itinerary.pipeline import drop_orphan_render_cards
+
+    drop_orphan_render_cards(plan)
+    if any(
         isinstance(i, VisitItem) and i.start_time is None
         for d in plan.days
         for i in d.items
     ):
-        # 挪日清掉的时刻：兜底排期 + 晨卡下限钳制；仍排不进的移出（装不下删）
+        # 挪日清掉的时刻：兜底排期 + 晨卡下限钳制。非 relax 调用方
+        # （refresh_legs 开页/编辑收口）也会挪日清时刻，必须补排；
+        # 仍排不进的非必去件仅在 relax 模式移出（装不下删）。
         _fallback_sequence_times(plan)
         _clamp_to_morning_floor(plan)
-        for d in plan.days:
-            for i in list(d.items):
-                if (
-                    isinstance(i, VisitItem)
-                    and i.start_time is None
-                    and not getattr(i, "must", False)
-                    and str(i.category or "") not in ("food", "hotel")
-                ):
-                    d.items.remove(i)
-                    i.day = d.day
-                    plan.unplaced.append(
-                        UnplacedCandidate(
-                            name=i.name,
-                            name_en=getattr(i, "name_en", None),
-                            poi_id=i.poi_id,
-                            category=i.category,
-                            tier=getattr(i, "tier", None),
-                            duration_minutes=i.duration_minutes,
-                            location=getattr(i, "location", None),
-                            city=i.city,
-                            best_visit_time=getattr(i, "best_visit_time", None),
-                            reason="cluster_day",
+        if relax_pins:
+            for d in plan.days:
+                for i in list(d.items):
+                    if (
+                        isinstance(i, VisitItem)
+                        and i.start_time is None
+                        and not getattr(i, "must", False)
+                        and str(i.category or "") not in ("food", "hotel")
+                    ):
+                        d.items.remove(i)
+                        i.day = d.day
+                        plan.unplaced.append(
+                            UnplacedCandidate(
+                                name=i.name,
+                                name_en=getattr(i, "name_en", None),
+                                poi_id=i.poi_id,
+                                category=i.category,
+                                tier=getattr(i, "tier", None),
+                                duration_minutes=i.duration_minutes,
+                                location=getattr(i, "location", None),
+                                city=i.city,
+                                best_visit_time=getattr(i, "best_visit_time", None),
+                                reason="cluster_day",
+                            )
                         )
-                    )
-                    dropped.append(i.name)
+                        dropped.append(i.name)
+            drop_orphan_render_cards(plan)
     if dropped:
         notes.append(
             L(
