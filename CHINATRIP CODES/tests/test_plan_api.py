@@ -4314,7 +4314,9 @@ def test_start_preconfirm_fast_path_skips_generation(monkeypatch):
 
 
 def test_start_preconfirm_confirm_generates_once(monkeypatch):
-    """确认后只跑一次完整生成，picks 进必去、未勾预选进排除项。"""
+    """确认后只跑一次完整生成。R90b（2026-12-10「预选不是必去心愿单」）：
+    必去/心愿单只收手工点选（备选勾选=added 档）+心愿+点名——默认预选
+    （上海博物馆）只是确认的候选、不进必去；显式未勾的预选仍进排除项。"""
     monkeypatch.setenv("TRIP_SOLVER", "cpsat")
     agent = _preconfirm_agent()
     client = TestClient(make_app(agent))
@@ -4346,7 +4348,8 @@ def test_start_preconfirm_confirm_generates_once(monkeypatch):
     )
     assert confirm.status_code == 200
     assert len(calls) == 1
-    assert calls[0][0] == ["上海博物馆", "城隍庙"]
+    # R90b：城隍庙=备选手工勾选（心愿单档）；上海博物馆=默认预选只作候选
+    assert calls[0][0] == ["城隍庙"]
     assert calls[0][1] == ["豫园", "南京路步行街", "外滩"]
     session = _session(client, agent, sid)
     assert session.site_list_preconfirm is False

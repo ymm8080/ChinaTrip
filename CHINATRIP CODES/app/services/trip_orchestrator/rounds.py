@@ -774,9 +774,11 @@ class RoundsMixin:
         - 「去掉/不要 X」= 只取消点到名的，其余保留；
         - 「加上/加入 X」= 只加入点到名的备选，其余保留；
         - 「必去：A、B」= 重新点名整份保留清单，没提到的按取消；
-        - 2026-12-09 点名 opt-in（仅生成前候选卡）：自由文本里读出点名
-          （LLM 或确定性内核别名）= 只点到的进必去+钉住，其余预选降级为
-          普通候选、不默认必去；已排行程的清单轮维持追加语义；
+        - 2026-12-10 点名与分档（仅生成前候选卡）：自由文本里读出点名
+          （LLM 或确定性内核别名）= 点名集必去+生成后钉住+点名披露；必去/
+          心愿单只收「点名 + 手工点选 + 心愿」三档，默认预选是普通候选、
+          不进必去也不进心愿单（用户令「预选不是必去心愿单」）；已排行程
+          的清单轮维持追加语义；
         - 都读不出就重问，整轮保持打开。"""
         from app.services.agent.plan import (
             _SITE_EXCLUDE_RE,
@@ -816,14 +818,16 @@ class RoundsMixin:
         if parsed is not None:
             mandatory, _optional = parsed
             if _SITE_SPLIT_RE.search(text) and mandatory:
-                # 「必去：A、B」= 重新点名整份保留清单。preplan（2026-12-09）
-                # 与自由点名同口径：点到的必去+钉住、沉默降级普通候选；已排
-                # 行程的清单轮维持重定义语义——没提到的按取消。
+                # 「必去：A、B」：preplan（2026-12-10）= A、B 必去+钉住，其余
+                # 预选照旧候选（点名是加档不是排除——保守读法，误判不整盘
+                # 排除）；已排行程的清单轮维持重定义语义（没提到的按取消）。
                 if session.plan is None and getattr(
                     session, "site_list_preconfirm", False
                 ):
                     return await self._confirm_plan_sites(
-                        session, mandatory, opt_in=mandatory
+                        session,
+                        pending + [m for m in mandatory if m not in pending],
+                        opt_in=mandatory,
                     )
                 return await self._confirm_plan_sites(session, mandatory)
         else:
@@ -832,14 +836,16 @@ class RoundsMixin:
                 if session.plan is None and getattr(
                     session, "site_list_preconfirm", False
                 ):
-                    # 2026-12-09 用户令「点名的才必去，沉默≠全选 must」，仅
-                    # 生成前候选卡（preplan）：LLM 读出的点名按 opt-in 确认——
-                    # 点到的进必去+钉住，其余预选降级为普通候选（不进排除项，
-                    # 引擎仍可自动填充），不再默认整份必去。旧口径的实锤恶果：
-                    # 「shanghai i want to hv 黄浦江游船」生成出 42 个匿名必去，
-                    # 点名的游船反而无钉无位、落进「想去」（it-579aa0f54e9c 案）。
+                    # 2026-12-10 用户令：打字点名 = 点名集必去+生成后钉住+点名
+                    # 披露；确认名单照旧=规划集（预选默认全量，沉默≠拒绝），
+                    # 但必去只收点名/手工点选/心愿——预选不进必去心愿单。
+                    # 旧口径实锤恶果：「shanghai i want to hv 黄浦江游船」把
+                    # 42 个预选全量升成必去心愿单，点名的游船反而无钉无位、
+                    # 落进「想去」（it-579aa0f54e9c 案）。
                     return await self._confirm_plan_sites(
-                        session, mandatory, opt_in=mandatory
+                        session,
+                        pending + [m for m in mandatory if m in alt_names],
+                        opt_in=mandatory,
                     )
                 # 已排行程的清单轮维持追加语义（2026-11-29 拍板，旧测试
                 # test_typed_llm_named_sites_are_additive_not_a_redefinition
@@ -862,7 +868,11 @@ class RoundsMixin:
                 # 绝不默认全选生成。
                 named = await self._named_preplan_picks(session, text, all_names)
                 if named:
-                    return await self._confirm_plan_sites(session, named, opt_in=named)
+                    return await self._confirm_plan_sites(
+                        session,
+                        pending + [n for n in named if n in alt_names],
+                        opt_in=named,
+                    )
         question = self._site_confirm_question(session, reask=True, source="plan")
         session.history.append(ChatMessage(role="assistant", content=question))
         return session, question, None
@@ -963,9 +973,17 @@ class RoundsMixin:
             # 首版行程还没排——确认 = 定必去名单 + 未勾的预选点记「不想去」
             # （预选与引擎候选池同源，不排除会被自动选回），然后此刻才跑
             # 完整生成。卡是秒级出的，引擎的 3 分钟留给确认之后。
-            # opt_in（2026-12-09）：打字点名的 opt-in 确认——未勾=未点名≠拒绝。
+            # opt_in=打字点名集；added=手工点选（未纳入点选/手填）——两者
+            # 连同心愿构成「必去/心愿单」档，默认预选只是普通候选
+            # （2026-12-10 用户令「预选不是必去心愿单」）。
             return await self._confirm_preplan(
-                session, picked, unchecked, unmatched, echo=echo, opt_in=opt_in
+                session,
+                picked,
+                unchecked,
+                unmatched,
+                echo=echo,
+                opt_in=opt_in,
+                added=added,
             )
         # 容量扣减（2026-12-04 用户令「不是，按以下优先级取景点」）：同城按
         # 优先级排名取前 cap 个——手填先占位，其次心愿单，再次已排，最后备选；
@@ -1214,16 +1232,17 @@ class RoundsMixin:
         *,
         echo: bool = False,
         opt_in: list[str] | None = None,
+        added: list[str] | None = None,
     ) -> tuple[PlanSession, str, ChangeSummary | None]:
-        """生成前清单轮的落点（plan=None）：确认名单整份并入必去（心愿/
-        备选/手填都在 picked 里），未勾的预选点记入排除项防选点自动选回；
-        清单关闸后此刻才跑完整生成——首屏回复=生成结果或生成期披露。
+        """生成前清单轮的落点（plan=None）：确认名单=规划集（未勾的预选点
+        记入排除项防选点自动选回），但必去/心愿单只收「点名 + 手工点选 +
+        心愿」三档（2026-12-10 用户令「预选不是必去心愿单」）——默认预选
+        只是普通候选，由引擎按需填充，不进必去也不进心愿单；清单关闸后
+        此刻才跑完整生成——首屏回复=生成结果或生成期披露。
 
-        opt_in（2026-12-09 用户令「点名的才必去，沉默≠全选 must」）：打字
-        点名的 opt-in 确认——picked=点名集，其余预选只是「没被点名」而不是
-        「被拒绝」：不记排除项，降级为普通候选由引擎按需填充；生成后点名
-        集里已排上的点钉住（引擎缝不跑 legacy _add_must_visits 钉卡，这里
-        是统一的钉卡权威）。"""
+        opt_in=打字点名集（必去档）：生成后已排上的点钉住（引擎缝不跑
+        legacy _add_must_visits 钉卡，这里是统一的钉卡权威），没排上的
+        点名如实披露；added=手工点选集（未纳入点选/手填，心愿单档）。"""
         from app.services.agent.plan import _same_site
 
         if echo:
@@ -1242,15 +1261,28 @@ class RoundsMixin:
                 )
             )
         if unchecked and opt_in is None:
-            # opt_in：未点名≠拒绝（见 docstring），降级为普通候选即可，
-            # 不记「不想去」——否则一句话点名会把 41 个候选全打进排除项。
+            # 点名流（opt_in 非空）里「没点名」≠「拒绝」：预选保持默认候选
+            # 身份、不记排除——用户只加了档，其余该怎么样就怎么样
+            # （2026-12-10 用户令）。纯确认流点掉的预选仍按未确认记排除。
             avoid = list(session.avoid_sites or [])
             for name in unchecked:
                 if not any(_same_site(name, a) for a in avoid):
                     avoid.append(name)
             session.avoid_sites = avoid
+        wish_names = [
+            n for names in (session.pending_site_wishes or {}).values() for n in names
+        ]
+        affirmed = list(
+            dict.fromkeys(
+                [
+                    *(n for n in (opt_in or []) if str(n or "").strip()),
+                    *(s for s in (added or []) if s not in (opt_in or [])),
+                    *wish_names,
+                ]
+            )
+        )
         session.must_visits = list(
-            dict.fromkeys([*(session.must_visits or []), *picked])
+            dict.fromkeys([*(session.must_visits or []), *affirmed])
         )
         session.pending_sites = []
         session.pending_site_alts = {}
@@ -1260,6 +1292,7 @@ class RoundsMixin:
         session.site_list_preconfirm = False
         session.state = "ready"
         session = await self._generate_v0(session)
+        placed_named: list[str] = []
         if opt_in and session.plan is not None:
             named = [str(n or "").strip() for n in opt_in if str(n or "").strip()]
 
@@ -1281,6 +1314,8 @@ class RoundsMixin:
                 for item in day.items:
                     if _is_site_card(item) and _named_hit(str(item.name or "")):
                         item.pinned = True
+                        if str(item.name) not in placed_named:
+                            placed_named.append(str(item.name))
         if session.state == "resto_confirm":
             return session, session.history[-1].content, None
         notes = [
@@ -1290,26 +1325,45 @@ class RoundsMixin:
             )
             for _w in unmatched
         ]
-        if opt_in:
-            reply = L(
-                f"已按你点名的景点生成行程（{session.days} 天，"
-                f"{'、'.join(session.cities)}）——「{'、'.join(opt_in)}」已设为"
-                "必去并钉住；其余候选你没点名，按普通推荐排入、不再默认必去。"
-                "下面的假设标注可以直接告诉我要改哪里。",
-                f"Itinerary ready for {session.days} days in "
-                f"{', '.join(session.cities)} — '{', '.join(opt_in)}' set as "
-                "must-go and pinned; the other candidates you didn't name are "
-                "filled as ordinary picks, not musts. Tell me what to change "
-                "under the assumptions below.",
+        reply = L(
+            f"已按你确认的景点生成行程（{session.days} 天，"
+            f"{'、'.join(session.cities)}），下面的假设标注可以直接告诉我"
+            "要改哪里。",
+            f"Itinerary ready for {session.days} days in "
+            f"{', '.join(session.cities)} based on the sights you confirmed — "
+            "tell me what to change under the assumptions below.",
+        )
+        zh_parts: list[str] = []
+        en_parts: list[str] = []
+        if placed_named:
+            zh_parts.append(f"「{'、'.join(placed_named)}」已设为必去并钉住")
+            en_parts.append(f"'{', '.join(placed_named)}' set as must-go and pinned")
+        missed_named = [
+            n for n in (opt_in or []) if not any(_same_site(n, p) for p in placed_named)
+        ]
+        if missed_named:
+            zh_parts.append(
+                f"「{'、'.join(missed_named)}」当天容量排不下，已列入「想去」"
+                "（见下方假设）"
             )
-        else:
-            reply = L(
-                f"已按你确认的景点生成行程（{session.days} 天，"
-                f"{'、'.join(session.cities)}），下面的假设标注可以直接告诉我"
-                "要改哪里。",
-                f"Itinerary ready for {session.days} days in "
-                f"{', '.join(session.cities)} based on the sights you confirmed — "
-                "tell me what to change under the assumptions below.",
+            en_parts.append(
+                f"'{', '.join(missed_named)}' didn't fit this time and stays "
+                "on the want-to list (see assumptions)"
+            )
+        _manual = [
+            s
+            for s in (added or [])
+            if s not in (opt_in or []) and not any(_same_site(s, w) for w in wish_names)
+        ]
+        if _manual:
+            zh_parts.append(f"手工点选的「{'、'.join(_manual)}」已加入心愿单")
+            en_parts.append(
+                f"manually picked '{', '.join(_manual)}' added to the wishlist"
+            )
+        if zh_parts:
+            reply += L(
+                "——" + "；".join(zh_parts) + "。",
+                " — " + "; ".join(en_parts) + ".",
             )
         if notes:
             reply += L(f"（{'；'.join(notes)}）", f" ({'; '.join(notes)})")

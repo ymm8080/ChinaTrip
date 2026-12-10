@@ -86,9 +86,11 @@ def test_preconfirm_confirm_runs_generation_once_with_picks():
             session, ["上海博物馆", "城隍庙"], extra={"上海": ["城隍庙"]}
         )
     )
-    # 确认名单整份进必去（手填补点同权），未勾的预选点记排除
+    # 2026-12-10 用户令「预选不是必去心愿单」：必去/心愿单只收手工点选
+    # （手填/未纳入点选）/心愿/点名——默认预选只是普通候选；显式点掉的
+    # 预选仍记排除
     assert calls, "generation must run exactly once at confirm time"
-    assert calls[0][0] == ["上海博物馆", "城隍庙"]
+    assert calls[0][0] == ["城隍庙"]
     assert calls[0][1] == ["豫园", "南京路步行街", "外滩"]
     assert session.site_list_preconfirm is False
     assert session.sites_confirmed is True

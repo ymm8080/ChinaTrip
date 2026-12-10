@@ -8,12 +8,15 @@
 全部进 must_visits（心愿单/必去）。用户判词：「IT IS THE OPPOSITE
 BEHAVIOR」——点名的才必去，沉默≠全选 must。
 
-新语义（rounds.py `_answer_plan_site_confirm` / `_confirm_preplan`）：
-- LLM 读出点名 = 用户 opt-in：点到的进必去，生成后钉住；其余预选降级
-  为普通候选（不进排除项、引擎仍可自动填充），不再默认整份必去；
-- LLM 死（R86 配额死）时 `_NAMED_WISH_RE` 意愿标记 + 底库内核别名
-  （match_text_names）确定性兜底，同一 opt-in 语义；
-- 纯确认句（「可以」）维持卡面契约（默认预选全量放行），不属本修复。
+新语义（2026-12-10 用户令修正「预选不是必去心愿单」，
+rounds.py `_answer_plan_site_confirm` / `_confirm_preplan`）——三档分流：
+- 打字点名（LLM 读出或 `_NAMED_WISH_RE` 意愿标记 + 底库内核别名确定性
+  兜底，LLM 死也成立）= 点名集必去 + 生成后钉住 + 回复点名披露；
+- 手工点选/手填/心愿（added + pending_site_wishes）= 心愿单档进
+  must_visits（引擎优先排入），回复披露「已加入心愿单」；
+- 默认预选 = 只是普通候选：确认名单照旧全量进规划集、被点掉才记排除，
+  但不再整份进必去心愿单——引擎按需填充，排不下就是普通推荐没选上。
+已排行程的清单轮维持追加/重定义语义，不属本修复。
 """
 
 from __future__ import annotations
@@ -135,7 +138,7 @@ def test_named_message_opts_in_named_only_and_pins() -> None:
     assert calls, "generation must run (opt-in confirm)"
     # 只点到的进必去——其余预选不再是匿名默认必去
     assert calls[0][0] == [_CRUISE]
-    # 未点名≠拒绝：不记「不想去」，引擎仍可自动填充推荐
+    # 未点名≠拒绝：不记「不想去」，预选保持默认候选身份、引擎仍可填充
     assert calls[0][1] == []
     # 生成后点名点钉住
     placed = [i for d in session.plan.days for i in d.items]
@@ -169,8 +172,8 @@ def test_named_message_llm_dead_uses_core_alias_fallback() -> None:
     assert placed[0].pinned is True
 
 
-def test_keep_all_message_still_confirms_defaults() -> None:
-    """纯确认句「可以」= 卡面契约：默认预选全量放行（本修复不动这条）。"""
+def test_keep_all_confirms_defaults_without_making_them_musts() -> None:
+    """纯确认句「可以」= 规划集全量放行（卡面契约），但预选不进必去心愿单。"""
     agent = _agent()
     session = _session()
     _open(agent, session)
@@ -180,7 +183,48 @@ def test_keep_all_message_still_confirms_defaults() -> None:
         agent._answer_plan_site_confirm(session, "可以")
     )
     assert calls, "explicit keep-all confirm must generate"
-    assert calls[0][0] == ["上海博物馆", "豫园", _CRUISE, "外滩"]
+    # 2026-12-10 用户令「预选不是必去心愿单」：默认预选只是普通候选
+    assert calls[0][0] == []
+    assert calls[0][1] == []
+    assert session.pending_sites == []
+    assert "已按你确认的景点生成行程" in reply
+
+
+def test_manual_pick_via_confirm_goes_to_wishlist_tier() -> None:
+    """手工点选（added 档，如 API 点选未纳入备选）进心愿单档、回复披露。"""
+    agent = _agent()
+    session = _session()
+    _open(agent, session)
+    calls = _fake_generate(agent, placed=["田子坊"])
+
+    session, reply, _change = asyncio.run(
+        agent._confirm_preplan(
+            session,
+            ["上海博物馆", "豫园", _CRUISE, "外滩"],
+            [],
+            [],
+            added=["田子坊"],
+        )
+    )
+    assert calls[0][0] == ["田子坊"]
+    assert "心愿单" in reply
+    placed = [i for d in session.plan.days for i in d.items]
+    # added 档不钉卡（钉卡是点名档的待遇）
+    assert [(i.name, i.pinned) for i in placed] == [("田子坊", False)]
+
+
+def test_preseeded_wish_counts_as_wishlist_tier() -> None:
+    """开局吸收的 pending_site_wishes 与手工点选同档：进心愿单、不整份升必去。"""
+    agent = _agent()
+    session = _session()
+    _open(agent, session)
+    session.pending_site_wishes = {"上海": ["田子坊"]}
+    calls = _fake_generate(agent, placed=["田子坊"])
+
+    session, reply, _change = asyncio.run(
+        agent._answer_plan_site_confirm(session, "可以")
+    )
+    assert calls[0][0] == ["田子坊"]
     assert "已按你确认的景点生成行程" in reply
 
 
@@ -258,6 +302,26 @@ def test_explicit_preplan_list_pins_named() -> None:
     placed = [i for d in session.plan.days for i in d.items]
     assert placed[0].pinned is True
     assert "必去并钉住" in reply
+
+
+def test_named_missed_gets_disclosed() -> None:
+    """点名但生成没排上：回复如实披露「容量排不下、列入想去」。"""
+    agent = _agent()
+    session = _session()
+    _open(agent, session)
+    calls = _fake_generate(agent, placed=[])
+
+    async def fake_split(text, sites):
+        return [_CRUISE], [], True
+
+    agent._split_site_answer = fake_split  # type: ignore[method-assign]
+
+    session, reply, _change = asyncio.run(
+        agent._answer_plan_site_confirm(session, "i want to hv 黄浦江游船")
+    )
+    assert calls[0][0] == [_CRUISE]
+    assert "容量排不下" in reply
+    assert _CRUISE in reply
 
 
 def test_source_gate_no_smoke_prefix_conditions() -> None:
