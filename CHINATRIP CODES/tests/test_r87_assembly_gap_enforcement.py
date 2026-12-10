@@ -428,7 +428,7 @@ def test_enforce_must_sighting_past_day_end_aborts_day():
     a = _visit("v1", "大足石刻", 7, time(15, 0), time(19, 0), loc=LOC_A, must=True)
     b = _visit("v2", "洪崖洞", 7, time(19, 0), time(21, 0), loc=LOC_B, must=True)
     plan = _plan([(7, "重庆", [a, b])])
-    notes = enforce_travel_gaps(plan)
+    enforce_travel_gaps(plan)
     # 必去顺延越 21:00 不得交付：整日回滚，原时刻（合法窗）原样保留。
     assert b.start_time.hour * 60 + b.start_time.minute == 19 * 60
     for day in plan.days:
