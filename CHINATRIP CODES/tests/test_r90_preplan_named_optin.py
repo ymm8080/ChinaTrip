@@ -251,9 +251,7 @@ def test_explicit_preplan_list_pins_named() -> None:
     calls = _fake_generate(agent, placed=[_CRUISE])
 
     session, reply, _change = asyncio.run(
-        agent._answer_plan_site_confirm(
-            session, "必去：黄浦江游览（东方明珠码头）"
-        )
+        agent._answer_plan_site_confirm(session, "必去：黄浦江游览（东方明珠码头）")
     )
     assert calls[0][0] == [_CRUISE]
     assert calls[0][1] == []
@@ -268,6 +266,9 @@ def test_source_gate_no_smoke_prefix_conditions() -> None:
 
     rounds = (
         pathlib.Path(__file__).parent.parent
-        / "app" / "services" / "trip_orchestrator" / "rounds.py"
+        / "app"
+        / "services"
+        / "trip_orchestrator"
+        / "rounds.py"
     )
     assert b"smoke-" not in rounds.read_bytes()

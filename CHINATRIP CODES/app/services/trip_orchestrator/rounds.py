@@ -862,9 +862,7 @@ class RoundsMixin:
                 # 绝不默认全选生成。
                 named = await self._named_preplan_picks(session, text, all_names)
                 if named:
-                    return await self._confirm_plan_sites(
-                        session, named, opt_in=named
-                    )
+                    return await self._confirm_plan_sites(session, named, opt_in=named)
         question = self._site_confirm_question(session, reask=True, source="plan")
         session.history.append(ChatMessage(role="assistant", content=question))
         return session, question, None
