@@ -121,7 +121,8 @@ _SITE_LIST_SYSTEM_ID_PREFIXES = (
 _SITE_LIST_MAX_ALTS = 12  # 每城「未纳入」备选上限
 _SITE_LIST_ALT_POOL = 40  # 取引擎候选池同源的头部若干行
 # 每城每天能排的景点上限：与 cp-sat 模型同口径（model/c09_c16.py
-# SIGHT_CAP_PER_DAY=4（2026-12-06 系統恢復每日上限，避免初選過多）。清單卡用它算「本城还能排几个」，超选按它扣减并
+# SIGHT_CAP_PER_DAY=4（2026-12-06 系統恢復每日上限，避免初選過多）。清單卡
+# 用它算「本城还能排几个」，超选按它扣减并
 # 明确告诉用户扣了哪些（2026-12-03 用户令「超出安排容量要回应扣减」）。
 _SITE_CAP_PER_DAY = 4
 # 清单轮打字回答的保守读法：「去掉 X」只取消点到的、「加上 X」只加入点到的。
@@ -131,6 +132,17 @@ _PLAN_DROP_RE = re.compile(
     re.IGNORECASE,
 )
 _PLAN_ADD_RE = re.compile(r"加上|加入|再加|添加|\b(?:add|include)\b", re.IGNORECASE)
+# 2026-12-09 点名 opt-in 的意愿标记：无 add/drop 关键词、但带「想要/
+# 想去」类心愿语气的打字回答，LLM 死（R86 配额死）时靠它触发确定性
+# 内核别名兜底。
+# 注意不含裸「要」——「不要/要去别的」类否定或疑问句不能被误判成点名。
+_NAMED_WISH_RE = re.compile(
+    r"想去|想要|要去|想逛|想玩|想参观|想体验|想有|心仪|种草"
+    r"|\b(?:want|wanna|wish|hope|prefer|love)\b"
+    r"|\b(?:would\s+like|feel\s+like)\b"
+    r"|\bhave\b",
+    re.IGNORECASE,
+)
 
 
 def _site_list_round_open(session) -> bool:
@@ -758,12 +770,16 @@ class RoundsMixin:
         self, session: PlanSession, text: str
     ) -> tuple[PlanSession, str, ChangeSummary | None]:
         """清单轮的打字回答，按保守口径读（误判一次就整盘排除，代价太高）：
-        - 纯确认句（「确认」「可以」）= 原样放行；
+        - 纯确认句（「确认」「可以」）= 原样放行（默认预选全量=卡面契约）；
         - 「去掉/不要 X」= 只取消点到名的，其余保留；
         - 「加上/加入 X」= 只加入点到名的备选，其余保留；
         - 「必去：A、B」= 重新点名整份保留清单，没提到的按取消；
+        - 2026-12-09 点名 opt-in（仅生成前候选卡）：自由文本里读出点名
+          （LLM 或确定性内核别名）= 只点到的进必去+钉住，其余预选降级为
+          普通候选、不默认必去；已排行程的清单轮维持追加语义；
         - 都读不出就重问，整轮保持打开。"""
         from app.services.agent.plan import (
+            _SITE_EXCLUDE_RE,
             _SITE_SPLIT_RE,
             _match_site_names,
             _parse_site_answer,
@@ -800,20 +816,89 @@ class RoundsMixin:
         if parsed is not None:
             mandatory, _optional = parsed
             if _SITE_SPLIT_RE.search(text) and mandatory:
-                # 「必去：A、B」= 重新点名整份保留清单，没提到的按取消；
-                # 只写「可选：…」没点必去的不猜——落到下面重问。
+                # 「必去：A、B」= 重新点名整份保留清单。preplan（2026-12-09）
+                # 与自由点名同口径：点到的必去+钉住、沉默降级普通候选；已排
+                # 行程的清单轮维持重定义语义——没提到的按取消。
+                if session.plan is None and getattr(
+                    session, "site_list_preconfirm", False
+                ):
+                    return await self._confirm_plan_sites(
+                        session, mandatory, opt_in=mandatory
+                    )
                 return await self._confirm_plan_sites(session, mandatory)
         else:
             mandatory, _optional, ok = await self._split_site_answer(text, all_names)
             if ok and mandatory:
-                # LLM 读出的名单一律按追加理解（点到的备选加入）：「长城必去」
-                # 说的是长城，不是「只留长城」——整份重点名只认上面的显式列单。
+                if session.plan is None and getattr(
+                    session, "site_list_preconfirm", False
+                ):
+                    # 2026-12-09 用户令「点名的才必去，沉默≠全选 must」，仅
+                    # 生成前候选卡（preplan）：LLM 读出的点名按 opt-in 确认——
+                    # 点到的进必去+钉住，其余预选降级为普通候选（不进排除项，
+                    # 引擎仍可自动填充），不再默认整份必去。旧口径的实锤恶果：
+                    # 「shanghai i want to hv 黄浦江游船」生成出 42 个匿名必去，
+                    # 点名的游船反而无钉无位、落进「想去」（it-579aa0f54e9c 案）。
+                    return await self._confirm_plan_sites(
+                        session, mandatory, opt_in=mandatory
+                    )
+                # 已排行程的清单轮维持追加语义（2026-11-29 拍板，旧测试
+                # test_typed_llm_named_sites_are_additive_not_a_redefinition
+                # 钉死）：「长城必去」只加入长城，绝不整盘重定义。
                 return await self._confirm_plan_sites(
                     session, pending + [m for m in mandatory if m in alt_names]
                 )
+            if (
+                not ok
+                and session.plan is None
+                and getattr(session, "site_list_preconfirm", False)
+                and _NAMED_WISH_RE.search(text or "")
+                and not _SITE_EXCLUDE_RE.search(text or "")
+            ):
+                # LLM 死（R86 配额死）时的确定性兜底（仅 preplan）：否定句
+                # 先被 _SITE_EXCLUDE_RE 闸掉（「i don't want 豫园」绝不能
+                # 反向 opt-in 成必去+钉住）。底库内核
+                # 别名把口语点名绑回候选真名（「黄浦江游船」→「黄浦江游览（东
+                # 方明珠码头）」），同样按 opt-in 走；仍读不出→落到下面重问，
+                # 绝不默认全选生成。
+                named = await self._named_preplan_picks(session, text, all_names)
+                if named:
+                    return await self._confirm_plan_sites(
+                        session, named, opt_in=named
+                    )
         question = self._site_confirm_question(session, reask=True, source="plan")
         session.history.append(ChatMessage(role="assistant", content=question))
         return session, question, None
+
+    async def _named_preplan_picks(
+        self, session: PlanSession, text: str, all_names: list[str]
+    ) -> list[str]:
+        """LLM 死时的确定性点名兜底（2026-12-09 点名 opt-in 的另一半）：
+        用底库 match_text_names 的中英内核口径，把消息文本里出现的候选内核
+        绑回候选真名。只认候选名单内的点（库中其它行不当点名），返回候选名
+        子集（保持 all_names 行序）。调用方必须用 _NAMED_WISH_RE 先确认
+        文本带点名意愿，疑问/闲聊句不进这里。"""
+        store = getattr(self, "_poi_details", None)
+        match_text_names = getattr(store, "match_text_names", None)
+        if match_text_names is None or not (text or "").strip() or not all_names:
+            return []
+        import asyncio
+
+        from app.services.agent.plan import _same_site
+
+        rows: list[dict] = []
+        for city in list(session.cities or []):
+            try:
+                hits = await asyncio.to_thread(match_text_names, city, text)
+                rows.extend(hits or [])
+            except Exception:
+                continue
+        if not rows:
+            return []
+        return [
+            cand
+            for cand in all_names
+            if any(_same_site(cand, str(r.get("name") or "")) for r in rows)
+        ]
 
     async def _confirm_plan_sites(
         self,
@@ -822,6 +907,7 @@ class RoundsMixin:
         *,
         echo: bool = False,
         extra_cities: dict[str, list[str]] | None = None,
+        opt_in: list[str] | None = None,
     ) -> tuple[PlanSession, str, ChangeSummary | None]:
         """清单确认轮的落点：没改 → 直接放行已排好的那版；有改 → 取消的
         删卡并记入排除（同时撤出必去，防重排回魂），加入的按必去插进现有
@@ -879,8 +965,9 @@ class RoundsMixin:
             # 首版行程还没排——确认 = 定必去名单 + 未勾的预选点记「不想去」
             # （预选与引擎候选池同源，不排除会被自动选回），然后此刻才跑
             # 完整生成。卡是秒级出的，引擎的 3 分钟留给确认之后。
+            # opt_in（2026-12-09）：打字点名的 opt-in 确认——未勾=未点名≠拒绝。
             return await self._confirm_preplan(
-                session, picked, unchecked, unmatched, echo=echo
+                session, picked, unchecked, unmatched, echo=echo, opt_in=opt_in
             )
         # 容量扣减（2026-12-04 用户令「不是，按以下优先级取景点」）：同城按
         # 优先级排名取前 cap 个——手填先占位，其次心愿单，再次已排，最后备选；
@@ -1128,10 +1215,17 @@ class RoundsMixin:
         unmatched: list[str],
         *,
         echo: bool = False,
+        opt_in: list[str] | None = None,
     ) -> tuple[PlanSession, str, ChangeSummary | None]:
         """生成前清单轮的落点（plan=None）：确认名单整份并入必去（心愿/
         备选/手填都在 picked 里），未勾的预选点记入排除项防选点自动选回；
-        清单关闸后此刻才跑完整生成——首屏回复=生成结果或生成期披露。"""
+        清单关闸后此刻才跑完整生成——首屏回复=生成结果或生成期披露。
+
+        opt_in（2026-12-09 用户令「点名的才必去，沉默≠全选 must」）：打字
+        点名的 opt-in 确认——picked=点名集，其余预选只是「没被点名」而不是
+        「被拒绝」：不记排除项，降级为普通候选由引擎按需填充；生成后点名
+        集里已排上的点钉住（引擎缝不跑 legacy _add_must_visits 钉卡，这里
+        是统一的钉卡权威）。"""
         from app.services.agent.plan import _same_site
 
         if echo:
@@ -1149,7 +1243,9 @@ class RoundsMixin:
                     ),
                 )
             )
-        if unchecked:
+        if unchecked and opt_in is None:
+            # opt_in：未点名≠拒绝（见 docstring），降级为普通候选即可，
+            # 不记「不想去」——否则一句话点名会把 41 个候选全打进排除项。
             avoid = list(session.avoid_sites or [])
             for name in unchecked:
                 if not any(_same_site(name, a) for a in avoid):
@@ -1166,6 +1262,27 @@ class RoundsMixin:
         session.site_list_preconfirm = False
         session.state = "ready"
         session = await self._generate_v0(session)
+        if opt_in and session.plan is not None:
+            named = [str(n or "").strip() for n in opt_in if str(n or "").strip()]
+
+            def _named_hit(item_name: str) -> bool:
+                # 钉卡=铁律 19 强约束，匹配从宽收紧（审阅者 R90-②）：精确
+                # 名归一相等，或双向子串且短名 ≥5 字——防「豫园」误钉
+                # 「豫园商城」这类宽松 _same_site 命中。
+                a = str(item_name or "").strip()
+                if not a:
+                    return False
+                for b in named:
+                    if a == b:
+                        return True
+                    if min(len(a), len(b)) >= 5 and (a in b or b in a):
+                        return True
+                return False
+
+            for day in session.plan.days:
+                for item in day.items:
+                    if _is_site_card(item) and _named_hit(str(item.name or "")):
+                        item.pinned = True
         if session.state == "resto_confirm":
             return session, session.history[-1].content, None
         notes = [
@@ -1175,14 +1292,27 @@ class RoundsMixin:
             )
             for _w in unmatched
         ]
-        reply = L(
-            f"已按你确认的景点生成行程（{session.days} 天，"
-            f"{'、'.join(session.cities)}），下面的假设标注可以直接告诉我"
-            "要改哪里。",
-            f"Itinerary ready for {session.days} days in "
-            f"{', '.join(session.cities)} based on the sights you confirmed — "
-            "tell me what to change under the assumptions below.",
-        )
+        if opt_in:
+            reply = L(
+                f"已按你点名的景点生成行程（{session.days} 天，"
+                f"{'、'.join(session.cities)}）——「{'、'.join(opt_in)}」已设为"
+                "必去并钉住；其余候选你没点名，按普通推荐排入、不再默认必去。"
+                "下面的假设标注可以直接告诉我要改哪里。",
+                f"Itinerary ready for {session.days} days in "
+                f"{', '.join(session.cities)} — '{', '.join(opt_in)}' set as "
+                "must-go and pinned; the other candidates you didn't name are "
+                "filled as ordinary picks, not musts. Tell me what to change "
+                "under the assumptions below.",
+            )
+        else:
+            reply = L(
+                f"已按你确认的景点生成行程（{session.days} 天，"
+                f"{'、'.join(session.cities)}），下面的假设标注可以直接告诉我"
+                "要改哪里。",
+                f"Itinerary ready for {session.days} days in "
+                f"{', '.join(session.cities)} based on the sights you confirmed — "
+                "tell me what to change under the assumptions below.",
+            )
         if notes:
             reply += L(f"（{'；'.join(notes)}）", f" ({'; '.join(notes)})")
         session.history.append(ChatMessage(role="assistant", content=reply))
