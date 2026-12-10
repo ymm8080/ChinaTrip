@@ -718,10 +718,10 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                 # 离店时刻 + 1h 上限车程 → 首站不早于此（8:30 + 60 = 9:30）
                 required = max(required, _hhmm_of(_pm_morning) + int(_pm_gap))
                 pending_morning_missing = None
-            # 观光日终闸（2026-12-09 用户拍板）：顺延/吸附不得把日间观光卡推
-            # 过 21:00（it-579aa0f54e9c Day8 M50 21:37、Day2 798 21:30 实报）：
-            # 可选卡让位、保护卡（必去/钉/场次）整日回滚。cap=None（餐/住/
-            # 交通/演出/钉住/夜游/场次）走原有 21:30 软线 + 23:00 硬顶。
+            # 观光最晚开场闸（2026-12-09 拍板，12-10 明确为开场时刻）：顺延/
+            # 吸附不得把日间观光卡推到 21:00 后才开场（20:30 开场玩到 22:00
+            # 合法；it-579aa0f54e9c Day8 M50 21:37 属 21:00 后开场）：可选卡让位、
+            # 保护卡（必去/钉/场次）整日回滚。cap=None 走原有 21:30 软线+23:00 硬顶。
             cap = sightseeing_day_end_cap(cur)
             if _hhmm_of(cur) < required:
                 if (
@@ -747,10 +747,10 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                     new_start = snap
                 else:
                     new_start = required
-                if new_start is not None and cap is not None and new_start + dur > cap:
-                    # 顺延/吸附后仍超日终闸：可选卡让位退场，保护卡整日回滚
+                if new_start is not None and cap is not None and new_start >= cap:
+                    # 顺延/吸附后仍超最晚开场闸：可选卡让位退场，保护卡整日回滚
                     # （保留原合法时刻，交校验器诚实点名——不交付 21:00 之后
-                    # 的假行程）。演出（cap=None）不在此分支。
+                    # 才开场的假行程）。演出（cap=None）不在此分支。
                     if (
                         getattr(cur, "must", False)
                         or cur.pinned
@@ -762,7 +762,7 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                     dropped.append(cur)
                     notes.append(
                         f"第{day.day}天「{cur.name}」按车程间隔顺延后超出"
-                        "日终 21:00，已让位"
+                        "21:00 最晚开场，已让位"
                     )
                     continue  # 不更新链（视同此卡不存在）
                 if new_start is not None:

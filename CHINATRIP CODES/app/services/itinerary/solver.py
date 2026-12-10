@@ -805,14 +805,15 @@ _DAY_END_EXEMPT_CATEGORIES = frozenset(
 
 
 def sightseeing_day_end_cap(item: VisitItem) -> int | None:
-    """观光件日终上限（2026-12-09 用户拍板）：日间观光须在 21:00 前收尾；
-    None = 不受日终闸。
+    """观光件 21:00 最晚开场闸（2026-12-09 用户拍板，2026-12-10 明确
+    为开场时刻而非收尾时刻）：观光卡不得 21:00 后才开场，但 20:30
+    开场玩到 22:00 合法；None = 不受此闸。
 
-    与入场闸（generic_entry_cap）互补：入场闸管「几点前必须开场」，日终
-    闸管「几点前必须结束」。夜属性（bvt=evening/sunset）**不豁免**——
-    外滩这类夜景卡同样 21:00 收口（用户点名：可以排晚一点，但不能排过
-    21:00 日终）。餐/住/交通/转场/演出、夜游班次、用户钉住时刻（铁律 19）
-    不属于日间观光，返回 None 不拦。
+    与入场闸（generic_entry_cap）互补：入场闸管大点「几点前必须入场」，
+    本闸管全部日间观光「几点后不再开场」。夜属性（bvt=evening/sunset）
+    **不豁免**——外滩这类夜景卡同样 21:00 后不再开场，但开场在 21:00
+    前即可按自身时长收尾。餐/住/交通/转场/演出、夜游班次、用户钉住时刻
+    （铁律 19）返回 None 不拦。
     """
     if item.pinned and item.start_time is not None:
         return None
@@ -825,33 +826,16 @@ def sightseeing_day_end_cap(item: VisitItem) -> int | None:
     return DAY_END_MINUTES
 
 
-def sightseeing_end_minutes(item: VisitItem) -> int | None:
-    """观光卡收尾分钟（wrap-safe）：优先 ``start + 时长``；没有时长才退回
-    ``end_time``，结束早于开始按跨午夜 +24h。
-
-    为什么不复用 ``_item_end_minutes``：后者直接读 ``end_time`` 不回绕，
-    20:30-00:30 这种卡会被读成「29 分钟收尾」，日终闸与越午夜闸都漏判。
-    """
-    if item.start_time is None:
-        return None
-    start = item.start_time.hour * 60 + item.start_time.minute
-    dur = int(item.duration_minutes or 0)
-    if dur > 0:
-        return start + dur
-    if item.end_time is not None:
-        end = item.end_time.hour * 60 + item.end_time.minute
-        return end + 24 * 60 if end < start else end
-    return start
-
-
 def enforce_sightseeing_day_end(
     plan: ItineraryPlan, *, demote_musts: bool = False
 ) -> list[str]:
-    """观光 21:00 日终闸（**唯一实现**，2026-12-09 用户拍板）。
+    """观光 21:00 最晚开场闸（**唯一实现**，2026-12-09 用户拍板，
+    2026-12-10 明确为开场时刻而非收尾时刻）。
 
-    日间观光须在 21:00 前收尾：``start >= 21:00`` 或 ``start + 时长 > 21:00``
-    即越闸（餐/住/交通/转场/演出/夜游/钉住时刻由 sightseeing_day_end_cap
-    豁免）。夜属性（bvt=evening/sunset）不豁免——外滩这类夜景卡同样收口。
+    日间观光 ``start >= 21:00`` 即越闸，20:30 开场玩到 22:00 不拦
+    （餐/住/交通/转场/演出/夜游/钉住时刻由 sightseeing_day_end_cap
+    豁免）。夜属性（bvt=evening/sunset）不豁免——外滩这类夜景卡同样
+    21:00 后不再开场。
 
     用户实报 it-579aa0f54e9c：Day4 长安十二时辰 21:29、Day8 M50 21:37——
     装配期右推（push_after_intercity/reseat/顺延）与出站自由餐填充都会把
@@ -862,7 +846,7 @@ def enforce_sightseeing_day_end(
     ``_audit_must_coverage`` 的 rescue 顶回白天窗；营救不了再诚实落
     unplaced。非必去直接移出转想排（reason=day_overflow）并披露。
     ``demote_musts=True`` 用于**交付副本**（已是终态、没有营救机会）：
-    必去同样移入 unplaced，宁可明说排不下，也不交付 21:00 之后的假行程。
+    必去同样移入 unplaced，宁可明说排不下，也不交付 21:00 后才开场的假行程。
     幂等：清时刻/移出后不再命中。
     """
     evicted: list[tuple[int, VisitItem]] = []
@@ -877,8 +861,7 @@ def enforce_sightseeing_day_end(
             )
             if cap is not None:
                 start = it.start_time.hour * 60 + it.start_time.minute
-                end = sightseeing_end_minutes(it)
-                if start >= cap or (end is not None and end > cap):
+                if start >= cap:
                     if getattr(it, "must", False) and not demote_musts:
                         it.start_time = None
                         it.end_time = None
@@ -905,12 +888,12 @@ def enforce_sightseeing_day_end(
             )
         ]
         notes.append(
-            "第%d天「%s」排到了 21:00 日终之后，已移出行程转想排——"
+            "第%d天「%s」排到了 21:00 之后才开场，已移出行程转想排——"
             "可改约白天时段或指定其他天" % (day_no, it.name)
         )
     for it in stripped_musts:
         notes.append(
-            "「%s」超出 21:00 日终（日间观光收尾闸），必去留在行程内待白天"
+            "「%s」超出 21:00（日间观光最晚开场闸），必去留在行程内待白天"
             "时段重排" % it.name
         )
     return notes

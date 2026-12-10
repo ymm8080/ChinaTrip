@@ -16495,9 +16495,11 @@ def _probe_visit_slot(
     if cap is not None and cap_max is not None:
         cap = min(cap, cap_max)
     sight_end_cap = sightseeing_day_end_cap(visit)
-    end_limit = min(day_end, sight_end_cap) if sight_end_cap is not None else day_end
+    # 21:00 是最晚开场闸（start < cap），不是收尾闸：20:30 开场玩到 22:00 合法；
+    # 调用方的 day_end（如 21:30/23:00）仍约束收尾。
     if (
-        t + dur <= end_limit
+        t + dur <= day_end
+        and (sight_end_cap is None or t < sight_end_cap)
         and (cap is None or t <= cap)
         and _fits_hours_window(hours, t, dur)
         and _city_side_ok(xfer_windows, visit, t, dur)

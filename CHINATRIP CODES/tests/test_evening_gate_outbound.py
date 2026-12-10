@@ -88,7 +88,7 @@ def test_open_form_allday_text_exempt_entry_but_day_end_gates():
     # 入场闸放行（全天营业文本豁免 16:30）。
     assert _evict_evening_gate_breachers(plan) == []
     assert [i.name for i in plan.days[0].items] == ["田子坊"]
-    # 日终闸收口（21:00 后不得有日间观光）。
+    # 21:00 最晚开场闸（22:43 才开场 → 越闸移出；21:00 前开场玩到 23 点合法）。
     notes = _evict_past_day_end_sights(plan)
     assert notes and "田子坊" in notes[0] and "21:00" in notes[0]
     assert plan.days[0].items == []

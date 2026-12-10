@@ -569,8 +569,8 @@ def rescue_entry_gated_musts(
         for must in stripped:
             dur = int(must.duration_minutes or 120)
             cap = generic_entry_cap(must, None)
-            # 观光日终闸（2026-12-09）：营救同样不得把日间观光顶过 21:00
-            # ——否则入场闸剥掉的外滩类夜属性必去会被塞回晚场填充窗。
+            # 观光最晚开场闸（2026-12-09，12-10 明确为开场时刻）：营救同样
+            # 不得把日间观光顶到 21:00 后才开场（开场在 21:00 前可玩到晚上）。
             day_end = sightseeing_day_end_cap(must)
             placed = False
             for fill in fills:
@@ -590,7 +590,7 @@ def rescue_entry_gated_musts(
                 start = max(fs, prev_end + 30)
                 if cap is not None and start > cap:
                     continue
-                if day_end is not None and start + dur > day_end:
+                if day_end is not None and start >= day_end:
                     continue
                 # 后一卡开场 = 最晚须收
                 next_start = 24 * 60

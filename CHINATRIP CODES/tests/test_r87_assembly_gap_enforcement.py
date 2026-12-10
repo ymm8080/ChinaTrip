@@ -413,8 +413,8 @@ def test_enforce_session_anchored_show_rolls_back_when_no_session_fits():
 
 def test_enforce_overflow_drops_optional_card():
     """顺延把可选晚卡顶过 21:00 → 让位留痕；保护卡不动。"""
-    a = _visit("v1", "大足石刻", 7, time(15, 0), time(19, 0), loc=LOC_A, must=True)
-    b = _visit("v2", "洪崖洞", 7, time(19, 0), time(21, 0), loc=LOC_B)
+    a = _visit("v1", "大足石刻", 7, time(15, 0), time(20, 30), loc=LOC_A, must=True)
+    b = _visit("v2", "洪崖洞", 7, time(20, 30), time(21, 30), loc=LOC_B)
     plan = _plan([(7, "重庆", [a, b])])
     notes = enforce_travel_gaps(plan)
     names = [i.name for d in plan.days for i in d.items]
@@ -422,15 +422,23 @@ def test_enforce_overflow_drops_optional_card():
     assert any("21:00" in n and "让位" in n for n in notes)
     assert not _gap_violations(plan)
 
+    a2 = _visit("v1", "大足石刻", 7, time(15, 0), time(19, 0), loc=LOC_A, must=True)
+    b2 = _visit("v2", "洪崖洞", 7, time(19, 0), time(21, 0), loc=LOC_B)
+    plan2 = _plan([(7, "重庆", [a2, b2])])
+    enforce_travel_gaps(plan2)
+    assert [i.name for i in plan2.days[0].items] == ["大足石刻", "洪崖洞"]
+    assert b2.start_time == time(19, 30)
+    assert b2.end_time == time(21, 30)
+
 
 def test_enforce_must_sighting_past_day_end_aborts_day():
     """必去观光顺延越 21:00 → 整日回滚（不交付 >21:00 假时刻），交校验器点名。"""
-    a = _visit("v1", "大足石刻", 7, time(15, 0), time(19, 0), loc=LOC_A, must=True)
-    b = _visit("v2", "洪崖洞", 7, time(19, 0), time(21, 0), loc=LOC_B, must=True)
+    a = _visit("v1", "大足石刻", 7, time(15, 0), time(20, 30), loc=LOC_A, must=True)
+    b = _visit("v2", "洪崖洞", 7, time(20, 30), time(21, 30), loc=LOC_B, must=True)
     plan = _plan([(7, "重庆", [a, b])])
     enforce_travel_gaps(plan)
     # 必去顺延越 21:00 不得交付：整日回滚，原时刻（合法窗）原样保留。
-    assert b.start_time.hour * 60 + b.start_time.minute == 19 * 60
+    assert b.start_time.hour * 60 + b.start_time.minute == 20 * 60 + 30
     for day in plan.days:
         for i in day.items:
             if i.start_time is None:
@@ -439,7 +447,7 @@ def test_enforce_must_sighting_past_day_end_aborts_day():
             e = s + (i.duration_minutes or 60)
             cap = sightseeing_day_end_cap(i)
             if cap is not None:
-                assert e <= cap, f"{i.name} 交付到 {e} > 21:00 日终"
+                assert s < cap, f"{i.name} 交付到 {s} >= 21:00 最晚开场闸"
 
 
 def test_enforce_idempotent():
@@ -499,7 +507,7 @@ def test_night_card_pushed_later_when_last_item_runs_late():
     a = _visit(
         "v1", "大足石刻", 7, time(14, 0), time(19, 0), loc=LOC_A, must=True, city="重庆"
     )
-    b = _visit("v2", "洪崖洞", 7, time(19, 0), time(21, 0), loc=LOC_B, city="重庆")
+    b = _visit("v2", "洪崖洞", 7, time(21, 0), time(22, 30), loc=LOC_B, city="重庆")
     night = _visit(
         "hotel-night-d7",
         "🏨 回酒店·夜间休息",

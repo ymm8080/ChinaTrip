@@ -213,7 +213,7 @@ def test_dinner_band_yields_to_evening_sights_and_night_cruises():
     )
 
 
-def test_probe_respects_sightseeing_day_end_cap():
+def test_probe_respects_sightseeing_latest_start_gate():
     plain = _sight("普通馆", dur=150, hours="08:00-22:00", start=None)
     # 19:00 起 150 分钟 = 21:30 收尾，越过 21:00 观光日终闸 → 不可落位
     assert (

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""观光日终闸（2026-12-09 用户拍板）：日间观光不得排过 21:00。
+"""观光 21:00 最晚开场闸（2026-12-09 拍板，2026-12-10 明确为开场时刻）。
 
 会话 it-5fb55be2345c Day7 实录：田子坊 22:43-00:13、外滩 00:43-02:05。
 入场闸只拦「几点开场」，夜属性（外滩 bvt=evening）又整类豁免，于是夜景
@@ -70,13 +70,11 @@ def test_evening_bvt_past_day_end_stripped_for_must():
 
 
 def test_non_must_past_day_end_evicted():
-    """非必去 20:50-22:10 越 21:00 → 移出转想排 reason=day_overflow。"""
+    """非必去 20:50-22:10（21:00 前已开场）不越闸，合法保留到 22:10。"""
     plan = _plan([_v("x", "某夜景点", time(20, 50), time(22, 10), cat="park")])
-    notes = _evict_past_day_end_sights(plan)
-    assert notes and "21:00" in notes[0]
-    assert plan.days[0].items == []
-    assert plan.unplaced and plan.unplaced[0].reason == "day_overflow"
-    assert plan.unplaced[0].name == "某夜景点"
+    assert _evict_past_day_end_sights(plan) == []
+    assert [i.name for i in plan.days[0].items] == ["某夜景点"]
+    assert not plan.unplaced
 
 
 def test_start_after_day_end_evicted():
@@ -92,15 +90,15 @@ def test_within_day_end_kept():
 
 
 def test_allday_text_non_street_subject_to_day_end():
-    """2026-12-09 二拍：全天营业文本豁免 16:30 入场闸，但 21:00 日终闸
-    照收——田子坊 19:30-21:40（00:00-24:00）超收尾即移出转想排。"""
+    """全天营业文本豁免 16:30 入场闸，21:00 前开场即可玩到晚上——
+    田子坊 19:30-21:40（00:00-24:00）合法保留；21:15 才开场才移出。"""
     plan = _plan(
         [
             _v(
                 "tzf",
                 "田子坊",
-                time(19, 30),
-                time(21, 40),
+                time(21, 15),
+                time(22, 40),
                 cat="ancient_town",
                 opening_hours="周一至周日 00:00-24:00具体营业状态以当天开放情况为准",
             )
@@ -142,7 +140,27 @@ def test_exempt_non_sightseeing_kept():
 
 
 def test_idempotent_second_run_clean():
-    plan = _plan([_v("x", "晚点", time(20, 50), time(22, 10), cat="park")])
+    plan = _plan([_v("x", "晚点", time(21, 15), time(22, 10), cat="park")])
     assert _evict_past_day_end_sights(plan)
     assert _evict_past_day_end_sights(plan) == []
     assert len(plan.unplaced) == 1
+
+
+def test_evening_must_starting_before_2100_kept_even_past_2200():
+    """用户明确 21:00 是开场闸不是收尾闸：必去夜景 20:30-22:10 不清时刻。"""
+    plan = _plan(
+        [
+            _v(
+                "bund",
+                "外滩",
+                time(20, 30),
+                time(22, 10),
+                cat="attraction",
+                best_visit_time="evening",
+                must=True,
+            )
+        ]
+    )
+    assert _evict_past_day_end_sights(plan) == []
+    assert plan.days[0].items[0].start_time == time(20, 30)
+    assert not plan.unplaced
