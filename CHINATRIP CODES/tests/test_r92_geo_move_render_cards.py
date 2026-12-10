@@ -269,3 +269,51 @@ def test_fast_turn_output_branch_sweeps_orphan_render_cards():
         "fast-turn 出站旁路未过 _sweep_orphan_render_cards，脏本体仍会直达前端"
     )
     assert fast_turn_expr not in src
+
+
+def test_fallback_cursor_snaps_to_opening_hours_after_orphan_sweep():
+    """清掉幽灵班车后，07:45 晨卡 + 09:30 开门的钟鼓楼吸附到 09:30 落位。"""
+    from app.services.agent.plan import _fallback_sequence_times
+    from app.services.itinerary.pipeline import drop_orphan_render_cards
+
+    items = [
+        _hotel_morning(1),
+        _visit(
+            "access-out-v1",
+            "🚌 去程",
+            116.40,
+            39.90,
+            day=1,
+            start=time(9, 0),
+            minutes=98,
+        ),
+        _visit("v8", "钟鼓楼", 116.397, 39.940, day=1, start=None, minutes=90),
+        _visit(
+            "meal-dinner-1",
+            "晚饭",
+            116.39,
+            39.93,
+            day=1,
+            start=time(18, 27),
+            minutes=45,
+            category="food",
+        ),
+    ]
+    items[1].synthetic = True
+    items[3].opening_hours = "10:00-21:00"
+    items[2].poi_id = "ct_北京_60"
+    items[
+        2
+    ].opening_hours = (
+        "3月26日至10月25日 09:30-17:30开放；10月26日至12月31日 09:30-16:30开放"
+    )
+    items[0].anchor_location = GeoPoint(lon=116.4074, lat=39.9042)
+    plan = ItineraryPlan(
+        itinerary_id="it-test-r92-hours-snap",
+        cities=["北京"],
+        days=[DayPlan(day=1, base_city="北京", items=items)],
+    )
+    drop_orphan_render_cards(plan)
+    _fallback_sequence_times(plan)
+    moved = _by_id(plan, "v8")
+    assert moved.start_time is not None and moved.start_time >= time(9, 30)

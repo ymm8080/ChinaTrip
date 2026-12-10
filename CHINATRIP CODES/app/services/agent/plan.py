@@ -14498,6 +14498,20 @@ def _fallback_sequence_times(
                         continue
                 hours = hours_by_poi.get(visit.poi_id)
                 cap = generic_entry_cap(visit, hours)
+                # 普通观光点游标落在开门前/午休空档时，吸附到能装下整段的
+                # 下一营业窗起点（此前只给演出齐场；清掉孤儿班车后 07:45 晨卡
+                # + 09:30 开门点会在 09:00 探针失败而留无时刻卡）。
+                if hours is not None and not _fits_hours_window(hours, t, dur):
+                    _snap_open = next(
+                        (
+                            o
+                            for o, c in _merged_hours_segments(hours)
+                            if o >= t and o + dur <= c and (cap is None or o <= cap)
+                        ),
+                        None,
+                    )
+                    if _snap_open is not None:
+                        t = _snap_open
                 # ②组合贴排提升：成员落位优先贴排已排成员——先试紧贴
                 # 成员尾（partner_end）再试紧贴成员头（partner_start-dur）；
                 # 贴排位被腿窗/禁入区挤走即判定组合目标失效，回落常规游标
