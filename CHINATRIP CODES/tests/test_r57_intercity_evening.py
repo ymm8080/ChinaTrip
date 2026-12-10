@@ -188,13 +188,18 @@ def test_move_transfer_to_previous_day_with_render_only_anchor():
     d1 = session.plan.days[0]
     assert any(i.item_id == "t89" for i in d1.items)
     assert next(i for i in d1.items if i.item_id == "t89").day == 1
-    # 当天景点「点 v1」留在第 1 天且保留原时刻（腿已退到它之后）
-    kept = next((i for i in d1.items if i.item_id == "v1"), None)
-    assert kept is not None, "拖腿不该吞掉当天景点"
     leg = next(i for i in d1.items if i.item_id == "t89")
     # 手动挪动：出发时刻按时刻表固定（mock MU1001 09:00），不再按邻卡退格
     assert leg.start_time == time(9, 0)
     assert leg.end_time == time(12, 0)
+    # 2026-12-10 R92 语义更新：腿钉在 09:00 后，上海当天上午容量为 0
+    # （离城缓冲 90 分钟、日始 08:30），全天基准城又被重算为成都——
+    # 「点 v1」再硬留在第 1 天只会拿到一张假时刻的混城卡（旧行为）。
+    # 归位闸把它移出去想去并披露：不吞掉 = 留痕 + 披露，不是静默消失。
+    kept = next((i for i in d1.items if i.item_id == "v1"), None)
+    assert kept is None, "09:00 起飞的当天上午无容量，上海卡不该焊在成都天"
+    assert any(u.name == "点 v1" for u in session.plan.unplaced)
+    assert any("点 v1" in str(n) for n in notes)
 
 
 def test_move_transfer_drop_at_day_end_lands_evening():

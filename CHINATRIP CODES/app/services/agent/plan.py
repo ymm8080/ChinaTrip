@@ -2139,7 +2139,7 @@ def _retime_transfer_at_drop(day: DayPlan, leg: TransferItem) -> int | None:
     return start
 
 
-def _resync_day_base_cities(plan, *, from_day: int) -> list[str]:
+def _resync_day_base_cities(plan, *, from_day: int) -> tuple[list[str], list[int]]:
     """腿换天后，按腿序重算每天归属哪座城（2026-12-04）。
 
     盘面口径（与生成端一致，见用户实录 D3 北京→成都 base=成都、D9 重庆→上海
@@ -2159,6 +2159,7 @@ def _resync_day_base_cities(plan, *, from_day: int) -> list[str]:
         return []
     legs.sort(key=lambda t: t[0])
     notes: list[str] = []
+    changed_days: list[int] = []
     for day in plan.days:
         if day.day < from_day:
             continue
@@ -2178,7 +2179,8 @@ def _resync_day_base_cities(plan, *, from_day: int) -> list[str]:
             )
         )
         day.base_city = want
-    return notes
+        changed_days.append(day.day)
+    return notes, changed_days
 
 
 def _transfer_insert_index_by_time(day: DayPlan, leg: TransferItem) -> int:
@@ -17078,9 +17080,14 @@ def _day_city_capacity(day: DayPlan, city: str) -> int:
     骨架只说明「这天会路过那座城」；出发日 09:00 起飞的城市其实只剩
     半小时（2026-11-22 外滩案：修一次错误的正解不是把它挪到「上海出发
     日」，那天根本没有可玩时间）。口径：
-    - 基准城：有出城腿 → 发车前（扣 90 离城缓冲）；无出城腿 → 全天空档；
+    - 出发城（任一跨城腿的 from_city）：最早出城腿发车前（扣 90 离城缓冲），
+      不要求当天基准城就是出发城——腿换天后的分割日（基准城=到达城）上午
+      同样属于出发城（2026-12-10 用户纠正 R92：「上午西安、下午飞、晚上
+      上海」；旧口径把出发城前半程捆绑基准城，分割日上午容量恒 0，上午卡
+      被误归位、上午空档永不补点）；
+    - 基准城且无出城腿：全天空档；
     - 到达城：落地后（扣 150 落地缓冲）到日终。
-    两者取大。
+    三者取大。
     """
     key = _norm_city_key(city)
     if not key:
@@ -17101,11 +17108,10 @@ def _day_city_capacity(day: DayPlan, city: str) -> int:
             out_dep = start if out_dep is None else min(out_dep, start)
         if _norm_city_key(it.to_city) == key:
             arrived = end if arrived is None else min(arrived, end)
-    if _norm_city_key(day.base_city) == key:
-        if out_dep is not None:
-            cap = max(cap, max(0, out_dep - 90 - day_start))
-        else:
-            cap = max(cap, _day_free_minutes(day))
+    if out_dep is not None:
+        cap = max(cap, max(0, out_dep - 90 - day_start))
+    elif _norm_city_key(day.base_city) == key:
+        cap = max(cap, _day_free_minutes(day))
     if arrived is not None:
         cap = max(cap, max(0, day_end - (arrived + 150)))
     return cap
@@ -17162,9 +17168,26 @@ def _enforce_city_coherence(plan: ItineraryPlan) -> list[str]:
             if str(getattr(item, "category", "") or "") in ("food", "hotel"):
                 continue
             city = _resolve_city_key(plan, item.city)
-            if not city or _day_hosts_city_skeleton(day, city):
+            if not city:
                 continue
             dur = int(item.duration_minutes or DEFAULT_VISIT_MINUTES)
+            if _day_hosts_city_skeleton(day, city):
+                # R92（2026-12-10 腿换天改城案 it-7f0a52bb129c 实录）：骨架
+                # 豁免收紧——「路过骨架」不等于「这天留得出时间给那座城」。
+                # 09:00 起飞的出发城当天容量 0，旧豁免把外城灰卡（无时刻）
+                # 永久焊在改城日（西安四卡躺上海天无人归位）。口径：只有
+                # 「卡在外城天 + 无时刻 + 当天对该城容量不足」三件齐才归位；
+                # 已排时的卡（时刻合规归时链闸管）与本城天（基准城==卡城）
+                # 一律不动——后者是本闸在 home 日间幂等稳定、不来回震荡的
+                # 关键（存量会话每次开档重放同一判定）。
+                if not _day_city_skeleton(day):
+                    continue  # 空骨架无从判断，维持放行
+                if _norm_city_key(day.base_city) == city:
+                    continue
+                if item.start_time is not None:
+                    continue
+                if _day_city_capacity(day, city) >= dur:
+                    continue
             hosts = [
                 d
                 for d in plan.days
@@ -18437,6 +18460,8 @@ def _fill_leftover_with_diverse_sights(
     bench: list[UnplacedCandidate] | None = None,
     morning_only: bool = False,
     reopen_days: set[int] | None = None,
+    refill_days: set[int] | None = None,
+    include_musts: bool = False,
     day1_floor_minutes: int | None = None,
 ) -> list[str]:
     """景点排完、餐卡排完之后，用空余时间补「类型多样」的下一个景点。
@@ -18458,6 +18483,7 @@ def _fill_leftover_with_diverse_sights(
     """
     notes: list[str] = []
     reopen = set(reopen_days or ())
+    refill = set(refill_days or ())
     # 披露标记只锁「已经补过的那几天」：开档把晨卡回拨日始后上午空出来的
     # 天（_day_opening_hole）仍然要补一次（2026-11-16 上海案）。
     filled = any(
@@ -18476,7 +18502,7 @@ def _fill_leftover_with_diverse_sights(
             except ValueError:
                 day_wd = None
         if (filled or morning_only) and not (
-            _day_opening_hole(day) or day.day in reopen
+            _day_opening_hole(day) or day.day in reopen or day.day in refill
         ):
             continue
         # 一天最多 4 张观光卡（2026-11-16 上海案）：补点是加法，不能再往
@@ -18582,8 +18608,10 @@ def _fill_leftover_with_diverse_sights(
                 if (u.category or "") not in ("food", "hotel")
                 # R59b：必去来源件不补——必去要么带时刻在场、要么在想去
                 # 区诚实披露；被当普通填充卡加回=心愿假排+横幅失声
-                # （c89b6e81 案：故宫 extras-8 回魂）。
-                and not getattr(u, "must", False)
+                # （c89b6e81 案：故宫 extras-8 回魂）。R92 改城补点是
+                # 豁免：include_musts 下必去真实落卡带时刻、从想去消名，
+                # 不是假排；默认口径不变。
+                and (include_musts or not getattr(u, "must", False))
                 # R59b：当天闭馆闸——周一闭馆件不进周一空档。
                 and (
                     day_wd is None
@@ -18708,6 +18736,13 @@ def _fill_leftover_with_diverse_sights(
 
             pool.sort(
                 key=lambda u: (
+                    # R92：改城补点必去最优先——用户点名的必去先于一切
+                    # 填充件占空档（只在 include_musts 的改城径生效）。
+                    *(
+                        (0 if getattr(u, "must", False) else 1,)
+                        if include_musts
+                        else ()
+                    ),
                     # ① 有口碑（rating>0）的 INTL 集合优先 ② 体验类（SHOW/
                     # 喝茶/按摩等）③ 其余；同层内先「当天还没有的类型」，再按
                     # 档位/评分（2026-11-17 用户「补点也要看 priority 与
@@ -18741,6 +18776,7 @@ def _fill_leftover_with_diverse_sights(
                     category=cand.category,
                     city=cand.city or (plan.cities[0] if plan.cities else ""),
                     day=day.day,
+                    must=bool(getattr(cand, "must", False)),
                     duration_minutes=dur,
                     tier=cand.tier,
                     site_rank=getattr(cand, "site_rank", None),
@@ -18778,14 +18814,30 @@ def _fill_leftover_with_diverse_sights(
                 plan.unplaced = [u for u in plan.unplaced if u is not cand]
                 if bench:
                     bench[:] = [b for b in bench if b is not cand]
-                notes.append(
-                    L(
-                        f"第{day.day}天还有空档，按类型多样性补了「{probe_item.name}」"
-                        f"（{probe_item.start_time:%H:%M}）",
-                        f'Day {day.day} had spare time — added "{probe_item.name}" '
-                        f"({probe_item.start_time:%H:%M}) for variety",
+                if getattr(cand, "must", False):
+                    # R92 改城必去落位：披露口径与填充件区分（必去不是
+                    # 「多样性补点」，是腿换天后的真实排入）。措辞不写
+                    # 「改城后为某城」——改城日可能是「上午出发城、腿后
+                    # 到达城」的分割日（用户 2026-12-10 纠正），只说腿调整。
+                    notes.append(
+                        L(
+                            f"第{day.day}天城际交通调整后，已把必去"
+                            f"「{probe_item.name}」排入"
+                            f"（{probe_item.start_time:%H:%M}）",
+                            f"After the intercity move, must-visit "
+                            f'"{probe_item.name}" was scheduled on day '
+                            f"{day.day} ({probe_item.start_time:%H:%M})",
+                        )
                     )
-                )
+                else:
+                    notes.append(
+                        L(
+                            f"第{day.day}天还有空档，按类型多样性补了「{probe_item.name}」"
+                            f"（{probe_item.start_time:%H:%M}）",
+                            f'Day {day.day} had spare time — added "{probe_item.name}" '
+                            f"({probe_item.start_time:%H:%M}) for variety",
+                        )
+                    )
                 if flex_note:
                     # 收缩/容忍的披露单独一条（用户要知道这件为什么变短）
                     notes.append(flex_note)
@@ -37546,12 +37598,33 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
                     seq += 1
                     it.seq = seq
         notes = _reconcile_transfer_days(candidate, user_edit=True, keep_stranded=True)
+        city_shift_days: list[int] = []
         if src_day_no != new_day:
-            notes.extend(
-                _resync_day_base_cities(candidate, from_day=min(src_day_no, new_day))
+            resync_notes, city_shift_days = _resync_day_base_cities(
+                candidate, from_day=min(src_day_no, new_day)
             )
+            notes.extend(resync_notes)
+        if city_shift_days:
+            # R92 改城归位（2026-12-10 用户实录 it-7f0a52bb129c）：腿换天把
+            # 第6天基准城从西安改上海后，当天「路过骨架但已无时间」的外城
+            # 灰卡按容量挪回自己的城（与 GET 读闸同一道闸、幂等；必去可挪
+            # 不可删，无宿主天则原地留下待下轮 heal 营救）。
+            notes.extend(_enforce_city_coherence(candidate))
         _fallback_sequence_times(candidate, keep_list_order=True)
         reanchor_hotel_cards(candidate.days)
+        if city_shift_days:
+            # R92 改城补点（用户实录「航班拖到 day6 变上海后，day6/day7
+            # 没有任何上海补点」）：新占城的天 + 腿源天按空档补同城候选——
+            # 含未排必去（must_unseated 池真实落卡带时刻、从想去/未排
+            # 横幅消名）；用户已拖定的卡与顺序一律不动，补点只是填空档
+            # 的加法。排不进的候选留在想去，不静默丢。
+            notes.extend(
+                _fill_leftover_with_diverse_sights(
+                    candidate,
+                    refill_days=sorted({*city_shift_days, src_day_no}),
+                    include_musts=True,
+                )
+            )
         report = validate_plan(candidate, poi_hours=[])
         annotate_legs(candidate)
         self._replay_measured_legs(candidate)

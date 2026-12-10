@@ -277,9 +277,10 @@ async def apply_user_leg_numbers(
                 dst.items.insert(0, leg)
                 leg.day = new_day
                 changed = True
-                notes.extend(
-                    _resync_day_base_cities(candidate, from_day=min(src.day, new_day))
+                _rs_notes, _rs_shifted = _resync_day_base_cities(
+                    candidate, from_day=min(src.day, new_day)
                 )
+                notes.extend(_rs_notes)
         stamp = dep.strftime("%H:%M") if dep is not None else "?"
         notes.append(
             f"{from_city}→{to_city} 已按班次 {number} 排（第{new_day}天 "
