@@ -130,7 +130,6 @@ from app.services.itinerary.solver import (
     is_sessionless_show,
     is_show_banquet_item,
     show_session_starts,
-    sightseeing_day_end_cap,
     solve_plan,
     tight_cluster_split_violations,
 )
@@ -14899,67 +14898,17 @@ def _evict_past_day_end_sights(plan: ItineraryPlan) -> list[str]:
     会话 it-5fb55be2345c Day7 实录：田子坊被排 22:43-00:13、外滩被排
     00:43-02:05——入场闸只拦「几点开场」，不拦「几点收尾」，夜属性卡
     （外滩 bvt=evening）又整类豁免入场闸，于是夜景点被顺延到半夜。
-    本闸按 sightseeing_day_end_cap（solver 同源）收口：观光件 start≥21:00
-    或 start+时长>21:00 即越闸。餐/住/交通/转场/演出/夜游/用户钉住时刻
-    不属于日间观光，不拦（夜游班次、晚场演出仍可跨 21:00）。
-
-    R91 同口径（2026-12-05 用户拍板）：必去越闸不清场——先清时刻、留在
-    行程内，由 _audit_must_coverage 的 rescue_entry_gated_musts 顶进白天
-    窗；营救不了再由 demote_untimed_musts 诚实落 unplaced。非必去卡直接
-    移出转想排（reason=day_overflow）并披露。幂等：清时刻/移出后不再命中。
+    会话 it-579aa0f54e9c 又实报装配/出站填充把长安十二时辰推到 21:29、
+    M50 推到 21:37——所以闸只有一份实现，计划级、装配出口、交付副本
+    共用（solver.enforce_sightseeing_day_end），口径永不分叉。
 
     与 _evict_past_midnight_sights 分工：后者治越午夜（00:xx 回绕/
     23:59 钳制），本闸治 21:00-23:59 之间仍落在「当天内」的晚场观光。
+    R91：必去清时刻留行程待 audit 营救，非必去转想排。
     """
-    evicted: list[tuple[int, VisitItem]] = []
-    stripped_musts: list[VisitItem] = []
-    for day in plan.days:
-        keep = []
-        for it in day.items:
-            cap = (
-                sightseeing_day_end_cap(it)
-                if isinstance(it, VisitItem) and it.start_time is not None
-                else None
-            )
-            if cap is not None:
-                start = it.start_time.hour * 60 + it.start_time.minute
-                end = _item_end_minutes(it)
-                if start >= cap or (end is not None and end > cap):
-                    if getattr(it, "must", False):
-                        it.start_time = None
-                        it.end_time = None
-                        stripped_musts.append(it)
-                    else:
-                        evicted.append((day.day, it))
-                        continue
-            keep.append(it)
-        day.items = keep
-    notes = []
-    for day_no, it in evicted:
-        plan.unplaced = list(plan.unplaced or []) + [
-            UnplacedCandidate(
-                name=it.name,
-                name_en=getattr(it, "name_en", None),
-                poi_id=it.poi_id,
-                category=it.category,
-                duration_minutes=it.duration_minutes,
-                location=it.location,
-                city=it.city,
-                day_hint=day_no,
-                reason="day_overflow",
-                best_visit_time=getattr(it, "best_visit_time", None),
-            )
-        ]
-        notes.append(
-            "第%d天「%s」排到了 21:00 日终之后，已移出行程转想排——"
-            "可改约白天时段或指定其他天" % (day_no, it.name)
-        )
-    for it in stripped_musts:
-        notes.append(
-            "「%s」超出 21:00 日终（日间观光收尾闸），必去留在行程内待白天"
-            "时段重排" % it.name
-        )
-    return notes
+    from app.services.itinerary.solver import enforce_sightseeing_day_end
+
+    return enforce_sightseeing_day_end(plan)
 
 
 def _lunch_before_destination_visit(plan: ItineraryPlan) -> list[str]:

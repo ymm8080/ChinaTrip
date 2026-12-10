@@ -23,6 +23,7 @@ from app.services.itinerary.models import (
     VisitItem,
 )
 from app.services.itinerary.rules import travel_gap_needed, validate_plan
+from app.services.itinerary.solver import sightseeing_day_end_cap
 from app.services.trip_solver.assembly.materialize import (
     enforce_travel_gaps,
     push_after_intercity,
@@ -411,18 +412,34 @@ def test_enforce_session_anchored_show_rolls_back_when_no_session_fits():
 
 
 def test_enforce_overflow_drops_optional_card():
-    """顺延把可选晚卡顶过 21:30 → 让位留痕；保护卡不动。"""
-    a = _visit("v1", "大足石刻", 7, time(14, 0), time(19, 0), loc=LOC_A, must=True)
+    """顺延把可选晚卡顶过 21:00 → 让位留痕；保护卡不动。"""
+    a = _visit("v1", "大足石刻", 7, time(15, 0), time(19, 0), loc=LOC_A, must=True)
     b = _visit("v2", "洪崖洞", 7, time(19, 0), time(21, 0), loc=LOC_B)
-    opt = _visit(
-        "v3", "马戏城", 7, time(21, 0), time(22, 30), loc=LOC_C, category="show"
-    )
-    plan = _plan([(7, "重庆", [a, b, opt])])
+    plan = _plan([(7, "重庆", [a, b])])
     notes = enforce_travel_gaps(plan)
     names = [i.name for d in plan.days for i in d.items]
-    assert "马戏城" not in names
-    assert any("让位" in n for n in notes)
+    assert "洪崖洞" not in names
+    assert any("21:00" in n and "让位" in n for n in notes)
     assert not _gap_violations(plan)
+
+
+def test_enforce_must_sighting_past_day_end_aborts_day():
+    """必去观光顺延越 21:00 → 整日回滚（不交付 >21:00 假时刻），交校验器点名。"""
+    a = _visit("v1", "大足石刻", 7, time(15, 0), time(19, 0), loc=LOC_A, must=True)
+    b = _visit("v2", "洪崖洞", 7, time(19, 0), time(21, 0), loc=LOC_B, must=True)
+    plan = _plan([(7, "重庆", [a, b])])
+    notes = enforce_travel_gaps(plan)
+    # 必去顺延越 21:00 不得交付：整日回滚，原时刻（合法窗）原样保留。
+    assert b.start_time.hour * 60 + b.start_time.minute == 19 * 60
+    for day in plan.days:
+        for i in day.items:
+            if i.start_time is None:
+                continue
+            s = i.start_time.hour * 60 + i.start_time.minute
+            e = s + (i.duration_minutes or 60)
+            cap = sightseeing_day_end_cap(i)
+            if cap is not None:
+                assert e <= cap, f"{i.name} 交付到 {e} > 21:00 日终"
 
 
 def test_enforce_idempotent():
@@ -476,7 +493,9 @@ def test_night_card_reanchored_after_enforce():
 
 
 def test_night_card_pushed_later_when_last_item_runs_late():
-    """末件被顺延到夜卡之后时，夜卡随之后移（仍不得早于末件尾+30）。"""
+    """末件被顺延到夜卡之后时，夜卡随之后移（仍不得早于末件尾+30）。
+    2026-12-09：可选观光顺延越 21:00 日终 → 让位落行（不再用 21:30 软线），
+    末件不再跑到夜卡之后，夜卡原时刻（≥末件尾+30）原样保留、不被拉前。"""
     a = _visit(
         "v1", "大足石刻", 7, time(14, 0), time(19, 0), loc=LOC_A, must=True, city="重庆"
     )
@@ -499,7 +518,7 @@ def test_night_card_pushed_later_when_last_item_runs_late():
         if not i.item_id.startswith("hotel-night")
     )
     night_start = night.start_time.hour * 60 + night.start_time.minute
-    assert night_start > 21 * 60
+    assert night_start == 21 * 60
     assert night_start >= last_end + 30
 
 

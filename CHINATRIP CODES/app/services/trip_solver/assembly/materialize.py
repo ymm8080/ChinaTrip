@@ -496,8 +496,8 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
       最小重排；无坐标非换乘卡（餐占位等）与校验器同口径断链（不卡腿）。
     * 用户手钉/场次锚不挪（铁律 19）——挪不动就整日回滚，把违规留给
       校验器诚实点名（不制造更差的时刻表）。
-    * 日终：可选卡（非必去/非钉/非餐酒/无场次）顶过 21:30 让位留痕；
-      必去/餐/酒店可顺延到 23:00 硬顶，再超=整日回滚。
+    * 日终：可选卡（非必去/非钉/非餐酒/无场次）顶过日终软线让位留痕；
+      必去/餐/酒店可顺延到硬顶，再超=整日回滚。观光卡之软/硬线同源 sightseeing_day_end_cap（21:00 日终）：顺延不得把观光卡推过 21:00，否则「必去整日回滚 / 可选让位」闭环——不交付 21:00 之后的假行程；演出（cap=None）走原有口径。
     * 改动后夜卡按「末件尾+30」重贴（_clamp_chain_gaps 同口径）。
     幂等：间隔已合法即零动作。"""
     from ...itinerary.rules import (
@@ -505,6 +505,7 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
         morning_hotel_missing_gap,
         travel_gap_needed,
     )
+    from ...itinerary.solver import sightseeing_day_end_cap
 
     notes: list[str] = []
     day_end_soft = 21 * 60 + 30
@@ -568,6 +569,11 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                 # 离店时刻 + 1h 上限车程 → 首站不早于此（8:30 + 60 = 9:30）
                 required = max(required, _hhmm_of(_pm_morning) + int(_pm_gap))
                 pending_morning_missing = None
+            # 观光日终闸（2026-12-09 用户拍板）：顺延/吸附不得把日间观光卡推
+            # 过 21:00（it-579aa0f54e9c Day8 M50 21:37、Day2 798 21:30 实报）：
+            # 可选卡让位、保护卡（必去/钉/场次）整日回滚。cap=None（餐/住/
+            # 交通/演出/钉住/夜游/场次）走原有 21:30 软线 + 23:00 硬顶。
+            cap = sightseeing_day_end_cap(cur)
             if _hhmm_of(cur) < required:
                 if (
                     cur.pinned
@@ -577,6 +583,7 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                     aborted = True  # 钉/场次锚不挪——整日回滚，交校验点名
                     break
                 show_sessions = _show_session_anchor_starts(cur)
+                new_start: int | None = None
                 if show_sessions:
                     # 演出场次锚（R?-演出真场次不让位）：演出必须落真场次点
                     # ——场次信息在场（opening_hours「约11:00/14:00/17:00」/
@@ -588,15 +595,29 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                     if snap is None or snap + dur > day_end_hard:
                         aborted = True
                         break
-                    _set_hhmm(cur, snap, dur)
-                    moved.append(
-                        (
-                            str(cur.name or cur.item_id),
-                            str(getattr(cur, "name_en", "") or cur.name or cur.item_id),
-                        )
-                    )
+                    new_start = snap
                 else:
-                    _set_hhmm(cur, required, dur)
+                    new_start = required
+                if new_start is not None and cap is not None and new_start + dur > cap:
+                    # 顺延/吸附后仍超日终闸：可选卡让位退场，保护卡整日回滚
+                    # （保留原合法时刻，交校验器诚实点名——不交付 21:00 之后
+                    # 的假行程）。演出（cap=None）不在此分支。
+                    if (
+                        getattr(cur, "must", False)
+                        or cur.pinned
+                        or getattr(cur, "fixed_sessions", None)
+                    ):
+                        aborted = True
+                        break
+                    day.items.remove(cur)
+                    dropped.append(cur)
+                    notes.append(
+                        f"第{day.day}天「{cur.name}」按车程间隔顺延后超出"
+                        "日终 21:00，已让位"
+                    )
+                    continue  # 不更新链（视同此卡不存在）
+                if new_start is not None:
+                    _set_hhmm(cur, new_start, dur)
                     moved.append(
                         (
                             str(cur.name or cur.item_id),
@@ -605,7 +626,7 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                     )
             end = _hhmm_of(cur) + dur
             orig_start = orig[id(cur)][0].hour * 60 + orig[id(cur)][0].minute
-            if end > day_end_soft and _hhmm_of(cur) != orig_start:
+            if cap is None and end > day_end_soft and _hhmm_of(cur) != orig_start:
                 # 被本 pass 推过日终软线：可选卡让位，保护卡走硬顶
                 if (
                     not getattr(cur, "must", False)
@@ -1375,6 +1396,14 @@ def assemble(
     # R87：装配出口铁律 7 收口（attach_meal_cards 贴缝/push 游标/模型
     # 分钟级漂移造成的 0 分钟贴排在此归零，与校验器同一腿公式）。
     gap_notes = enforce_travel_gaps(plan)
+    # 观光日终闸（2026-12-09）：装配右推（push_after_intercity / reseat）与
+    # 顺延/餐卡贴缝都发生在它之后，最终出口再补一道 21:00 日终闸——
+    # 收口与交付口径共用 solver.enforce_sightseeing_day_end，不留 >21:00
+    # 的观光卡进出站。
+    from ...itinerary.solver import enforce_sightseeing_day_end
+
+    day_end_notes = enforce_sightseeing_day_end(plan)
+    gap_notes = list(gap_notes) + list(day_end_notes)
     _assembly_notes = list(getattr(plan, "assumptions", []) or [])
     plan = attach_alternatives(plan, snapshot)
     from ...itinerary.legs import annotate_legs
