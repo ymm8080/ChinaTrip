@@ -54,20 +54,14 @@ def _nearest_context(
     locs = [
         i
         for i in day.items
-        if isinstance(i, VisitItem)
-        and i is not meal
-        and _sight_location(i) is not None
+        if isinstance(i, VisitItem) and i is not meal and _sight_location(i) is not None
     ]
     prevs = [i for i in locs if _mins(i.end_time) <= start]
     nexts = [i for i in locs if _mins(i.start_time) >= end]
     prev = max(prevs, key=lambda i: _mins(i.end_time), default=None)
     nxt = min(nexts, key=lambda i: _mins(i.start_time), default=None)
     host = next(
-        (
-            i
-            for i in locs
-            if _mins(i.start_time) <= start and end <= _mins(i.end_time)
-        ),
+        (i for i in locs if _mins(i.start_time) <= start and end <= _mins(i.end_time)),
         None,
     )
     return prev, nxt, host
@@ -96,9 +90,7 @@ def fill_placeholder_meals(
         if not placeholders:
             continue
         used = {
-            str(i.poi_id)
-            for i in day.items
-            if isinstance(i, VisitItem) and i.poi_id
+            str(i.poi_id) for i in day.items if isinstance(i, VisitItem) and i.poi_id
         }
         for meal in placeholders:
             prev, nxt, host = _nearest_context(day, meal)

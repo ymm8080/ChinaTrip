@@ -571,12 +571,7 @@ def _plan_capacity_removals(day: DayPlan, soft: int) -> list[VisitItem]:
             or (item.category or "") in ("food", "hotel", "transport", "transfer")
         )
 
-    pool = [
-        i
-        for i in timed
-        if not protected(i)
-        and int(i.duration_minutes or 0) > 0
-    ]
+    pool = [i for i in timed if not protected(i) and int(i.duration_minutes or 0) > 0]
     # 非必去按名录秩降序（40/其它→30/5A→20→10→0）；同秩先删更晚卡
     # （兼容既有「顺延溢出的晚场可选卡让位」）；必去整体放最后。
     pool.sort(

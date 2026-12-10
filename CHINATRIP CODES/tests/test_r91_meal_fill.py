@@ -138,6 +138,7 @@ def test_nested_placeholder_meal_prefers_same_venue_and_stays_without_leg():
     assert meal.location is None
     assert meal.anchor_location is None
 
+
 def test_no_recommended_restaurant_keeps_free_meal_card():
     # R91 餐口径：普通餐厅可参与求解；但没有可推荐/可匹配餐厅时，餐卡
     # 必须退回自由餐卡（无 poi_id、无地址），不能静默消失。

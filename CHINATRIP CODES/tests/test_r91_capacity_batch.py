@@ -70,9 +70,7 @@ def test_capacity_removal_set_is_planned_before_real_deletion():
 def test_must_removed_by_capacity_is_user_visible():
     a = _site("v1", "必去甲", start=time(9, 0), end=time(13, 0), rank=0, must=True)
     b = _site("v2", "必去乙", start=time(13, 0), end=time(17, 0), rank=30, must=True)
-    c = _site(
-        "v3", "必去丙", start=time(17, 0), end=time(22, 30), rank=50, must=True
-    )
+    c = _site("v3", "必去丙", start=time(17, 0), end=time(22, 30), rank=50, must=True)
     plan = _plan([a, b, c])
 
     notes = enforce_travel_gaps(plan)

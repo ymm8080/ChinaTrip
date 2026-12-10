@@ -168,24 +168,20 @@ def add_c27_day_sequence(bundle: VarBundle, enriched: "EnrichedSnapshot") -> Non
             model.AddMinEquality(
                 first,
                 [
-                    pos[c.cid]
-                    + count * (1 - bundle.presence[(c.cid, day)])
+                    pos[c.cid] + count * (1 - bundle.presence[(c.cid, day)])
                     for c in group
                 ],
             )
             model.AddMaxEquality(
                 last,
                 [
-                    pos[c.cid]
-                    - count * (1 - bundle.presence[(c.cid, day)])
+                    pos[c.cid] - count * (1 - bundle.presence[(c.cid, day)])
                     for c in group
                 ],
             )
             members = {c.cid for c in group}
             for outside in (c for c in sites if c.cid not in members):
-                after = model.NewBoolVar(
-                    "c27_after_%d_%s_%s" % (day, key, outside.cid)
-                )
+                after = model.NewBoolVar("c27_after_%d_%s_%s" % (day, key, outside.cid))
                 before = model.NewBoolVar(
                     "c27_before_%d_%s_%s" % (day, key, outside.cid)
                 )
