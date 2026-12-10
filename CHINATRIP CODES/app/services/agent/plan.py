@@ -103,6 +103,7 @@ from app.services.itinerary.rules import (
 )
 from app.services.itinerary.solver import (
     _BEST_VISIT_WINDOWS,
+    _EVENING_OK_BEST,
     _GENERIC_ENTRY_CAP_MINUTES,
     AFTERNOON_START_MINUTES,
     BANQUET_SHOW_TEXT_MARKS,
@@ -129,7 +130,9 @@ from app.services.itinerary.solver import (
     is_same_venue_food_pair,
     is_sessionless_show,
     is_show_banquet_item,
+    night_cruise_signal,
     show_session_starts,
+    sightseeing_day_end_cap,
     solve_plan,
     tight_cluster_split_violations,
 )
@@ -16467,8 +16470,10 @@ def _probe_visit_slot(
     cap = generic_entry_cap(visit, hours)
     if cap is not None and cap_max is not None:
         cap = min(cap, cap_max)
+    sight_end_cap = sightseeing_day_end_cap(visit)
+    end_limit = min(day_end, sight_end_cap) if sight_end_cap is not None else day_end
     if (
-        t + dur <= day_end
+        t + dur <= end_limit
         and (cap is None or t <= cap)
         and _fits_hours_window(hours, t, dur)
         and _city_side_ok(xfer_windows, visit, t, dur)
@@ -16570,7 +16575,7 @@ def _place_with_flex(
         try:
             return _probe_visit_slot(
                 visit,
-                _with_meal_bands(wall_list, dur),
+                _with_meal_bands(wall_list, dur, visit),
                 xfer,
                 hours_by_poi,
                 day_end,
@@ -17796,12 +17801,26 @@ def _must_yield_ok(v: VisitItem, keep: VisitItem) -> bool:
 
 
 def _with_meal_bands(
-    fixed: list[tuple[int, int, object]], dur: int
+    fixed: list[tuple[int, int, object]],
+    dur: int,
+    visit: VisitItem | None = None,
 ) -> list[tuple[int, int, object]]:
-    """给落位探针补餐段保护带（短于 3 小时的件不许横跨饭点）。"""
+    """给落位探针补餐段保护带（短于 3 小时的件不许横跨饭点）。
+
+    R92（2026-12-10 用户令「SITES HAVE HIGHER PRIORITY THAN LUNCH DINNER」）：
+    夜属性件（bvt=evening/sunset/show）与夜游船只保留午餐带——晚餐占位是
+    软槽位，不得用 19:00-20:30 保护带把 18:00 后的夜游卡死；真餐厅卡仍是
+    硬墙，晚餐占位随后由 _retime_meal_placeholders 压缩/后移或诚实披露。
+    """
     if dur >= _MUST_MEAL_BLOCK_MIN_DUR:
         return fixed
-    return [*fixed, *((s, e, _MealBandAnchor()) for s, e in _MUST_MEAL_BLOCK_BANDS)]
+    evening_ok = visit is not None and (
+        str(getattr(visit, "best_visit_time", None) or "").strip().lower()
+        in _EVENING_OK_BEST
+        or is_night_cruise_item(visit)
+    )
+    bands = _MUST_MEAL_BLOCK_BANDS[:1] if evening_ok else _MUST_MEAL_BLOCK_BANDS
+    return [*fixed, *((s, e, _MealBandAnchor()) for s, e in bands)]
 
 
 def _must_anchor(day: DayPlan, musts: list[VisitItem]) -> VisitItem:
@@ -17957,7 +17976,7 @@ def _pin_musts_by_importance(
                     ]
                 got = _probe_visit_slot(
                     mv,
-                    _with_meal_bands(fixed, dur),
+                    _with_meal_bands(fixed, dur, mv),
                     xfer,
                     hours_by_poi,
                     day_end,
@@ -18654,6 +18673,11 @@ def _fill_leftover_with_diverse_sights(
                 # 无场次/无具体时段的演出不补（用户拍板「无场次演出不被提案」）
                 and not (
                     (u.category or "") in ("show", "performance", "entertainment")
+                    and not night_cruise_signal(
+                        str(u.name or ""),
+                        str(u.opening_hours or ""),
+                        str(u.best_visit_time or ""),
+                    )
                     and not _has_usable_time_info(getattr(u, "opening_hours", None))
                 )
             ]
@@ -18782,10 +18806,11 @@ def _fill_leftover_with_diverse_sights(
                     site_rank=getattr(cand, "site_rank", None),
                     location=cand.location,
                     best_visit_time=getattr(cand, "best_visit_time", None),
+                    opening_hours=getattr(cand, "opening_hours", None),
                 )
                 start = _probe_visit_slot(
                     probe_item,
-                    _with_meal_bands(walls, dur),
+                    _with_meal_bands(walls, dur, probe_item),
                     xfer,
                     hours_by_poi,
                     day_end,

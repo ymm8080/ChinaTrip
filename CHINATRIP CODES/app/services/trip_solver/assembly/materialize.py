@@ -633,6 +633,12 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                         poi_id=getattr(victim, "poi_id", None),
                         category=getattr(victim, "category", None),
                         duration_minutes=int(victim.duration_minutes or 0),
+                        location=getattr(victim, "location", None),
+                        city=getattr(victim, "city", None),
+                        day_hint=day.day,
+                        best_visit_time=getattr(victim, "best_visit_time", None),
+                        opening_hours=getattr(victim, "opening_hours", None),
+                        must=bool(getattr(victim, "must", False)),
                         reason="capacity",
                     )
                 )
@@ -1481,10 +1487,22 @@ def materialize_plan(
         unplaced_rows.append(
             UnplacedCandidate(
                 name=str(entry.get("name") or ""),
+                name_en=getattr(cand, "name_en", None),
                 poi_id=getattr(cand, "poi_id", None),
                 category=getattr(cand, "category", None),
                 tier=getattr(cand, "tier", None),
+                site_rank=getattr(cand, "site_rank", None),
                 duration_minutes=getattr(cand, "suggested_duration_min", None),
+                # R92：引擎未排候选的夜间语义/坐标/营业窗/城市必须随身——
+                # 此前只搬 5 个字段，bvt=evening 的夜游船/外滩落到 unplaced
+                # 变成 bvt=None+hours=None+无坐标，legacy 收尾补点把它们
+                # 当 16:00 入场闸的白天大点判死，晚间空档反被娱乐件占满。
+                location=_location(cand) if cand is not None else None,
+                city=getattr(cand, "city", None),
+                day_hint=int(entry.get("day_hint") or 0) or None,
+                best_visit_time=getattr(cand, "best_visit_time", None),
+                opening_hours=getattr(cand, "opening_hours", None),
+                must=getattr(cand, "kind", None) == "requested",
                 reason=str(entry.get("reason") or ""),
             )
         )

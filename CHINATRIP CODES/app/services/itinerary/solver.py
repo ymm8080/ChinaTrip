@@ -692,6 +692,9 @@ def _night_combo_pairs(specs: list["_VisitSpec"]) -> list[tuple[int, int]]:
 
 _OPEN_FORM_ALLDAY_OPEN_MAX = 6 * 60
 _OPEN_FORM_ALLDAY_CLOSE_MIN = 22 * 60
+# 无营业窗行的开放形态豁免面（与 CP-SAT hours_caps.OPEN_FORM_CATEGORIES 同源）：
+# 只有街区语义行豁免无窗晚闸；其余无窗行（hours 数据缺口）照吃 16:30/16:00。
+_OPEN_FORM_CATEGORIES = frozenset({"citywalk", "street"})
 
 
 def _hours_open_form(window: PoiHours | None) -> bool:
@@ -776,6 +779,17 @@ def generic_entry_cap(item: VisitItem, window: PoiHours | None) -> int | None:
         # citywalk 形态此前被当大点压 15:30、又被兜底塞进白天 12:30。
         # 「建议晚上」由规则 33 软偏好（≥16:00 开场倾向）+ 夜组贴排
         # 表达，不是硬闸；白天照排合法。
+        return None
+    if _hours_open_form(window) and (
+        window is not None
+        or (item.category or "") in _OPEN_FORM_CATEGORIES
+        or any(w in (item.name or "") for w in ("街区", "胡同"))
+    ):
+        # R92（2026-12-10 用户令「尽量多排景点，夜游/外滩要排进晚间」）：
+        # 排程层与出站两道闸、CP-SAT hours_caps 统一口径——显式全天窗
+        # （00:00-24:00 等）与街区语义无窗行豁免 16:30/16:00 开场闸；其余
+        # 无窗行（hours 数据缺口）照吃晚闸。夜晚收尾仍由
+        # sightseeing_day_end_cap 21:00 日终闸收口。
         return None
     if _is_big_site(item):
         return BIG_SITE_ENTRY_CAP_MINUTES
