@@ -159,7 +159,11 @@ def _stub_session() -> PlanSession:
                 items=[
                     xfer_d7,
                     _visit(
-                        "v30", 7, "上海", start=time(15, 30), dur=120,
+                        "v30",
+                        7,
+                        "上海",
+                        start=time(15, 30),
+                        dur=120,
                         location=SH_ORIENTAL,
                     ),
                 ],
@@ -354,7 +358,7 @@ def _midday_session() -> PlanSession:
                 day=6,
                 base_city="西安",
                 items=[
-                    _visit("w1", 6, "西安", dur=60, must=True),   # 西安城墙（必去灰卡）
+                    _visit("w1", 6, "西安", dur=60, must=True),  # 西安城墙（必去灰卡）
                     _visit("w2", 6, "西安", dur=60),
                 ],
             ),
@@ -364,7 +368,11 @@ def _midday_session() -> PlanSession:
                 items=[
                     xfer_d7,
                     _visit(
-                        "v30", 7, "上海", start=time(18, 0), dur=60,
+                        "v30",
+                        7,
+                        "上海",
+                        start=time(18, 0),
+                        dur=60,
                         location=SH_ORIENTAL,
                     ),
                 ],
@@ -470,7 +478,15 @@ def test_drag_without_city_shift_triggers_no_refill():
     assert plan is not None
     # 同天挪到日首：base_city 全不变 → 无归位/补点披露
     assert [d.base_city for d in plan.days] == [
-        "北京", "北京", "北京", "西安", "西安", "西安", "上海", "上海", "上海",
+        "北京",
+        "北京",
+        "北京",
+        "西安",
+        "西安",
+        "西安",
+        "上海",
+        "上海",
+        "上海",
     ]
     assert list(plan.unplaced) == pool_before
     assert not any("改城" in str(n) or "必去" in str(n) for n in notes)
@@ -533,7 +549,9 @@ def test_coherence_gate_rehomes_only_untimed_foreign_card_without_capacity():
     assert "点t1" in names
     assert "点u2" in names
     moved = next(
-        i for d in plan.days for i in d.items
+        i
+        for d in plan.days
+        for i in d.items
         if isinstance(i, VisitItem) and i.name == "点u1"
     )
     assert moved.day == 3  # 成都 base 天
