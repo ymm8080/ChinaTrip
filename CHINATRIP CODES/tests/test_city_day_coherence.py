@@ -254,6 +254,69 @@ def test_geo_invariants_relocate_dead_segment_before_fallback_timing():
     assert item is not None and item.start_time is not None
 
 
+def test_timed_pinned_must_on_wrong_side_of_leg_moves_to_host_day():
+    """it-f782e472 存量会话（2026-12-11 二拍）：已排时 12:33 的南京钉住必去
+    躺在上海腿后——生成尾三轴校核不跑开档链，本闸按同一口径（钉+必去且
+    城市侧违规）归位到同城宿主日并重排时刻。手动拖放的未钉/非必去卡不归
+    本闸（用户权威），见下一条。"""
+    stray = _visit(
+        "v37",
+        "水墨大埝旅游区",
+        city="南京",
+        day=7,
+        dur=180,
+        xy=(118.61, 32.12),
+        start_time=_t(12, 33),
+        pinned=True,
+        must=True,
+    )
+    plan = ItineraryPlan(
+        itinerary_id="it-f782e472-timed",
+        cities=["北京", "南京", "上海"],
+        days=[
+            DayPlan(day=6, base_city="南京", items=[]),
+            _f782_split_day(stray),
+            DayPlan(day=8, base_city="上海", items=[]),
+        ],
+        start_date="2026-12-14",
+    )
+    notes = _enforce_city_coherence(plan)
+    day_no, item = _find(plan, "水墨大埝旅游区")
+    assert day_no == 6, f"错侧已排时南京卡必须归位南京天，实际第{day_no}天"
+    assert item is not None and item.start_time is not None
+    assert any("水墨大埝旅游区" in str(n) for n in notes)
+    assert _enforce_city_coherence(plan) == []  # 重放幂等
+
+
+def test_timed_user_placed_card_on_wrong_side_stays_put():
+    """反向防线：已排时错侧但非「钉住必去」（用户拖放的未钉卡/手动钉的非
+    必去卡）是用户权威结果——开档不搬（生成期三轴校核的归位只发生在
+    引擎自排盘面）。"""
+    user_card = _visit(
+        "v-u",
+        "南京城墙",
+        city="南京",
+        day=7,
+        dur=90,
+        xy=(118.80, 32.06),
+        start_time=_t(12, 33),
+        pinned=True,
+        must=False,
+    )
+    plan = ItineraryPlan(
+        itinerary_id="it-f782e472-user",
+        cities=["南京", "上海"],
+        days=[
+            DayPlan(day=6, base_city="南京", items=[]),
+            _f782_split_day(user_card),
+        ],
+        start_date="2026-12-14",
+    )
+    assert _enforce_city_coherence(plan) == []
+    assert any(i is user_card for i in plan.days[1].items)
+    assert user_card.start_time == _t(12, 33)
+
+
 def test_unpinned_untimed_card_on_split_day_stays_put():
     """反向防线（test_link_sites 先例）：未钉灰卡（pinned=False）焊在分割日
     死段时，兜底排程的城市侧闸会拒排错侧、留未排灰卡在本城天披露——本闸

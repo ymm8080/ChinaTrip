@@ -17241,6 +17241,25 @@ def _enforce_city_coherence(plan: ItineraryPlan) -> list[str]:
             if not city:
                 continue
             dur = int(item.duration_minutes or DEFAULT_VISIT_MINUTES)
+            # 已排时错侧（it-f782e472 存量会话实测，2026-12-11 二拍）：生成期
+            # 三轴校核（_enforce_site_day_fit）只在生成尾跑，存量盘面带
+            # 「12:33 南京卡躺上海腿后」的已排时开档无人搬——钉住必去且
+            # _site_fit_problem 判城市侧违规才归位（口径同生成尾闸：钉的
+            # 时刻本身违规、钉不能豁免）；手动钉的非必去/未钉卡是用户权威
+            # 拖放结果，不动。与无时刻死段分支同宿主逻辑，先算一次复用。
+            timed_wrong_side = False
+            if (
+                item.start_time is not None
+                and getattr(item, "pinned", False)
+                and getattr(item, "must", False)
+            ):
+                timed_wrong_side = _site_fit_problem(
+                    day,
+                    item,
+                    hours=None,
+                    date_iso=_leg_date_iso(plan.start_date, day.day),
+                    rainy=False,
+                ) in ("city_before_departure", "city_after_arrival")
             if _day_hosts_city_skeleton(day, city):
                 # R92（2026-12-10 腿换天改城案 it-7f0a52bb129c 实录）：骨架
                 # 豁免收紧——「路过骨架」不等于「这天留得出时间给那座城」。
@@ -17263,20 +17282,22 @@ def _enforce_city_coherence(plan: ItineraryPlan) -> list[str]:
                     # 容量足够、无腿本城天（容量不足只是「未排」灰卡）一律照旧
                     # 放行；未钉灰卡由城市侧闸自守不会被排错侧，留本天披露
                     # （test_link_sites 先例：重庆必去灰卡留出发日不动）。
-                    if item.start_time is not None:
+                    if item.start_time is not None and not timed_wrong_side:
                         continue
-                    if not getattr(item, "pinned", False):
-                        continue
-                    if _day_city_capacity(day, city) >= dur:
-                        continue
-                    if not any(
-                        isinstance(i, TransferItem) and not _is_incity_transfer(i)
-                        for i in day.items
-                    ):
-                        continue
-                elif item.start_time is not None:
+                    if item.start_time is None:
+                        if not getattr(item, "pinned", False):
+                            continue
+                        if _day_city_capacity(day, city) >= dur:
+                            continue
+                        if not any(
+                            isinstance(i, TransferItem)
+                            and not _is_incity_transfer(i)
+                            for i in day.items
+                        ):
+                            continue
+                elif item.start_time is not None and not timed_wrong_side:
                     continue
-                if _day_city_capacity(day, city) >= dur:
+                if _day_city_capacity(day, city) >= dur and not timed_wrong_side:
                     continue
             hosts = [
                 d
