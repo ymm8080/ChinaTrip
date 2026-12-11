@@ -98,6 +98,10 @@ class PlanSession(BaseModel):
     brief_notes: list[str] = Field(default_factory=list)
     pending_link_url: str = ""
     must_visits: list[str] = Field(default_factory=list)
+    # 生成前清单确认轮用户勾选的整份名单（2026-12-11）：不进 must_visits
+    # 硬必去档，但作为普通心愿候选全量进规划集（CP-SAT requested wish 档），
+    # 跨重排/编辑存活；未勾选的预选点仍记 avoid_sites。
+    confirmed_sites: list[str] = Field(default_factory=list)
     # 手建卡通道（2026-11-08 拍板「CREATED 低于心愿、高于其它TAG」）：行程
     # 中心 source=manual 的心愿行不进 must_visits 强钉——入池置顶+让位档
     # 0，物理不可排时仍可出局（有心愿绝对安全在上）。

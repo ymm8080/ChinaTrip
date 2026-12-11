@@ -1062,8 +1062,11 @@ def add_c14_coverage_before_fill(
     fills = [c for c in snapshot.candidates if not c.rid]
     if not fills:
         return
+    # 仅硬必去（musts）触发：wishes 是权重 1 的软心愿（含自动注入的
+    # 夜游船心愿），静态可坐不代表当日与已排必去/晚餐真实兼容——把
+    # wishes 算进来会让一个排不下的软心愿硬禁全城所有补点（2026-12-11
+    # it-21181bbed06d 上海 D7-D9 全被禁、Day9 空白）。
     requested_rids = {r.rid for r in snapshot.request.musts}
-    requested_rids.update({r.rid for r in snapshot.request.wishes})
     for cand in snapshot.candidates:
         if cand.rid not in requested_rids:
             continue

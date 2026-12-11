@@ -588,6 +588,7 @@ def snapshot_from_request(
     start_date: Optional[str],
     musts: list[str],
     store,
+    wishes: Optional[list[str]] = None,
     arrival_time: Optional[str] = None,
     departure_time: Optional[str] = None,
     arrival_no: Optional[str] = None,
@@ -619,6 +620,12 @@ def snapshot_from_request(
     candidates: list[CandidateItem] = []
 
     must_names_bound: set[str] = set()
+    wish_names: list[str] = []
+    for _w in wishes or []:
+        _wn = str(_w or "").strip()
+        if _wn and _wn not in avoid and _wn not in wish_names:
+            wish_names.append(_wn)
+    request_wishes: list[RequestedItem] = []
 
     # R25：keep 选边的文字日程天钉（site_days）→ RequestedItem.day_hint；C-25 消费
 
@@ -655,7 +662,7 @@ def snapshot_from_request(
         _batch_fn = getattr(store, "candidates_by_names", None)
 
         if callable(_batch_fn):
-            _batch_rows = _batch_fn(list(cities), list(musts)) or {}
+            _batch_rows = _batch_fn(list(cities), list(musts) + wish_names) or {}
 
     except Exception:
         logger.warning("trip_solver: batch must lookup failed", exc_info=True)
@@ -663,8 +670,10 @@ def snapshot_from_request(
         _batch_rows = {}
 
     _must_total = len(musts)
-    for i, name in enumerate(musts, start=1):
-        rid = "r%d" % i
+    for i, (name, req_kind) in enumerate(
+        [(n, "must") for n in musts] + [(n, "wish") for n in wish_names], start=1
+    ):
+        rid = ("r%d" if req_kind == "must" else "w%d") % i
 
         row = _batch_rows.get(str(name or "").strip())
 
@@ -701,7 +710,9 @@ def snapshot_from_request(
 
             importance = _data_priority_score(row)
 
-            request_musts.append(
+            if req_kind == "wish" and str(row.get("name") or name) in must_names_bound:
+                continue
+            (request_musts if req_kind == "must" else request_wishes).append(
                 RequestedItem(
                     rid=rid,
                     name=str(row.get("name") or name),
@@ -718,7 +729,7 @@ def snapshot_from_request(
                             else None
                         )
                     ),
-                    kind="must",
+                    kind=req_kind,
                     importance=importance,
                     day_hint=(
                         _day_of.get(str(name))
@@ -748,11 +759,11 @@ def snapshot_from_request(
 
             # never a silent drop (B-01).
 
-            request_musts.append(
+            (request_musts if req_kind == "must" else request_wishes).append(
                 RequestedItem(
                     rid=rid,
                     name=name,
-                    kind="must",
+                    kind=req_kind,
                     importance=1,
                     day_hint=_day_of.get(str(name)) or None,
                 )
@@ -1399,7 +1410,9 @@ def snapshot_from_request(
             cities=tuple(cities),
             start_date=start_date,
             musts=tuple(request_musts),
-            wishes=tuple(headliner_wishes) + tuple(cruise_wishes),
+            wishes=tuple(request_wishes)
+            + tuple(headliner_wishes)
+            + tuple(cruise_wishes),
             arrival_time=arrival_time,
             departure_time=departure_time,
             arrival_no=arrival_no,
@@ -2865,6 +2878,7 @@ def _session_snapshot(
         musts=musts,
         must_days=_sequence_must_days(session),
         store=store,
+        wishes=list(getattr(session, "confirmed_sites", None) or []),
         weather_lookup=weather_lookup,
         arrival_time=getattr(session, "arrival_time", None),
         departure_time=getattr(session, "departure_time", None),

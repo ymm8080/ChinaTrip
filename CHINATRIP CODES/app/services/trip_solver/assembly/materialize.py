@@ -528,6 +528,7 @@ def _capacity_still_over_soft_after(
     ]
     movable_ids = {id(i) for i in movable}
     simulated = []
+    sight_end = 0
     for item in sorted(remaining, key=lambda i: (_hhmm_of(i), _end_hhmm_of(i))):
         start = _hhmm_of(item)
         end = _end_hhmm_of(item)
@@ -538,7 +539,11 @@ def _capacity_still_over_soft_after(
                 start = max(start, prev_end)
                 end = start + dur
         simulated.append((start, end))
-    return max((e for _, e in simulated), default=0) > soft
+        # 餐/酒/交通不可删，其收尾越线由餐卡挪位/披露闸处理——不得靠删
+        # 光当天合规观光卡（含必去）去追一个永远追不到的收尾线（R95）。
+        if (item.category or "") not in ("food", "hotel", "transport", "transfer"):
+            sight_end = max(sight_end, end)
+    return sight_end > soft
 
 
 def _plan_capacity_removals(day: DayPlan, soft: int) -> list[VisitItem]:
@@ -558,9 +563,6 @@ def _plan_capacity_removals(day: DayPlan, soft: int) -> list[VisitItem]:
     ]
     if not timed:
         return []
-    overflow = max(0, max(_end_hhmm_of(i) for i in timed) - soft)
-    if overflow <= 0:
-        return []
 
     def protected(item: VisitItem) -> bool:
         return bool(
@@ -572,6 +574,8 @@ def _plan_capacity_removals(day: DayPlan, soft: int) -> list[VisitItem]:
         )
 
     pool = [i for i in timed if not protected(i) and int(i.duration_minutes or 0) > 0]
+    if not pool or max(_end_hhmm_of(i) for i in pool) <= soft:
+        return []
     # 非必去按名录秩降序（40/其它→30/5A→20→10→0）；同秩先删更晚卡
     # （兼容既有「顺延溢出的晚场可选卡让位」）；必去整体放最后。
     pool.sort(

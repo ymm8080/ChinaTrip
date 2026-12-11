@@ -1284,6 +1284,7 @@ class RoundsMixin:
         session.must_visits = list(
             dict.fromkeys([*(session.must_visits or []), *affirmed])
         )
+        session.confirmed_sites = list(dict.fromkeys(picked))
         session.pending_sites = []
         session.pending_site_alts = {}
         session.pending_site_wishes = {}
