@@ -17290,8 +17290,7 @@ def _enforce_city_coherence(plan: ItineraryPlan) -> list[str]:
                         if _day_city_capacity(day, city) >= dur:
                             continue
                         if not any(
-                            isinstance(i, TransferItem)
-                            and not _is_incity_transfer(i)
+                            isinstance(i, TransferItem) and not _is_incity_transfer(i)
                             for i in day.items
                         ):
                             continue
