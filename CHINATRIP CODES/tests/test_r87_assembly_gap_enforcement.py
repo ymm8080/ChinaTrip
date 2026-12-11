@@ -444,7 +444,7 @@ def test_enforce_must_sighting_past_day_end_aborts_day():
             if i.start_time is None:
                 continue
             s = i.start_time.hour * 60 + i.start_time.minute
-            e = s + (i.duration_minutes or 60)
+            s + (i.duration_minutes or 60)
             cap = sightseeing_day_end_cap(i)
             if cap is not None:
                 assert s < cap, f"{i.name} 交付到 {s} >= 21:00 最晚开场闸"
