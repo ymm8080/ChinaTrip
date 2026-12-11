@@ -5705,6 +5705,12 @@ def _apply_geo_invariants(
         for d in plan.days
         for i in d.items
     ):
+        # 兜底排期前先做城市段归位（it-f782e472 Day7 开档复现，2026-12-11）：
+        # 分割日死段（出发城上午发车、该城容量 0）上的钉住无时刻卡会被
+        # _fallback_sequence_times 按钉住豁免排到腿后异城时段（12:33 水墨
+        # 大埝实录），随后再跑城市一致性总闸已是「已排时」放行。各调用方
+        # 本就成对调用（geo→coherence），把归位提前到兜底之前只关窗口。
+        notes.extend(_enforce_city_coherence(plan))
         # 挪日清掉的时刻：兜底排期 + 晨卡下限钳制。非 relax 调用方
         # （refresh_legs 开页/编辑收口）也会挪日清时刻，必须补排；
         # 仍排不进的非必去件仅在 relax 模式移出（装不下删）。

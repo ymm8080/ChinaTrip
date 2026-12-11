@@ -22,6 +22,7 @@
 from datetime import time as _t
 
 from app.services.agent.plan import (
+    _apply_geo_invariants,
     _day_city_capacity,
     _day_city_skeleton,
     _enforce_city_coherence,
@@ -221,6 +222,36 @@ def test_untimed_departure_city_card_on_split_day_moves_to_host_day():
     assert item is not None and item.start_time is not None  # 兜底重排已落时刻
     assert any("水墨大埝旅游区" in str(n) for n in notes)
     assert _enforce_city_coherence(plan) == []  # 重放幂等：已排时不再震荡
+
+
+def test_geo_invariants_relocate_dead_segment_before_fallback_timing():
+    """it-f782e472 开档复现（2026-12-11 E2E 实测）：会话加载链
+    _apply_geo_invariants → _fallback_sequence_times 对钉住卡豁免城市侧闸，
+    把死段无时刻卡排到腿后（12:33），其后 _enforce_city_coherence 见
+    「已排时」放行——修复：geo 不变式在兜底排期前先做城市段归位。"""
+    stray = _visit(
+        "v37",
+        "水墨大埝旅游区",
+        city="南京",
+        day=7,
+        dur=180,
+        xy=(118.61, 32.12),
+        pinned=True,
+        must=True,
+    )
+    plan = ItineraryPlan(
+        itinerary_id="it-f782e472-geo",
+        cities=["南京", "上海"],
+        days=[
+            DayPlan(day=6, base_city="南京", items=[]),
+            _f782_split_day(stray),
+        ],
+        start_date="2026-12-14",
+    )
+    _apply_geo_invariants(plan)
+    day_no, item = _find(plan, "水墨大埝旅游区")
+    assert day_no == 6, f"死段钉住卡必须在兜底排期前归位，实际第{day_no}天"
+    assert item is not None and item.start_time is not None
 
 
 def test_unpinned_untimed_card_on_split_day_stays_put():
