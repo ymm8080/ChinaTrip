@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ...itinerary.models import VisitItem
+from ...itinerary.models import VisitItem, day_time_sorter
 
 if TYPE_CHECKING:  # pragma: no cover
     from ...itinerary.models import ItineraryPlan
@@ -104,12 +104,5 @@ def attach_meal_cards(
             card.anchor_from_prev = True
             card.anchor_location = None
         day_plan.items.append(card)
-        day_plan.items.sort(
-            key=lambda it: (
-                (it.start_time.hour * 60 + it.start_time.minute)
-                if it.start_time is not None
-                else 24 * 60,
-                it.item_id,
-            )
-        )
+        day_plan.items.sort(key=day_time_sorter(day_plan.items))
     return plan

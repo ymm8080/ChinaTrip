@@ -36,12 +36,12 @@ EVENING_OK_BEST = frozenset({"evening", "sunset", "show"})
 
 _WINDOW_RE = re.compile(r"(\d{1,2}:\d{2})\s*[-–~至到]\s*(\d{1,2}:\d{2})")
 # R36（2026-11-24）：「全年全天开放」类全天声明=数据里明确写了 24h
-# 开放，正则读不出来导致 window=None——模型层 open-form 豁免面
-# （window is not None or street_like）看不到真值，同构行分裂：
-# 前门大街（名含「街」）豁免、南锣鼓巷掉 big-site 960。显式全天
-# 声明解析为 (0,1440)＝无闸形态；「无固定开放时间」类无信息行
-# 保持 None 照吃闸（2026-11-17 拍板不动）。周一闭馆由 C-01
-# closed_weekdays 另行把关，窗口不影响闭馆日判定。
+# 开放，正则读不出来导致 window=None——模型层 open-form 判定看不到真值，
+# 同构行分裂：前门大街（名含「街」）与南锣鼓巷分裂。显式全天声明解析为
+# (0,1440)。2026-12-09 二拍：**全天营业文本豁免 16:30 入场闸，但接受
+# 21:00 观光日终闸**（田子坊 22:43 案闭门收尾由删除层日终闸处理）。
+# 「无固定开放时间」类无信息行保持 None。周一闭馆由 C-01
+# closed_weekdays 另行把关。
 _ALLDAY_RE = re.compile(r"全天(?:开放|营业)|24\s*小时(?:营业|开放)?|24\s*[Hh]")
 
 
@@ -162,15 +162,18 @@ def entry_cap_minutes(
         pinned_with_time=pinned_with_time,
     ):
         return None, "theme-block"
-    if is_open_form(window):
-        # 真开放形态（全天窗）或街区语义行豁免；hours 缺失（window
-        # None）的非街区行落回普通/大点闸（晚闸拍板 2026-11-17）。
-        # R36：街区语义补「巷/胡同」——南锣鼓巷/五道营胡同类与
-        # 前门大街（名含「街」）同形态，历史上只有「街」字命中。
+    if window is not None and is_open_form(window):
+        # 2026-12-09 二拍：显式全天营业文本（00:00-24:00/全天/24小时）
+        # 豁免 16:30 入场闸；夜晚收尾由删除层 21:00 日终闸把关（田子坊
+        # 这类全天景区可以晚开场，但不能排过 21:00 收尾）。
+        return None, "open-form"
+    if window is None:
+        # P2-B3：无 hours 文本 = 开放形态未知，只有街区语义行保留豁免；
+        # 其余无窗行（数据缺口）照吃 16:30/15:30 晚闸。
         street_like = (category or "") in OPEN_FORM_CATEGORIES or any(
-            _w in (name or "") for _w in ("街", "巷", "胡同")
+            _w in (name or "") for _w in ("街区", "胡同")
         )
-        if window is not None or street_like:
+        if street_like:
             return None, "open-form"
     if is_big_site(
         duration_min=duration_min,

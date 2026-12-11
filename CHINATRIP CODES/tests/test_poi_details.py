@@ -826,3 +826,87 @@ def test_match_text_names_english_core_matches_proper_noun():
     assert "上海植物园" not in names
     # 老街类名字不削（削完只剩城市词 Shanghai → 任何句子都会命中）
     assert "上海老街(人民路)" not in names
+
+
+# --- 回归：下线行不得经内存 _memory 在 status 闸后复活 ----------------------
+class _PidsQuery:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def filter(self, *a, **k):
+        return self
+
+    def all(self):
+        return self._rows
+
+
+class _PidsSession:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def query(self, *cols):
+        return _PidsQuery(self._rows)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_nonactive_pids_force_refresh_bypasses_ttl_cache():
+    """force_refresh=True 跳过 300s 缓存重查（朱家角大清邮局：刚置
+    inactive 后旧 active 快照 + _memory 不能复活）。"""
+    rows = {"box": []}
+    store = PoiDetailStore(session_factory=lambda: _PidsSession(rows["box"]))
+    rows["box"] = []  # 先热缓存：库里无下线行
+    assert store._nonactive_pids() == set()
+    rows["box"] = [("ct_上海_356",)]  # 用户随后置 inactive
+    assert store._nonactive_pids() == set()  # TTL 缓存仍旧空
+    assert store._nonactive_pids(force_refresh=True) == {"ct_上海_356"}
+
+
+# --- 下线名集跨市口径（2026-12-07 大明宫遗址博物馆案）----------------------
+
+
+class _NamesSession:
+    """``nonactive_names`` DB 桩：第 1 次 query 回全库下线行，第 2 次回
+    同城 active 行（city 给定时才会发生第二次查询）。"""
+
+    def __init__(self, inactive, active):
+        self._batches = [inactive, active]
+        self._i = 0
+
+    def query(self, *cols):
+        batch = self._batches[self._i] if self._i < len(self._batches) else []
+        self._i += 1
+        return _PidsQuery(batch)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_nonactive_names_covers_province_city_and_keeps_active_twin():
+    """下线行的 city 可能是省级/归属地（大明宫遗址博物馆记的是「陕西」），
+    按「city == 请求城」收窄会漏掉它；新口径＝全库下线名 − 本城 active 孪生。"""
+    inactive = [
+        ("大明宫遗址博物馆", ["大明宫博物馆"]),
+        ("大明宫旅游景区", None),
+        ("外滩", None),
+    ]
+    active = [("外滩", None)]
+    store = PoiDetailStore(session_factory=lambda: _NamesSession(inactive, active))
+    names = store.nonactive_names("西安")
+    assert "大明宫遗址博物馆" in names
+    assert "大明宫博物馆" in names  # 别名同样覆盖
+    assert "大明宫旅游景区" in names
+    assert "外滩" not in names  # 本城 active 孪生胜过下线孪生
+
+    # 无城归属（多城会话定不出城）：返回全库下线名集（不查 active）。
+    store2 = PoiDetailStore(session_factory=lambda: _NamesSession(inactive, []))
+    all_names = store2.nonactive_names("")
+    assert "外滩" in all_names
+    assert "大明宫遗址博物馆" in all_names

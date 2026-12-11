@@ -459,11 +459,23 @@
         <button class="btn ghost mini" id="planSummaryToggle" title="展开/收起参数表单" data-i18n-title="plan.summaryToggle.title">✏️ <span id="planSummaryText"></span> ▾</button>
       </div>
       <div class="toolbar" id="planSetup" style="flex-wrap:wrap">
+        <!-- 2026-12-07 用户令：开始日期放最前；每段城际之间各一个交通班次号输入框 -->
+        <label class="fld"><span data-i18n="plan.startDate">开始日期</span>
+          <input type="date" id="planStartDate">
+        </label>
+        <span class="sep"></span>
         <label class="fld"><span data-i18n="plan.cityStart">起始城市</span>
           <span style="display:flex;gap:4px;align-items:center">
             <select id="planStartCity"></select>
             <input type="number" id="planStartDays" min="0" max="30" value="0" style="width:3.2em" title="起始城市游玩天数：0=出发日只排交通（不参与合计）；≥1=出发城先玩 k 天再转场" data-i18n-title="plan.startDays.title">
           </span>
+        </label>
+        <!-- 段间交通（2026-12-07 用户令）：起始→中间1 / 中间1→中间2 / 中间2→结束 各一个
+             班次号输入框。默认交通工具按距离闸（600km 上飞机/下火车）；班次号在默认
+             交通表里查开始时刻/DURATION/结束时刻，查不到再查另一张交通表；离开时刻
+             >12:00 日期取离开城最后一天、<12:00 取到达城第一天（后端算，不入界面）。 -->
+        <label class="fld leg-no"><span data-i18n="plan.legNo">交通</span>
+          <input type="text" id="planLeg0No" maxlength="12" spellcheck="false" placeholder="G1 / MU511" data-i18n-ph="plan.legNo.ph" title="起始城市→中间城市1 的班次号（留空按距离自动选）" data-i18n-title="plan.legNo.title">
         </label>
         <label class="fld"><span data-i18n="plan.via1">中间城市1</span>
           <span style="display:flex;gap:4px;align-items:center">
@@ -471,14 +483,8 @@
             <input type="number" id="planVia1Days" min="1" max="30" value="1" style="width:3.2em"><span data-i18n="plan.dayUnit">天</span>
           </span>
         </label>
-        <!-- 交通（2026-11-07 拍板）：全程城际方式，默认按距离闸（600km 上飞机/下火车），
-             用户可指定火车/飞机；规划后每段仍可「改乘」细调 -->
-        <label class="fld"><span data-i18n="plan.transport">交通</span>
-          <select id="planTransport" title="默认按城市间距离自动选火车/飞机（600 公里以上选飞机）；作用于去程/途经/返程，规划后每段仍可改乘" data-i18n-title="plan.transport.title">
-            <option value="auto" data-i18n="plan.transport.auto">按距离自动</option>
-            <option value="train" data-i18n="plan.transport.train">🚄 火车</option>
-            <option value="flight" data-i18n="plan.transport.flight">✈️ 飞机</option>
-          </select>
+        <label class="fld leg-no"><span data-i18n="plan.legNo">交通</span>
+          <input type="text" id="planLeg1No" maxlength="12" spellcheck="false" placeholder="G1 / MU511" data-i18n-ph="plan.legNo.ph" title="中间城市1→中间城市2 的班次号（留空按距离自动选）" data-i18n-title="plan.legNo.title">
         </label>
         <label class="fld"><span data-i18n="plan.via2">中间城市2</span>
           <span style="display:flex;gap:4px;align-items:center">
@@ -486,16 +492,18 @@
             <input type="number" id="planVia2Days" min="1" max="30" value="1" style="width:3.2em"><span data-i18n="plan.dayUnit">天</span>
           </span>
         </label>
+        <label class="fld leg-no"><span data-i18n="plan.legNo">交通</span>
+          <input type="text" id="planLeg2No" maxlength="12" spellcheck="false" placeholder="G1 / MU511" data-i18n-ph="plan.legNo.ph" title="中间城市2→结束城市 的班次号（留空按距离自动选）" data-i18n-title="plan.legNo.title">
+        </label>
         <label class="fld"><span data-i18n="plan.cityEnd">结束城市</span>
           <span style="display:flex;gap:4px;align-items:center">
             <select id="planEndCity"></select>
             <input type="number" id="planEndDays" min="1" max="30" value="1" style="width:3.2em"><span data-i18n="plan.dayUnit">天</span>
           </span>
         </label>
-        <span class="sep"></span>
-        <label class="fld"><span data-i18n="plan.startDate">开始日期</span>
-          <input type="date" id="planStartDate">
-        </label>
+        <!-- 保留隐藏的旧全局交通字段：planTransportMode()/快照/回显等既有调用点
+             继续读它（值恒 auto=按距离），单个段的班次号走上面的 planLeg*No。 -->
+        <input type="hidden" id="planTransport" value="auto">
         <label class="fld grow"><span data-i18n="plan.pref">偏好</span>
           <input type="text" id="planPref" class="grow" placeholder="例如：喜欢博物馆、不吃辣" data-i18n-ph="plan.pref.ph">
         </label>
@@ -1659,14 +1667,24 @@ function wxRainBar(span, cast) {
 }
 // 开站新鲜度巡检（2026-10-28 定稿：纯读表，后端从不出网）——行程城市逐城
 // 回报表内数据状态；全部有数据就静默（新鲜度由每日管线 08:10 全量保证），
-// 有城市还没有表数据（新城市等下一班管线）才轻提示一次
+// 有城市还没有表数据（新城市等下一班管线）才轻提示一次。
+// 2026-12-05：有数据但 fetched_at 不是今天（fresh=false）也要提示——旧 WSL
+// 库抢占 5432 时 has_data=true 却停在 10-29，前端按日期匹配不到就静默留白，
+// 用户以为没天气功能。宁可多一句「数据过期」，不再无声失败。
 async function wxSync() {
   try {
     const res = await api("/api/weather/sync", { cities: [] }, "POST");
-    const missing = (res.cities || []).filter(c => !c.has_data).map(c => c.city);
-    if (!missing.length) return;
-    toast(I18N.tf("flow.wx.pending", "🌤 部分城市天气等每日管线生成（08:10 后自动补齐）· ")
-      + missing.map(c => I18N.city(c)).join(I18N.tf("flow.wx.sep", "、")));
+    const cities = res.cities || [];
+    const missing = cities.filter(c => !c.has_data).map(c => c.city);
+    const stale = cities.filter(c => c.has_data && !c.fresh).map(c => c.city);
+    if (missing.length) {
+      toast(I18N.tf("flow.wx.pending", "🌤 部分城市天气等每日管线生成（08:10 后自动补齐）· ")
+        + missing.map(c => I18N.city(c)).join(I18N.tf("flow.wx.sep", "、")));
+    }
+    if (stale.length) {
+      toast(I18N.tf("flow.wx.stale", "🌤 部分城市天气数据已过期（今日管线未写入，可能抓取失败）· ")
+        + stale.map(c => I18N.city(c)).join(I18N.tf("flow.wx.sep", "、")));
+    }
   } catch (err) { /* 巡检失败不影响首开 */ }
 }
 
@@ -2194,17 +2212,16 @@ function hopPickRow(it, legD, dir) {
       '<span class="muted" style="font-size:12px">' + label + "</span>" + chips + "</div>";
   };
   // 同一个接驳卡：去程按本卡回算离店，返程按下一站卡回推离场（2026-11-16
-  // 「来回程都显示出来、班次可点选重排」）。
+  // 「班次可点选重排」）。去程/返程分开：去程卡（早晨）只列去程班次；
+  // 返程班次只在自己的返程卡上列出（如 15:30 返程班），不在去程班次之下重复
+  // （2026-12-04 用户报「返程班次已经在下午3:30显示出来，就不应该在早晨
+  // 在去程班次之下显示」FIX）。
   const ownerId = legD.owner_item_id || it.item_id; // 回城卡：点班次仍按景区卡重排
   if (dir === "return") {
     return mkRow(Array.isArray(legD.returns) && legD.returns.length ? legD.returns : legD.departures,
       "return", legD.depart_time, ownerId);
   }
-  const out = mkRow(legD.departures, "out", legD.depart_time, ownerId);
-  const ret = (Array.isArray(legD.returns) && legD.returns.length && legD.next_item_id)
-    ? mkRow(legD.returns, "return", "", legD.next_item_id)
-    : "";
-  return out + ret;
+  return mkRow(legD.departures, "out", legD.depart_time, ownerId);
 }
 
 
@@ -2342,6 +2359,12 @@ function planCard(plan) {
           legTail = ' <button class="btn mini ghost" data-action="tmode" data-item-id="' + esc(it.item_id) + '" data-mode="flight"' + (it.mode === "flight" ? " disabled" : "") + ' title="' + I18N.tf("card.tmode.flight.title", "改乘飞机：重查航班并自动更新时刻") + '">✈️</button>' +
             ' <button class="btn mini ghost" data-action="tmode" data-item-id="' + esc(it.item_id) + '" data-mode="train"' + (it.mode === "train" ? " disabled" : "") + ' title="' + I18N.tf("card.tmode.train.title", "改乘火车：重查车次并自动更新时刻") + '">🚄</button>' +
             ' <button class="btn mini ghost" data-action="tno" data-item-id="' + esc(it.item_id) + '" title="' + I18N.tf("card.tno.title", "输入航班号/车次号（如 CA1234 / G1234），校验后自动更新时刻") + '">' + I18N.tf("card.tno", "🔢 班次") + "</button>";
+          if (it.mode === "flight") {
+            legTail += ' <button class="btn mini ghost" data-action="checkin" data-item-id="' + esc(it.item_id) + '" title="' + I18N.tf("leg.checkin.title", "Open 航旅纵横") + '">📋</button>';
+          }
+          if (it.mode === "train") {
+            legTail += ' <button class="btn mini ghost" data-action="tbook" data-item-id="' + esc(it.item_id) + '" title="' + I18N.tf("leg.tbook.title", "Open 12306 English") + '">🎫</button>';
+          }
         }
         const legHandle = inSess // R57 后续（2026-11-29 用户令）：会话内仿 VisitItem 卡挂 ⠿ 把手，本行整行可拖换天/换序
           ? '<span class="drag-handle" title="' + I18N.tf("card.drag.title", "拖 ⠿ 排序 / 跨天") + '">⠿</span>' : "";
@@ -2483,7 +2506,13 @@ function planCard(plan) {
         const navDest = isTaxiCard ? taxiBoardDest(it) : null; // R57：打车卡终点=乘车点（dest 参数）
         const brRow = (isBridgeCard || isTaxiCard) && !trivialLeg(it) ? legRowParts(it, d.items, idx, navDest) : null;
         const spP = legPoint(it); // R41c：站点名=高德导航链接（起点=当前位置，终点=所点站点）
-        const blk = el('<div class="visit-block" data-id="' + esc(it.item_id) + '"' + (isRenderOnly ? ' data-synth="1"' : "") + bridgeAttrs + '><div class="row">' + (handle || timePad) + timeCell + ((isBridgeCard || isTaxiCard) ? '<span class="muted" style="flex:0 1 auto;min-width:0">' + (brRow || esc(I18N.pick(it, "name", "name_en"))) + "</span>" : '<span style="flex:1 1 auto;min-width:170px">' + (isTransferLeg ? esc(I18N.pick(it, "name", "name_en")) : it.category === "hotel" ? '<a class="site-link hotel-link" data-action="hotelbook" data-name="' + esc(it.name) + '" data-name-en="' + esc(it.name_en || "") + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" title="' + I18N.tf("card.hotel.rsv.title", "点酒店名 → 预订页（Trip / Booking / Agoda 三家比价）") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>" : '<a class="site-link" data-action="brief" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" data-hours="' + esc(it.opening_hours || "") + (spP ? '" data-lon="' + spP.lon + '" data-lat="' + spP.lat : "") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>") + I18N.tf("card.paren.pre","（") + esc(I18N.city(it.city)) + I18N.tf("card.paren.suf","）") + (isNight ? hotelStayLabel(plan, it) : isMorning ? "" : (it.duration_minutes || 0) + I18N.t("card.minutes")) + tail + "</span>") + altChips + "</div></div>");
+        // R88（2026-12-05 用户实报「🚌 去程 · 前门大街北口 → 班车约98分（北京）
+        // 98 分钟，duplicate」）：交通卡（category=transfer：去程卡/回城卡）卡名
+        // 自带「→ 班车约N分 / 回城约N分」，卡后再挂「（城市）N 分钟」= 同一时长
+        // 写两遍；城市也在卡名/地址行里。transfer 卡只留卡名（时长与门到门细节
+        // 交给腿行「车程 90 分钟 · 下车步行 8 分钟」），普通景点卡照旧挂城市+时长。
+        const cardMeta = isTransferLeg ? "" : (I18N.tf("card.paren.pre","（") + esc(I18N.city(it.city)) + I18N.tf("card.paren.suf","）") + (isNight ? hotelStayLabel(plan, it) : isMorning ? "" : (it.duration_minutes || 0) + I18N.t("card.minutes")));
+        const blk = el('<div class="visit-block" data-id="' + esc(it.item_id) + '"' + (isRenderOnly ? ' data-synth="1"' : "") + bridgeAttrs + '><div class="row">' + (handle || timePad) + timeCell + ((isBridgeCard || isTaxiCard) ? '<span class="muted" style="flex:0 1 auto;min-width:0">' + (brRow || esc(I18N.pick(it, "name", "name_en"))) + "</span>" : '<span style="flex:1 1 auto;min-width:170px">' + (isTransferLeg ? esc(I18N.pick(it, "name", "name_en")) : it.category === "hotel" ? '<a class="site-link hotel-link" data-action="hotelbook" data-name="' + esc(it.name) + '" data-name-en="' + esc(it.name_en || "") + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" title="' + I18N.tf("card.hotel.rsv.title", "点酒店名 → 预订页（Trip / Booking / Agoda 三家比价）") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>" : '<a class="site-link" data-action="brief" data-name="' + esc(it.name) + '" data-city="' + esc(it.city) + '" data-addr="' + esc(it.address || "") + '" data-hours="' + esc(it.opening_hours || "") + (spP ? '" data-lon="' + spP.lon + '" data-lat="' + spP.lat : "") + '">' + esc(I18N.pick(it, "name", "name_en")) + "</a>") + cardMeta + tail + "</span>") + altChips + "</div></div>");
         // 同街族并卡（2026-11-07 拍板「同街族合成一卡，时长取最大」）：
         // 子站折在主卡名下只读展示（删除/换点作用于整卡），主卡时长已
         // 是族内最长一站，不再叠加。二拍（并卡不消失案）：每子站独立
@@ -2534,8 +2563,14 @@ function planCard(plan) {
         // 订完把确认邮件转给我们，行程会自动更新。」卡底指路行——文案挪到预订页 🏨 分区
         // （bk.hotel.note 常驻提示）；酒店名链接（data-action=hotelbook）仍是入口。
         // 回城段独立成卡后，景区卡只留一行提示（2026-11-16 用户拍板「回程卡应该是独立卡」）
-        if (it.return_hint) blk.appendChild(el('<div class="muted" style="margin:0 2px 6px ' + ind + '">' + esc(it.return_hint) + "</div>"));
-        const hasKm = typeof it.distance_to_next_km === "number";
+        // 只有当日无 independent access-return-* 卡时，才显示景区卡 return_hint
+        const hasReturnCardInDay = (d.items || []).some(function (x) {
+          return String((x && x.item_id) || "").startsWith("access-return-");
+        });
+        if (it.return_hint && !hasReturnCardInDay) blk.appendChild(el('<div class="muted" style="margin:0 2px 6px ' + ind + '">' + esc(it.return_hint) + "</div>"));
+        // 2026-12-04 用户令：酒店信息缺失的上限腿（next_leg_hotel_missing，公里数
+        // 未知）也要出统一腿行——「最多约 1 小时（酒店信息缺失，按上限估算）」。
+        const hasKm = typeof it.distance_to_next_km === "number" || !!it.next_leg_hotel_missing;
         // R39（2026-11-25 用户令「三种交通腿统一成一种：时间在前」）：站间
         // 交通腿只出一行——[出发时刻] 距下一站 X km · 车程/步行/接驳约 N 分钟 · 约 ¥Y
         // （R41c：纯信息行不出按钮，导航入口=站点名链接）。桥卡（leg-bridge-*）
@@ -2684,7 +2719,7 @@ function planCard(plan) {
               });
               blk.appendChild(el('<div class="legbox"><div class="legopts">' + blocks.join("") + "</div></div>"));
               const picksRow = hopPickRow(it, legD, legD.direction === "return" ? "return" : "out");
-              if (picksRow) blk.appendChild(frag(picksRow)); // 去程+返程两行：el() 只取首节点
+              if (picksRow) blk.appendChild(frag(picksRow)); // 单行（去程卡只出去程、返程卡只出返程）：el() 只取首节点
             } else {
             const rows = [];
             const tips = [];
@@ -2760,7 +2795,7 @@ function planCard(plan) {
             }
             if (rows.length) blk.appendChild(el('<div class="legbox">' + rows.join("") + "</div>"));
             const picksRow = hopPickRow(it, legD, isRet ? "return" : "out");
-            if (picksRow) blk.appendChild(frag(picksRow)); // 去程+返程两行：el() 只取首节点
+            if (picksRow) blk.appendChild(frag(picksRow)); // 单行（去程卡只出去程、返程卡只出返程）：el() 只取首节点
             }
           }
         }
@@ -2884,10 +2919,10 @@ function planCard(plan) {
         ev.preventDefault(); // R57：导航由本分支接管——卡内腿链接（步行 href）不再原生二次打开
         if (brg.getAttribute("data-bridge") === "taxi") callTaxiTo(bnm, blon, blat);
         // R57（用户令「其它方式就跳转到公共交通」）：接驳/专线桥卡 → 高德公交路线（mode=bus）
-        else if (brg.getAttribute("data-bridge") === "bus") window.open("https://uri.amap.com/navigation?to=" + blon + "," + blat + "," + encodeURIComponent(bnm) + "&mode=bus&src=chinatrip&coordinate=gaode&callnative=1", "_blank", "noopener");
+        else if (brg.getAttribute("data-bridge") === "bus") location.href = "https://uri.amap.com/navigation?to=" + blon + "," + blat + "," + encodeURIComponent(bnm) + "&mode=bus&src=chinatrip&coordinate=gaode&callnative=1";
         // 步行腿固定高德（2026-11-23 用户点名高德；与 CALL TAXI 的 amapuri 同口径，
         // 不受 MAP_VENDOR 图商开关影响——当前线上 provider=baidu，amapWalkUrl 会落百度 marker 页）
-        else window.open("https://uri.amap.com/navigation?to=" + blon + "," + blat + "," + encodeURIComponent(bnm) + "&mode=walk&src=chinatrip&coordinate=gaode&callnative=1", "_blank", "noopener");
+        else location.href = "https://uri.amap.com/navigation?to=" + blon + "," + blat + "," + encodeURIComponent(bnm) + "&mode=walk&src=chinatrip&coordinate=gaode&callnative=1";
       }
       return;
     }
@@ -2960,6 +2995,18 @@ function planCard(plan) {
             if (cards.disclaimer) wrap.appendChild(el('<span class="muted" style="font-size:11px">' + esc(cards.disclaimer) + "</span>"));
           } catch (err) { failToast(err); }
         });
+        return;
+      }
+      if (tact === "checkin") {
+        // 航旅纵横 Check In：打开英文网页版（默认提示下载 App）
+        const webUrl = "https://flight.qunar.com/site/onewayList.htm";
+        window.open(webUrl, "_blank", "noopener");
+        return;
+      }
+      if (tact === "tbook") {
+        // 12306 English：打开12306英文版页面
+        const englishUrl = "https://en.12306.cn/hp/index";
+        window.open(englishUrl, "_blank", "noopener");
         return;
       }
     }
@@ -3516,7 +3563,6 @@ function planSaveBar(plan) {
   if (planSession && planSession.origin) {
     const re = el('<button class="btn" data-role="plan-replan">' + I18N.tf("plan.replan","🔄 重新规划") + "</button>");
     re.onclick = () => {
-      planTouch(); // 用户明确要重开一局：在途的自动载入立即作废
       planSetSession(null);
       document.getElementById("flow-plan").textContent = ""; // 旧对话流整段清掉，才是真·全新页
       planFormReset(); // 重新规划不再预填（2026-11-15 用户拍板）：表单回初始默认值
@@ -3533,7 +3579,6 @@ function planSaveBar(plan) {
     const re = el('<button class="btn" data-role="plan-replan">' + I18N.tf("plan.replan","🔄 重新规划") + "</button>");
     re.onclick = () => {
       if (!confirm(I18N.tf("plan.replan.confirm","回到全新规划？当前未保存的修改会丢弃。"))) return;
-      planTouch(); // 重新规划=真·全新一局：在途自动载入作废
       planSetSession(null);
       document.getElementById("flow-plan").textContent = ""; // 旧行程消息流整段清掉，才是真·全新页
       planFormReset(); // 重新规划不再预填（2026-11-15 用户拍板，覆写 2026-10-28「带上次输入」）：表单回初始默认值
@@ -3555,7 +3600,6 @@ function planSaveBar(plan) {
   if (!planSession || (!planSession.origin && !planSession.itin_id)) {
     const re = el('<button class="btn" data-role="plan-replan">' + I18N.tf("plan.replan","🔄 重新规划") + "</button>");
     re.onclick = () => {
-      planTouch(); // 用户明确要重开一局：在途的自动载入立即作废
       planSetSession(null);
       document.getElementById("flow-plan").textContent = ""; // 旧消息流整段清掉，才是真·全新页
       planFormReset(); // 重新规划不再预填（2026-11-15 用户拍板）：表单回初始默认值
@@ -3662,6 +3706,14 @@ function planTransportMode() {
   const v = document.getElementById("planTransport").value;
   return (v === "train" || v === "flight") ? v : "auto";
 }
+// 段间班次号（2026-12-07 用户令）：[起始→中间1, 中间1→中间2, 中间2→结束]。
+// 空段填空串，后端按距离默认交通工具（>600km 飞机 / ≤600km 火车）取时刻。
+function planLegNumbers() {
+  return [0, 1, 2].map(i => {
+    const el = document.getElementById("planLeg" + i + "No");
+    return el ? el.value.trim().toUpperCase() : "";
+  });
+}
 // 合计天数 + 结束日期随表单刷新（顶层函数：重新规划预填表单后也要手动刷一次）
 function planTotalRefresh() {
   const r = planRouteForm();
@@ -3727,7 +3779,8 @@ window.addEventListener("i18n:change", planCityRender);
   // 用户亲手改过表单（2026-11-15 用户实报）：重新规划/自动载入的预填不算——
   // 文字开局只有亲手填过的表单参数才随请求带去后端做差异确认。
   ["planStartCity", "planStartDays", "planVia1", "planVia1Days", "planVia2",
-   "planVia2Days", "planEndCity", "planEndDays", "planStartDate", "planTransport"]
+   "planVia2Days", "planEndCity", "planEndDays", "planStartDate", "planTransport",
+   "planLeg0No", "planLeg1No", "planLeg2No"]
     .forEach(id => document.getElementById(id).addEventListener("change", () => { PLAN.formUserTouched = true; }));
 })();
 // 第 n 天的 ISO 日期（YYYY-MM-DD）；未设开始日期返回 ""
@@ -3760,22 +3813,17 @@ function planSummaryRefresh() {
       r.cities.map(c => I18N.city(c)).join("→") + I18N.tf("plan.sum.totalPre"," · 共 ") + r.total + I18N.tf("plan.sum.totalSuf"," 天") + (PLAN.startDate ? " · " + PLAN.startDate.slice(5) : "");
   } catch (_) { document.getElementById("planSummaryText").textContent = I18N.tf("plan.sum.edit","改参数"); }
 }
-// 用户主动动作「代」号（2026-11-13 用户实报「点重新规划还是上次行程」）：
-// 打开页面时 autoOpenLatestItin() 会异步载入最近一张已存行程（线上实测 1–28 秒），
-// 这段窗口里用户只要动了手（重新规划 / 开始规划 / 发消息 / 手动 ✏️ 修改），迟到的
-// 载入就会把旧行程卡片重新画回对话流、并把会话指针换回旧行程——表现就是
-// 「点了重新规划，页面还是上次那趟」。每次主动动作 bump 一代，自动载入发现换代即
-// 整段放弃，绝不覆盖用户眼前这一趟。
-let planEpoch = 0;
+// 2026-12-04（用户实报「还没填完结束城市/天数，规划就自动触发了，像是上次行程」）：
+// 撤掉「打开页面自动载入最近行程」（2026-10-30 规则作废）——进页永远是空白规划页，
+// 已存行程只能由用户到「行程」页点 ✏️ 修改载入，不再有任何自动开局/自动画回旧行程。
 let planWorking = false; // 规划请求在途（开始规划 / 对话回合）：SW 自动重载此时一律让路
-function planTouch() { planEpoch += 1; }
 function planSetSession(s) {
   // 会话激活时参数表单收成一行摘要（2026-10-24 实测：矮视口/系统缩放下表单+输入框最小高度超出可视区，
   // flex 会把输入框挤出屏幕——收起表单把空间还给对话流；点摘要随时展开改参数）
   planSession = s;
-  // 会话指针不再持久化到 localStorage（2026-10-30 用户规则）：打开页面一律以「行程」页
-  // 最近行程为准自动载入（页末 autoOpenLatestItin），没有行程就留在空白规划页——
-  // 不再恢复上次的规划会话；旧版本残留指针在启动清理处一次清掉。
+  // 会话指针不再持久化到 localStorage（2026-10-30 用户规则）：打开页面就是空白规划页；
+  // 载入已存行程只能从「行程」页点 ✏️ 修改（2026-12-04 撤掉打开即自动载入）。
+  // 旧版本残留指针在启动清理处一次清掉。
   const form = document.getElementById("planSetup");
   const bar = document.getElementById("planSummaryBar");
   if (s) { form.style.display = "none"; bar.style.display = "flex"; planSummaryRefresh(); }
@@ -3861,9 +3909,9 @@ document.getElementById("planSummaryToggle").onclick = () => {
   if (!opening) planSummaryRefresh(); // 收起时刷新摘要
 };
 
-// （2026-10-30 用户规则）打开页面不再恢复 localStorage 里的上次规划会话：一律由页末
-// autoOpenLatestItin() 打开「行程」页最近行程；本设备没有行程就不显示，留在空白规划页
-// （起始/结束城市表单照常在）。旧版本残留的会话指针在这里一次性清掉。
+// （2026-10-30 用户规则）打开页面不再恢复 localStorage 里的上次规划会话：进页就是
+// 空白规划页（起始/结束城市表单照常在）；已存行程到「行程」页点 ✏️ 修改才载入
+// （2026-12-04 撤掉打开即自动载入）。旧版本残留的会话指针在这里一次性清掉。
 try { localStorage.removeItem("chinatrip_plan_session"); } catch (_) {}
 
 // 链接必去确认 chips：一轮只开一次——回合关闭（确认成功/文字回答/新链接轮）
@@ -4309,7 +4357,8 @@ function planRenderSafe(holder, body, opts) {
 function planFormSnapshot() {
   const out = {};
   ["planStartCity", "planStartDays", "planVia1", "planVia1Days", "planVia2",
-   "planVia2Days", "planEndCity", "planEndDays", "planStartDate", "planTransport"]
+   "planVia2Days", "planEndCity", "planEndDays", "planStartDate", "planTransport",
+   "planLeg0No", "planLeg1No", "planLeg2No"]
     .forEach(id => { const e = document.getElementById(id); out[id] = e ? e.value : ""; });
   return out;
 }
@@ -4441,7 +4490,6 @@ async function planStartConfirmed(routeSource, overrides) {
   const ov = overrides || {};
   if (ov.intakeValues) planMergeIntake(ov.intakeValues); // 卡值落快照（重发不再丢）
   const iv = (ov.intakeValues || s.intake) || {}; // 行前卡提交值优先（state=intake 重发）
-  planTouch();
   planWorking = true;
   PLAN.startDate = iv.start_date || s.startDate || "";
   addMsg("flow-plan", "user", routeSource === "brief"
@@ -4459,6 +4507,7 @@ async function planStartConfirmed(routeSource, overrides) {
       origin_days: s.originDays > 0 ? s.originDays : undefined,
       start_date: iv.start_date || s.startDate || undefined,
       intercity_mode: planTransportMode(),
+      leg_numbers: planLegNumbers(), // 段间班次号（2026-12-07）
       lang: I18N.locale(),
       // brief 随重发带上（2026-11-17「文字 2 天、弹窗 1 天没确认」案）：
       // 行前卡重发（routeSource=null）丢了这句，后端 confirm_route 的
@@ -4484,7 +4533,7 @@ async function planStartConfirmed(routeSource, overrides) {
     payload.confirm_sites = true; // 规划前景点清单确认轮（2026-11-29），与开局同口径
     const body = await api("/api/v1/plan/start", payload);
     planFormSyncFromPlan(body.plan);
-    planSetSession({ session_id: body.session_id, state: body.state, origin: { cities: s.formCities, days: s.formDays, preferences: s.prefs, city_days: s.cityDays, origin_days: s.originDays || 0, start_date: iv.start_date || s.startDate || undefined, intercity_mode: planTransportMode(), arrival_no: iv.arrival_no || undefined, arrival_time: iv.arrival_time || undefined, departure_no: iv.departure_no || undefined, departure_time: iv.departure_time || undefined, arrival_date: iv.arrival_date || undefined, departure_date: iv.departure_date || undefined, intake: true } });
+    planSetSession({ session_id: body.session_id, state: body.state, origin: { cities: s.formCities, days: s.formDays, preferences: s.prefs, city_days: s.cityDays, origin_days: s.originDays || 0, start_date: iv.start_date || s.startDate || undefined, intercity_mode: planTransportMode(), leg_numbers: planLegNumbers(), arrival_no: iv.arrival_no || undefined, arrival_time: iv.arrival_time || undefined, departure_no: iv.departure_no || undefined, departure_time: iv.departure_time || undefined, arrival_date: iv.arrival_date || undefined, departure_date: iv.departure_date || undefined, intake: true } });
     holder.textContent = "";
     if (PLAN.startDate) document.getElementById("bookStartDate").value = PLAN.startDate;
     planRenderSafe(holder, body, { first: true });
@@ -4508,7 +4557,6 @@ function planResolveStartDate(intakeDate, formDate, useFormParams) {
 
 // extraPref：无会话时从下方输入框直接发送的整句话，并入偏好一起开规划
 async function planStartCore(extraPref, images) {
-  planTouch(); // 新一局开跑：作废在途的自动载入，旧行程不许再画回来
   const textMode = !!extraPref; // 打字开局：只读文字，表单默认值一概不取
   // 行前卡改由后端判定（2026-11-15 用户再拍板「行前卡只在用户输入文字并且
   // 信息不足时弹出」）：文字里读得出出发日期=信息足够，直接生成；读不出才由
@@ -4534,10 +4582,19 @@ async function planStartCore(extraPref, images) {
     document.getElementById("planStartDate").value,
     useFormParams
   );
-  const tSel = document.getElementById("planTransport");
+  // 交通回显（2026-12-07）：planTransport 已改成隐藏 input（值恒 auto），
+  // 不能再读 .options/.selectedIndex —— 那会抛 TypeError，让「开始规划」静默失效。
+  // 这里按当前模式取词条，并把用户填的段间班次号一并回显。
+  const tMode = planTransportMode();
+  const tLabel = tMode === "train"
+    ? I18N.tf("plan.transport.train", "🚄 火车")
+    : tMode === "flight"
+      ? I18N.tf("plan.transport.flight", "✈️ 飞机")
+      : I18N.tf("plan.transport.auto", "按距离自动");
+  const legNos = textMode ? [] : planLegNumbers().filter(Boolean);
   addMsg("flow-plan", "user", textMode
     ? I18N.tf("plan.echo.text","开始规划：") + extraPref
-    : I18N.tf("plan.echo.start","开始规划：") + r.cities.map(c => I18N.city(c)).join("→") + I18N.tf("plan.echo.totalPre","，共 ") + r.total + I18N.tf("plan.echo.totalSuf"," 天") + (PLAN.startDate ? I18N.tf("plan.echo.datePre","，") + PLAN.startDate + I18N.tf("plan.echo.dateSuf"," 出发") : "") + I18N.tf("plan.echo.transport","；交通：") + tSel.options[tSel.selectedIndex].text + I18N.tf("plan.echo.prefPre","；偏好：") + (prefs || I18N.tf("plan.echo.none","无")));
+    : I18N.tf("plan.echo.start","开始规划：") + r.cities.map(c => I18N.city(c)).join("→") + I18N.tf("plan.echo.totalPre","，共 ") + r.total + I18N.tf("plan.echo.totalSuf"," 天") + (PLAN.startDate ? I18N.tf("plan.echo.datePre","，") + PLAN.startDate + I18N.tf("plan.echo.dateSuf"," 出发") : "") + I18N.tf("plan.echo.transport","；交通：") + tLabel + (legNos.length ? " " + legNos.join(" / ") : "") + I18N.tf("plan.echo.prefPre","；偏好：") + (prefs || I18N.tf("plan.echo.none","无")));
   const holder = addMsg("flow-plan", "sys", I18N.tf("plan.gen.running","⏳ 正在生成初版行程（约 5–15 秒，请稍候）…"));
   try {
     // brief：自由输入框里那一整句（2026-11-13）——它写出的路线优先于表单回填值，
@@ -4545,13 +4602,15 @@ async function planStartCore(extraPref, images) {
     planLastStart = { // 路线冲突确认卡选边重发要用的完整参数（2026-11-14）
       formCities: r.cities, formDays: r.total, prefs, cityDays: r.cityDays,
       originDays: r.startDays || 0,
-      brief: extraPref, images, intake, startDate: PLAN.startDate,
+      brief: extraPref, images, intake, startDate: PLAN.startDate, legNumbers: planLegNumbers(),
     };
     const body = await api("/api/v1/plan/start", {
       cities: r.cities, days: r.total, preferences: prefs, city_days: r.cityDays,
       origin_days: r.startDays > 0 ? r.startDays : undefined,
       start_date: PLAN.startDate || undefined,
-      intercity_mode: planTransportMode(), lang: I18N.locale(),
+      intercity_mode: planTransportMode(),
+      leg_numbers: planLegNumbers(), // 段间班次号（2026-12-07）
+      lang: I18N.locale(),
       brief: extraPref || undefined,
       images: images && images.length ? images : undefined,
       // 行前信息（2026-11-14）：去返程班次号或当地到达/离开时刻，后端 v0 后落位
@@ -4572,7 +4631,7 @@ async function planStartCore(extraPref, images) {
       planRenderSafe(holder, body);
     } else {
     planFormSyncFromPlan(body.plan); // 后端按简报改了路线时，表单/摘要跟着新行程走
-    planSetSession({ session_id: body.session_id, state: body.state, origin: { cities: r.cities, days: r.total, preferences: prefs, city_days: r.cityDays, origin_days: r.startDays || 0, start_date: PLAN.startDate || undefined, intercity_mode: planTransportMode(), arrival_no: intake.arrival_no || undefined, arrival_time: intake.arrival_time || undefined, departure_no: intake.departure_no || undefined, departure_time: intake.departure_time || undefined, arrival_date: intake.arrival_date || undefined, departure_date: intake.departure_date || undefined, intake: undefined } }); // origin 供会话丢失后自动重建（intake 标志仅卡提交重发携带）
+    planSetSession({ session_id: body.session_id, state: body.state, origin: { cities: r.cities, days: r.total, preferences: prefs, city_days: r.cityDays, origin_days: r.startDays || 0, start_date: PLAN.startDate || undefined, intercity_mode: planTransportMode(), leg_numbers: planLegNumbers(), arrival_no: intake.arrival_no || undefined, arrival_time: intake.arrival_time || undefined, departure_no: intake.departure_no || undefined, departure_time: intake.departure_time || undefined, arrival_date: intake.arrival_date || undefined, departure_date: intake.departure_date || undefined, intake: undefined } }); // origin 供会话丢失后自动重建（intake 标志仅卡提交重发携带）
     holder.textContent = "";
     if (PLAN.startDate) document.getElementById("bookStartDate").value = PLAN.startDate; // 统一预订/酒店按天卡的日期基准
     planRenderSafe(holder, body, { first: true });
@@ -4613,7 +4672,7 @@ function planAltChip(altId, altRole) {
   const b = el('<button class="chip">' + label + "</button>");
   b.onclick = (e) => busy(e.target, async () => {
     const altBody = await api("/api/v1/plan/" + altId, undefined, "GET");
-    planSetSession({ session_id: altBody.session_id, state: altBody.state, origin: planLastStart ? { cities: planLastStart.formCities, days: planLastStart.formDays, preferences: planLastStart.prefs, city_days: planLastStart.cityDays, origin_days: planLastStart.originDays || 0, start_date: planLastStart.startDate || undefined, intercity_mode: planTransportMode(), intake: undefined } : undefined });
+    planSetSession({ session_id: altBody.session_id, state: altBody.state, origin: planLastStart ? { cities: planLastStart.formCities, days: planLastStart.formDays, preferences: planLastStart.prefs, city_days: planLastStart.cityDays, origin_days: planLastStart.originDays || 0, start_date: planLastStart.startDate || undefined, intercity_mode: planTransportMode(), leg_numbers: planLegNumbers(), intake: undefined } : undefined });
     const holder = addMsg("flow-plan", "sys", "");
     planRenderSafe(holder, altBody, { first: false });
     document.getElementById("flow-plan").scrollTop = 1e9;
@@ -4749,7 +4808,6 @@ async function planSend(presetText) {
     return;
   }
   if (presetText === undefined || presetText === null) input.value = ""; // 预置文本不碰输入框（草稿是用户自己的）
-  planTouch(); // 对话回合也是用户主动动作：在途自动载入作废
   planWorking = true;
   addMsg("flow-plan", "user", text);
   const holder = addMsg("flow-plan", "sys", I18N.tf("plan.thinking","⏳ 思考中…"));
@@ -4768,7 +4826,7 @@ async function planSend(presetText) {
         state: body.state,
         // 景点清单确认轮的新会话不带行程（body.plan 缺省）：沿用旧会话的开局参数
         origin: body.plan
-          ? { cities: p.cities || [], days: (p.days || []).length, preferences: "", city_days: perCity, start_date: p.start_date || PLAN.startDate || undefined, intercity_mode: planTransportMode() }
+          ? { cities: p.cities || [], days: (p.days || []).length, preferences: "", city_days: perCity, start_date: p.start_date || PLAN.startDate || undefined, intercity_mode: planTransportMode(), leg_numbers: planLegNumbers() }
           : ((planSession && planSession.origin) || undefined),
       });
     }
@@ -5720,15 +5778,12 @@ async function itinSavedLoad() {
 // ✏️ 修改：用该行程的工作副本开规划会话并跳到规划页
 // （2026-10-20：查看升级为修改）；对话改动照走铁律管线，
 // 改完点「💾 保存行程」按原行程编号覆盖并冻结新快照
-async function itinEdit(r, btn, opts) {
-  // 自动载入（页面打开补位）带 auto+epoch：接口回来时用户已经重新规划/开始规划/
-  // 发消息，或已开了新会话——整段放弃，别把旧行程画回用户眼前。
-  const auto = !!(opts && opts.auto);
-  const epoch = auto && typeof opts.epoch === "number" ? opts.epoch : planEpoch;
+async function itinEdit(r, btn) {
+  // 只能由「行程」页的 ✏️ 修改按钮发起：2026-12-04 起打开页面不再自动载入最近行程
+  // （用户实报「还没填完结束城市/天数，规划就自动触发了」）。
   await busy(btn, async () => {
     try {
       const body = await api("/api/v1/plan/from-itinerary/" + r.itinerary_id, {});
-      if (auto && (epoch !== planEpoch || planSession)) { console.info("[itin] auto-open superseded, drop", r.itinerary_id); return; }
       // 还原出发日期（快照里持久化的 plan.start_date）：行程卡日期与天气都以此为基准。
       // 旧行程没存过出发日期 → 缺省下周一（2026-11-03 起与表单默认同口径），打开即有
       // 未来日期+预报；保存时随 /plan/{id}/save 的 start_date 落库自愈
@@ -5749,7 +5804,8 @@ async function itinEdit(r, btn, opts) {
       addMsg("flow-plan", "user", I18N.tf("itin.editMsgPre", "✏️ 修改行程：") + (r.cities || []).map(c => I18N.city(c)).join(" → ") + I18N.tf("itin.parenPre", "（") + r.itinerary_id + I18N.tf("itin.parenSuf", "）"));
       const holder = addMsg("flow-plan", "sys", "");
       holder.textContent = "";
-      planRenderSafe(holder, body, { first: true });
+      // 载入的是用户已存的行程，不是本轮新生成的初版——不打「初版行程已生成」横幅
+      planRenderSafe(holder, body, { first: false });
       document.getElementById("flow-plan").scrollTop = 1e9;
       toast(I18N.tf("itin.editLoaded", "已载入到规划页：直接说要怎么改；改完点「💾 保存行程」覆盖保存"));
     } catch (err) { failToast(err); }
@@ -5861,27 +5917,6 @@ function itinImportPreviewModal(r) {
     } else mask.remove();
   });
   document.body.appendChild(mask);
-}
-
-// 进页默认打开最新行程（2026-10-24）：挑 updated_at 最新的一张走 ✏️ 修改
-// 的载入链路落到规划页；分享视图（?share= 只读覆盖层在上）跳过，接口失败
-// 静默留在空白规划页。本设备零行程时 toast 点明（设备隔离，换浏览器/手机
-// 不共享——排障时别把它误判成功能没生效）。
-async function autoOpenLatestItin() {
-  if (shareParam) { console.info("[itin] share view, skip auto-open"); return; }
-  const epoch = planEpoch; // 用户动手即作废本条（见 planTouch 注释）
-  try {
-    const rows = await api("/api/v1/itineraries", undefined, "GET");
-    if (epoch !== planEpoch || planSession) { console.info("[itin] auto-open superseded by user action, skip"); return; }
-    if (!rows || !rows.length) {
-      toast(I18N.tf("itin.noneOnDevice", "本设备暂无已存行程——换浏览器/手机不共享，可在「行程」页确认"));
-      return;
-    }
-    const latest = rows.reduce((a, b) =>
-      ((b.updated_at || b.created_at || "") > (a.updated_at || a.created_at || "") ? b : a));
-    console.info("[itin] auto-open latest:", latest.itinerary_id);
-    await itinEdit(latest, el("<span></span>"), { auto: true, epoch }); // 假按钮：busy 只改 textContent
-  } catch (e) { console.warn("[itin] auto-open failed:", e); }
 }
 
 /* ---- 🔗 公开分享：开关 + 复制 + 只读视图（/s/{token} 跳到 ?share=） ---- */
@@ -6716,6 +6751,27 @@ function legRowParts(it, items, idx, dest) {
       break;
     }
   }
+  // 2026-12-04 用户令（first/last transportation leg with missing hotel info）：
+  // 酒店信息缺失（酒店卡没验证、无真坐标）时，从酒店出发/回酒店的腿算不出
+  // 真实车程——统一显示「最多约 1 小时（酒店信息缺失，按上限估算）」，
+  // 点击照常进高德（起点=当前位置；终点=下一站，回酒店腿酒店未知=高德
+  // 路线页自己填终点）。酒店验证后后端恢复真测算，本分支自然不再命中。
+  if (it.next_leg_hotel_missing) {
+    const toHotel = !!(it.next_leg_detail && it.next_leg_detail.to_hotel);
+    // 高德 URI 只带终点（from 缺省=我的位置）——晨卡/回酒店卡两端无坐标也照样可点，
+    // 与其它腿同一交互（2026-11-23 起步行/公交腿固定高德的同口径，不走 MAP_VENDOR 开关）。
+    const np = nxt ? legPoint(nxt) : null;
+    const destName = nxt ? I18N.pick(nxt, "name", "name_en") : "";
+    const hmHref = (np && destName)
+      ? "https://uri.amap.com/navigation?to=" + np.lon + "," + np.lat + "," + encodeURIComponent(destName) + "&mode=car&src=chinatrip&coordinate=gaode&callnative=1"
+      : "https://uri.amap.com/navigation?mode=car&src=chinatrip&coordinate=gaode&callnative=1"; // 回酒店腿酒店未知：高德路线页自填终点
+    const hmMain = toHotel
+      ? I18N.tf("card.leg.toHotelMax", "回酒店最多约 1 小时")
+      : I18N.tf("card.leg.fromHotelMax", "距下一站最多约 1 小时");
+    const hmNote = I18N.tf("card.leg.hotelMissing", "（酒店信息缺失，按上限估算）");
+    const hmTxt = hmMain + hmNote;
+    return '<a class="leg-link" href="' + hmHref + '" title="' + I18N.tf("card.leg.hotelMissingTitle", "打开高德路线（起点=当前位置）") + '">' + hmTxt + "</a>";
+  }
   let seg = "";
   let text = it.name || ""; // 无距离可算（两端缺坐标）：沿用后端桥卡名「前往下一站（自由安排）」
   if (typeof km === "number") {
@@ -6723,7 +6779,7 @@ function legRowParts(it, items, idx, dest) {
       // 打车模型：≤1.5km 近距步行口径（不付叫车开销，与后端 _taxi_leg_min 同式）
       const walkHref = nxt ? amapWalkUrl(nxt) : "";
       seg = walkHref
-        ? ' · <a class="leg-link" target="_blank" rel="noopener" href="' + walkHref + '" title="' + I18N.tf("card.walk.titlePre", "在地图打开步行导航（起点=我的位置，终点=") + esc(nxt.name) + I18N.tf("card.walk.titleClose", "）") + '">' + I18N.tf("card.walkLink", "步行约 ") + it.next_walk_minutes + I18N.t("card.walk_min") + "</a>"
+        ? ' · <a class="leg-link" href="' + walkHref + '" title="' + I18N.tf("card.walk.titlePre", "在地图打开步行导航（起点=我的位置，终点=") + esc(nxt.name) + I18N.tf("card.walk.titleClose", "）") + '">' + I18N.tf("card.walkLink", "步行约 ") + it.next_walk_minutes + I18N.t("card.walk_min") + "</a>"
         : I18N.t("card.walk") + it.next_walk_minutes + I18N.t("card.walk_min");
     } else if (nxt || (it.next_leg_detail && it.next_leg_detail.to_city)) {
       // 打车（默认出行）：车程/费用以后端为准（含景区专线接驳链），旧会话没有
@@ -6754,11 +6810,11 @@ function legRowParts(it, items, idx, dest) {
       const stripDot = (s) => String(s).replace(/^\s*·\s*/, "");
       if (legAccess) {
         seg = transitHref
-          ? ' · <a class="leg-link" target="_blank" rel="noopener" href="' + transitHref + '" title="' + I18N.tf("card.transit.titlePre", "打开高德公交路线（起点=当前位置，终点=") + esc(destName) + I18N.tf("card.walk.titleClose", "）") + '">' + stripDot(legLabel) + taxiMin + legTail + legFare + "</a>"
+          ? ' · <a class="leg-link" href="' + transitHref + '" title="' + I18N.tf("card.transit.titlePre", "打开高德公交路线（起点=当前位置，终点=") + esc(destName) + I18N.tf("card.walk.titleClose", "）") + '">' + stripDot(legLabel) + taxiMin + legTail + legFare + "</a>"
           : legLabel + taxiMin + legTail + legFare;
       } else {
         seg = driveHref
-          ? ' · <a class="leg-link" target="_blank" rel="noopener"' + taxiAttrs + ' href="' + driveHref + '" title="' + I18N.tf("card.drive.titlePre", "打开高德打车（起点=当前位置，终点=") + esc(destName) + I18N.tf("card.drive.titleClose", "）") + '"' + stripDot(legLabel) + taxiMin + legTail + legFare + "</a>"
+          ? ' · <a class="leg-link"' + taxiAttrs + ' href="' + driveHref + '" title="' + I18N.tf("card.drive.titlePre", "打开高德打车（起点=当前位置，终点=") + esc(destName) + I18N.tf("card.drive.titleClose", "）") + '"' + stripDot(legLabel) + taxiMin + legTail + legFare + "</a>"
           : legLabel + taxiMin + legTail + legFare;
       }
     }
@@ -6782,38 +6838,25 @@ function legRowParts(it, items, idx, dest) {
 }
 
 // R58（2026-11-29 用户令「CLICK SITE WILL TURN TO AMAP, YET DEFAULT START POINT SHOULD BE CURRENT ADDRESS. FIX」）：
-// 站点/导航点击的起点=浏览器定位当前位置——点击手势内同步开窗（异步回调里 window.open
-// 会被弹窗拦截器拦掉），URI 先不带 from= 立即落高德路线页；定位回包（≤3.5s，60s 缓存
-// 复用）后经 wgs2gcj 纠偏（浏览器 WGS-84 → 高德 GCJ-02，源头一次转换）拼
-// from=lon,lat,我的位置/My location 改址；定位不可用/被拒/超时=保留原窗
-//（移动端高德 from 空=自动定位，现状兜底不变）。
+// 站点/导航点击在同页打开高德路线页，使浏览器「后退」可回到策划页（原为 window.open("_blank") 新标签页，
+// 后退无法返回策划页）。起点 from= 缺省时高德自动以「我的位置」为起点（同 R58 口径）；同页跳转无法等待
+// 异步定位，故不再拼 from=，定位兜底由高德侧完成（移动端高德 from 空=自动定位，现状兜底不变）。
 function openAmapNavTo(name, lon, lat, mode) {
   const base = "https://uri.amap.com/navigation?to=" + lon + "," + lat + "," + encodeURIComponent(name) +
     "&mode=" + (mode || "car") + "&src=chinatrip&coordinate=gaode&callnative=1";
-  let win = null;
-  try { win = window.open(base, "_blank"); } catch (e) { win = null; }
-  if (win) { try { win.opener = null; } catch (e) { /* 断 opener 失败不拦导航 */ } }
-  const nav = window.navigator;
-  if (!(win && nav && nav.geolocation)) return; // 无窗（拦截器）或无定位 API：原页已是终态
-  let done = false, timer = null;
-  const finish = (q) => {
-    if (done) return; done = true;
-    if (timer) clearTimeout(timer);
-    if (!q) return; // 定位不可用：保留不带 from 的原窗（高德侧自动定位兜底）
-    try { win.location.replace(base + "&from=" + q); } catch (e) { /* 已被 App 接管/跨域：留原窗 */ }
-  };
-  timer = setTimeout(() => finish(""), 4000); // geolocation timeout 之外的兜底闸
-  try {
-    nav.geolocation.getCurrentPosition(
-      (pos) => {
-        if (done) return;
-        const g = wgs2gcj(pos.coords.longitude, pos.coords.latitude);
-        finish(g.lon.toFixed(6) + "," + g.lat.toFixed(6) + "," + encodeURIComponent(I18N.tf("card.nav.fromMe", "我的位置")));
-      },
-      () => finish(""),
-      { enableHighAccuracy: true, timeout: 3500, maximumAge: 60000 }
-    );
-  } catch (e) { finish(""); }
+  // R58（2026-11-29 用户令「CLICK SITE WILL TURN TO AMAP, YET DEFAULT START
+  // POINT SHOULD BE CURRENT ADDRESS」）：起点默认=当前位置。v187 改同页打开后
+  // 等不到异步 geolocation（页面已跳走），所以同步取导航页已经定位到的真坐标
+  // （NAV.me/NAV.myPos 都是 wgs2gcj 转过的 GCJ-02）；没有真定位就不带 from=，
+  // 交给高德自己按设备定位兜底——绝不拿「故宫兜底坐标」冒充当前位置。
+  const me = (NAV.meReal && NAV.me && isFinite(NAV.me.lon) && isFinite(NAV.me.lat))
+    ? NAV.me
+    : (NAV.geolocOk && NAV.myPos && isFinite(NAV.myPos.lon) && isFinite(NAV.myPos.lat) ? NAV.myPos : null);
+  // 同页打开高德，点击浏览器「后退」即回策划页
+  location.href = me
+    ? base + "&from=" + me.lon + "," + me.lat + "," +
+      encodeURIComponent(I18N.tf("card.nav.fromMe", "我的位置"))
+    : base;
 }
 
 function callTaxiTo(name, lon, lat) {
@@ -7813,10 +7856,9 @@ window.addEventListener("i18n:change", () => {
   });
 });
 
-// 打开页面 = 打开「行程」页最近行程（2026-10-30 用户规则，取代 10-24 的 localStorage
-// 会话恢复）：最近行程自动载入规划页；本设备没有行程就不显示，留在空白规划页（分享视图跳过）。
+// 打开页面 = 空白规划页（2026-12-04 用户实报后撤掉 10-30 的「自动打开最近行程」：
+// 还没填完结束城市/天数就自动冒出上次行程/规划）。已存行程请到「行程」页点 ✏️ 修改。
 planSetSession(null);
-autoOpenLatestItin();
 itinImportInit(); // 行程页 📥 导入入口（2026-10-31）
 wxSync();
 
@@ -8041,9 +8083,8 @@ if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('controllerchange', function () {
       if (swReloading) return;
       // 2026-11-13（用户实报「点重新规划还是上次行程」）：新壳 claim 就整页重载，
-      // 会把正在生成（8–20 秒）或正在修改的行程连同会话指针一起冲掉；重载后
-      // autoOpenLatestItin 又把最近一张已存行程画回来——用户看到的就是
-      // 「点了重新规划，还是上次那趟」。有在途请求/屏上有会话时不自动重载，只提示，
+      // 会把正在生成（8–20 秒）或正在修改的行程连同会话指针一起冲掉。
+      // 有在途请求/屏上有会话时不自动重载，只提示，
       // 等用户下次空闲刷新（新壳照样已下载好，刷新即用）。
       if (planWorking || planSession) {
         if (!window.__planShellToast) {

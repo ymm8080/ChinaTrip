@@ -52,6 +52,15 @@ class VarBundle:
         default_factory=dict
     )  # tier-① fill-free assumption gates
     meal_bound: dict = field(default_factory=dict)  # R8-S2b 真餐厅 any-槽选择
+    # C-03 真实时间顺序（a→b）与双方同日在场布尔，供 C-27 复用。
+    travel_order: dict = field(default_factory=dict)
+    travel_both: dict = field(default_factory=dict)
+    # C-27 最末词典序方向破平；只含地理路径正向/反向选择。
+    geo_direction_terms: list = field(default_factory=list)
+    # R91：cluster 选日层收口后置真，防止后续层换日或重复冻结。
+    cluster_dates_frozen: bool = False
+    # R91b：多成员地理簇数（C-26 统计），供覆盖层按簇规模放大搜索预算。
+    multi_geo_clusters: int = 0
 
 
 def define_variables(enriched: "EnrichedSnapshot") -> VarBundle:

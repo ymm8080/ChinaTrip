@@ -55,10 +55,12 @@ from app.services.source_tier import order_source_tags, tags_source_wins
 
 logger = logging.getLogger(__name__)
 
-# (city, name_zh, name_en, sites, aliases)
+# (city, name_zh, name_en, sites, aliases, best_visit_time)
 # aliases = 等价正名（命中库内既有行时合并标签不重插；新插行随行
 # 存入 name_aliases，跨源去重轮据此归并）
-_INTL_PICKS: list[tuple[str, str, str, list[str], list[str]]] = [
+# best_visit_time = None 时不写库，由 backfill_best_visit llm 层回填；
+# 显式设置（如 "evening"）直接落库，且不被 llm 回填作业覆盖。
+_INTL_PICKS: list[tuple[str, str, str, list[str], list[str], str | None]] = [
     # --- 北京（TA 全国榜 + LP 14 things） ---
     ("北京", "故宫博物院", "The Palace Museum (Forbidden City)", ["ta", "lp"], []),
     ("北京", "慕田峪长城", "Mutianyu Great Wall", ["ta", "lp"], []),
@@ -98,7 +100,14 @@ _INTL_PICKS: list[tuple[str, str, str, list[str], list[str]]] = [
         ["lp"],
         ["中国共产党一大·二大·四大纪念馆景区"],
     ),
-    ("上海", "朱家角古镇", "Zhujiajiao Water Town", ["lp"], ["朱家角古镇景区"]),
+    (
+        "上海",
+        "朱家角古镇",
+        "Zhujiajiao Water Town",
+        ["lp"],
+        ["朱家角古镇景区"],
+        "evening",
+    ),
     (
         "上海",
         "黄浦江游览",
@@ -696,12 +705,16 @@ def apply_picks(session, *, dry_run: bool = False) -> dict:
     """对全部 INTL_PICKS + CURATED_PICKS 做幂等 merge/insert，返回统计。"""
     rows = session.query(Poi).all()
     stats = {"insert": 0, "merge": 0, "skip": 0, "errors": 0}
-    seeds: list[tuple[str, str, str, list[str], list[str], str]] = [
-        (city, name_zh, name_en, sites, aliases, "attraction")
-        for city, name_zh, name_en, sites, aliases in _INTL_PICKS
-    ]
-    seeds.extend(_CURATED_PICKS)
-    for city, name_zh, name_en, sites, aliases, category in seeds:
+    seeds: list[tuple[str, str, str, list[str], list[str], str, str | None]] = []
+    for pick in _INTL_PICKS:
+        city, name_zh, name_en, sites, aliases = pick[:5]
+        bvt = pick[5] if len(pick) > 5 else None
+        seeds.append((city, name_zh, name_en, sites, aliases, "attraction", bvt))
+    for pick in _CURATED_PICKS:
+        city, name_zh, name_en, sites, aliases, category = pick[:6]
+        bvt = pick[6] if len(pick) > 6 else None
+        seeds.append((city, name_zh, name_en, sites, aliases, category, bvt))
+    for city, name_zh, name_en, sites, aliases, category, bvt in seeds:
         try:
             names = {name_zh, *aliases}
             hits = [r for r in rows if _same_city(r.city, city) and r.name_zh in names]
@@ -786,8 +799,8 @@ def apply_picks(session, *, dry_run: bool = False) -> dict:
                     status="active",
                     tags=_order_tags(add_tags),
                     tags_source=primary,
-                    best_visit_time=None,
-                    best_visit_time_source=None,
+                    best_visit_time=bvt,
+                    best_visit_time_source=None if bvt is None else "seed",
                 )
                 session.add(row)
                 rows.append(row)  # 同批去重：别名重复项不会二次插入

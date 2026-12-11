@@ -439,6 +439,49 @@ def test_purity_heavy_stray_avoids_arrival_day():
     assert not any(i is zl for i in d1.items)
 
 
+def test_purity_never_deposits_onto_departure_split_day():
+    """it-f782e472 Day7（2026-12-11）：纯度挪移的宿主候选只看基准城——
+    08:07 出发火车日基准城=出发城（西安），该城当天容量为 0，异簇件被
+    塞进死段后又被兜底排到腿后。容量闸：宿主日必须在腿的正确侧留得出
+    这张卡的时长；无合法宿主则照旧「宁缺勿混」删除+披露，绝不进死段。"""
+    stray = _visit("城心小件", 180, _V, day=2)
+    d2 = DayPlan(
+        day=2,
+        base_city="西安",
+        items=[
+            _visit("大雁塔", 120, _DYT_FAR, day=2, tier=3),
+            _visit("大唐不夜城", 90, _DTB_FAR, day=2, tier=3),
+            stray,
+        ],
+    )
+    split = DayPlan(
+        day=3,
+        base_city="西安",
+        items=[
+            TransferItem(
+                item_id="t3",
+                day=3,
+                seq=1,
+                from_city="西安",
+                to_city="上海",
+                mode="train",
+                start_time=time(8, 7),
+                end_time=time(10, 3),
+                duration_minutes=116,
+            )
+        ],
+    )
+    plan = ItineraryPlan(
+        itinerary_id="it-f782e472-purity",
+        cities=["西安", "上海"],
+        days=[d2, split],
+    )
+    dropped = _purify_cluster_days(plan)
+    assert not any(i is stray for i in split.items), "死段不得收件"
+    assert stray.name in dropped and not any(i is stray for i in d2.items)
+    assert any("片区连贯" in a for a in plan.assumptions)
+
+
 # ------------------------------------------- 每场闸删除路径的 curated 豁免
 
 

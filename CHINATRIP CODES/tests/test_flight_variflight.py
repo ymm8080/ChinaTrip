@@ -10,6 +10,7 @@ import asyncio
 import httpx
 
 from app.config import Settings
+from app.services.flight_seed import SeedFlightService
 from app.services.flights import MockFlightService
 from app.services.flights_variflight import (
     VariFlightFlightService,
@@ -32,10 +33,11 @@ def _search(svc, frm="成都", to="上海", date="2026-11-05"):
 # --- build_flight_service 装配闸门 -------------------------------------------
 
 
-def test_empty_key_builds_mock():
-    assert isinstance(
-        build_flight_service(Settings(flight_api_key="")), MockFlightService
-    )
+def test_empty_key_builds_offline_source():
+    """空 key = 零外呼：快照已填充读快照，未填充退回 Mock（都不发 HTTP）。"""
+    svc = build_flight_service(Settings(flight_api_key=""))
+    assert isinstance(svc, (MockFlightService, SeedFlightService))
+    assert not isinstance(svc, VariFlightFlightService)
 
 
 def test_configured_key_builds_variflight():

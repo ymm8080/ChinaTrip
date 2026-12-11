@@ -15,13 +15,14 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Optional
 
 from ortools.sat.python import cp_model
 
 from ..types import Solution, SolutionItem
 from .certificate import explain_infeasibility, unplaced_reasons
-from .objectives import build_objectives
+from .objectives import build_objectives, must_coverage_weights
 from .slack import SlackFlags, ladder_levels, slack_disclosures
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -195,6 +196,28 @@ def _apply_hint(bundle: "VarBundle", hint: "Solution") -> None:
             model.AddHint(lit, 1)
 
 
+def _freeze_cluster_dates(
+    bundle: "VarBundle", enriched: "EnrichedSnapshot", solver
+) -> None:
+    """R91：cluster 选日结束后冻结日期。
+
+    选日层=coverage/weather_days/day_hint。这些层接受当前解后，把带
+    geo_cluster 的观光候选逐日 presence 锁死；后续 preference/travel/
+    makespan/direction 只能做日内安排与餐厅绑定，不得换日。天气已经
+    在前层生效，不会经此函数进入日内方向。"""
+    from .c09_c16 import NON_SIGHT_CATEGORIES
+
+    for cand in enriched.snapshot.candidates:
+        if not getattr(cand, "geo_cluster", None):
+            continue
+        if (cand.category or "") in NON_SIGHT_CATEGORIES:
+            continue
+        for day in bundle.days:
+            lit = bundle.presence[(cand.cid, day)]
+            bundle.model.Add(lit == solver.Value(lit))
+    bundle.cluster_dates_frozen = True
+
+
 def solve(
     bundle: "VarBundle",
     enriched: "EnrichedSnapshot",
@@ -243,27 +266,12 @@ def solve(
             s.parameters.max_deterministic_time = 0.1
             return s
 
-        _weights = {r.rid: max(1, r.importance) for r in _req}
-        for c in enriched.snapshot.candidates:
-            if c.rid and c.kind == "requested" and getattr(c, "quality", None):
-                try:
-                    _weights[c.rid] = _weights.get(c.rid, 1) * max(
-                        1, int(float(c.quality))
-                    )
-                except Exception:
-                    pass
-        _remote_rids = {
-            c.rid
-            for c in enriched.snapshot.candidates
-            if c.rid and (c.poi_id or c.cid) in enriched.access_by_poi
-        }
-        if _remote_rids:
-            _city_ws = [w for rid, w in _weights.items() if rid not in _remote_rids]
-            if _city_ws:
-                _top = max(_city_ws)
-                for rid in _remote_rids:
-                    if rid in _weights:
-                        _weights[rid] = max(_weights[rid], _top + 1)
+        # 2026-12-05：单弃候选序与覆盖层同一套清单位序权重（城内超递增）——
+        # 单弃梯先试弃最低优先级的尾部点，高优先级点永不作为单弃受害者。
+        _weights = must_coverage_weights(
+            enriched.snapshot.request,
+            enriched.snapshot.candidates,
+        )
         _locked = None
         bundle.model.AddAssumptions([v.Not() for v in _unp.values()])
         _st = _probe().Solve(bundle.model)
@@ -339,6 +347,15 @@ def solve(
             if (tier.name == "preference" and tier2_det is not None)
             else tier_det
         )
+        # R91b：多成员地理簇的 C-27 全序约束显著放大覆盖层搜索空间；
+        # 大池下 0.5 dtime 连首个可行点都找不到（UNKNOWN→回落 legacy）。
+        # 按簇数抬覆盖层 dtime（封顶 3.0），小模型/无簇盘零影响。
+        if (
+            index == 0
+            and bundle.multi_geo_clusters > 0
+            and len(enriched.snapshot.candidates) > 20
+        ):
+            _det = max(_det, min(3.0, 0.35 * bundle.multi_geo_clusters))
         if tier.name in ("day_hint", "weather_days"):
             _det = max(_det, 1.2)
         candidate_solver.parameters.max_deterministic_time = _det
@@ -414,6 +431,13 @@ def solve(
             # FEASIBLE 也等式锁（与 OPTIMAL 同式）：锁死已找到的值，
             # 后续层在同值空间优化——与既有词典序行为一致，形状不漂移
             bundle.model.Add(tier.expression == best)
+        if (
+            index < len(tiers) - 1
+            and tiers[index + 1].name == "preference"
+            and not getattr(bundle, "cluster_dates_frozen", False)
+        ):
+            # R91：日期层（coverage/weather/day_hint）已收口；cluster 日期冻结。
+            _freeze_cluster_dates(bundle, enriched, solver)
 
     wall_ms = int((time.perf_counter() - started) * 1000)
     if solver is None:
@@ -537,6 +561,35 @@ def solve_snapshot(
     solution = solve(bundle, enriched, remaining_after_build, **solve_kwargs)
     if extra and solution.disclosures is not None:
         solution.disclosures = list(solution.disclosures) + extra
+
+    # 大池 UNKNOWN 时，优先交付由同一 CP-SAT 求出的用户输入点行程，绝不
+    # 回退 legacy。自动补点和普通餐候选（rid 为空）只会争夺可选容量，不能
+    # 让它们的搜索空间拖垮 MUST GO 覆盖层；用户指定餐厅有 rid，会保留。
+    # 这是有披露的可选项裁剪，不是删除 POI 数据，也不是顺序规划 fallback。
+    if solution.status == "UNKNOWN" and any(
+        not c.rid for c in enriched.snapshot.candidates
+    ):
+        from ..inputs.enrich import enrich
+
+        requested_snapshot = replace(
+            enriched.snapshot,
+            candidates=tuple(c for c in enriched.snapshot.candidates if c.rid),
+        )
+        requested = solve_snapshot(
+            enrich(requested_snapshot, flag_times=enriched.flag_times),
+            budget_s=budget_s,
+            use_ladder=use_ladder,
+            tier_det=tier_det,
+            tier2_det=tier2_det,
+        )
+        if requested.status != "UNKNOWN":
+            requested.disclosures = list(requested.disclosures) + [
+                "完整候选池搜索超时；本次由 CP-SAT 优先排入用户输入点，"
+                "自动补点和普通餐厅候选未参与，指定餐厅保留。"
+            ]
+            requested.wall_ms = int((_time.perf_counter() - started) * 1000)
+            return requested
+
     if solution.status != "INFEASIBLE":
         # R13d：budget_used_ms 记提升后总预算（F-62 收敛口径=引擎段
         # build+solve 对总预算；solve() 内部记的是扣建模后的余量，

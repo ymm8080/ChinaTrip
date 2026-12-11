@@ -166,3 +166,31 @@ def test_ladder_bails_on_unknown_k0(monkeypatch):
 def test_ladder_runs_sweep_on_proven_infeasible(monkeypatch):
     """k=0 INFEASIBLE -> the single-drop sweep is still attempted (R12-H19)."""
     assert len(_probe_calls(monkeypatch, cp_model.INFEASIBLE)) == 4
+
+
+def test_unknown_pool_recovers_requested_only_with_disclosure(monkeypatch):
+    """完整池 UNKNOWN 时，同一 CP-SAT 保留指定点、移除可选池后重解。"""
+    from dataclasses import replace
+
+    from app.services.trip_solver.inputs.enrich import enrich
+    from app.services.trip_solver.types import CandidateItem, Solution
+
+    snap = _three_must_snapshot()
+    snap = replace(
+        snap,
+        candidates=snap.candidates
+        + (CandidateItem(cid="fill", name="自动补点", category="attraction"),),
+    )
+    seen = []
+
+    def fake_solve(bundle, enriched, *args, **kwargs):
+        seen.append([c.cid for c in enriched.snapshot.candidates])
+        if "fill" in seen[-1]:
+            return Solution(status="UNKNOWN")
+        return Solution(status="FEASIBLE")
+
+    monkeypatch.setattr(solve_mod, "solve", fake_solve)
+    sol = solve_mod.solve_snapshot(enrich(snap), budget_s=1.0)
+    assert seen == [["c1", "c2", "c3", "fill"], ["c1", "c2", "c3"]]
+    assert sol.status == "FEASIBLE"
+    assert any("指定餐厅保留" in text for text in sol.disclosures)

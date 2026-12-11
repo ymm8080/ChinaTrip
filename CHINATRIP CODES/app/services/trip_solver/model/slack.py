@@ -22,6 +22,7 @@ LADDER_STEP_NAMES: tuple[str, ...] = (
     "relax_time_of_day",
     "relax_weather",
     "relax_remote_exclusive",
+    "relax_geo_cluster",
 )
 
 NEVER_RELAX: tuple[str, ...] = (
@@ -42,6 +43,8 @@ class SlackFlags:
     relax_time_of_day: bool = False
     relax_weather: bool = False
     relax_remote_exclusive: bool = False
+    #: C-26 同簇同日硬约束（末级才放松，且必定披露）。
+    relax_geo_cluster: bool = False
 
     def level(self) -> int:
         """0 = nothing relaxed; else the cumulative rung index."""

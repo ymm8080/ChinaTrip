@@ -30,7 +30,7 @@ from __future__ import annotations
 from datetime import time as _time
 from typing import TYPE_CHECKING, Optional
 
-from .models import DayPlan, TransferItem, VisitItem
+from .models import DayPlan, TransferItem, VisitItem, day_time_sorter
 
 if TYPE_CHECKING:  # pragma: no cover
     from .models import ItineraryPlan
@@ -512,12 +512,7 @@ def fold_restaurant_visit_cards(plan, *, lang: str = "zh") -> list[str]:
             )
         if changed:
             day.items = items
-            day.items.sort(
-                key=lambda i: (
-                    (_mins(i.start_time) if i.start_time is not None else 24 * 60),
-                    str(getattr(i, "item_id", "") or ""),
-                )
-            )
+            day.items.sort(key=day_time_sorter(day.items))
     return notes
 
 
@@ -533,9 +528,21 @@ def rescue_entry_gated_musts(
     不与邻卡重叠）。营救不了的（无填充可让/窗放不下）保持无时刻，由
     evict_fillers_when_must_unseated 清场兜底。幂等：有时刻的必去不再触发。
     """
-    from app.services.itinerary.solver import generic_entry_cap
+    from app.services.itinerary.solver import (
+        generic_entry_cap,
+        sightseeing_day_end_cap,
+    )
 
     names = {str(n or "").strip() for n in (must_names or [])}
+    # R91（2026-12-05，会话 it-fc76fdeb4b1c）：出站闸现在对所有有闸必去
+    # 清时刻，不只 session.must_visits 里点名的那批——链接确认的必去
+    # （景山公园等）只在卡片上带 must=True。把卡面必去并进营救名单，
+    # 否则这些点会直接被 demote_untimed_musts 打成 unplaced，而不是
+    # 顶进白天窗口。
+    for day in plan.days:
+        for v in day.items:
+            if isinstance(v, VisitItem) and getattr(v, "must", False):
+                names.add(str(v.name or "").strip())
     notes: list[str] = []
     for day in plan.days:
         stripped = [
@@ -562,6 +569,9 @@ def rescue_entry_gated_musts(
         for must in stripped:
             dur = int(must.duration_minutes or 120)
             cap = generic_entry_cap(must, None)
+            # 观光最晚开场闸（2026-12-09，12-10 明确为开场时刻）：营救同样
+            # 不得把日间观光顶到 21:00 后才开场（开场在 21:00 前可玩到晚上）。
+            day_end = sightseeing_day_end_cap(must)
             placed = False
             for fill in fills:
                 if fill in day.items and not _is_filler(fill):
@@ -579,6 +589,8 @@ def rescue_entry_gated_musts(
                         prev_end = ve
                 start = max(fs, prev_end + 30)
                 if cap is not None and start > cap:
+                    continue
+                if day_end is not None and start >= day_end:
                     continue
                 # 后一卡开场 = 最晚须收
                 next_start = 24 * 60
@@ -611,14 +623,5 @@ def rescue_entry_gated_musts(
                 # 营救不了：让给 evict pass 清场（该必去仍无时刻）
                 continue
         if notes and day.items:
-            day.items.sort(
-                key=lambda i: (
-                    (
-                        (i.start_time.hour * 60 + i.start_time.minute)
-                        if getattr(i, "start_time", None) is not None
-                        else 24 * 60
-                    ),
-                    str(getattr(i, "item_id", "") or ""),
-                )
-            )
+            day.items.sort(key=day_time_sorter(day.items))
     return notes

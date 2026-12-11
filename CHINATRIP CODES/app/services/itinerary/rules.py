@@ -177,6 +177,42 @@ def _is_morning_hotel(item: VisitItem) -> bool:
     return str(getattr(item, "item_id", "") or "").startswith("hotel-morning")
 
 
+#: 酒店信息缺失时晨卡出发腿 / 回酒店腿的上限分钟（与 legs.
+#: HOTEL_MISSING_LEG_MINUTES 同口径：无真坐标不报假公里/假车程，按「最多
+#: 约 1 小时」上限估算，且排期也要留出这一小时）。
+HOTEL_MISSING_LEG_MINUTES = 60
+
+
+def morning_hotel_missing_gap(
+    items: list[VisitItem], morning: VisitItem | None
+) -> int | None:
+    """晨卡酒店信息缺失时的出发腿分钟；不适用返回 None。
+
+    对齐 legs._attach_hotel_gap_legs 晨卡条件：hotel-morning 无真坐标、
+    未挂班次链（next_leg_mode != "access"）、当天存在同城带坐标的下一
+    站（渲染件不计）。命中返回 HOTEL_MISSING_LEG_MINUTES。"""
+    if morning is None or not _is_morning_hotel(morning):
+        return None
+    if morning.location is not None:
+        return None  # 酒店已验证：真坐标真测算，不按上限腿
+    if getattr(morning, "next_leg_mode", None) == "access":
+        return None  # 已挂班次链：真实测算在场
+    city = getattr(morning, "city", None)
+    for cand in items:
+        if cand is morning or not isinstance(cand, VisitItem):
+            continue
+        if cand.start_time is None:
+            continue
+        if (getattr(cand, "category", "") or "") == "transfer":
+            continue  # 桥卡/去程卡是渲染件，不是落脚点
+        if getattr(cand, "city", None) != city:
+            continue
+        if cand.location is None and getattr(cand, "anchor_location", None) is None:
+            continue
+        return HOTEL_MISSING_LEG_MINUTES
+    return None
+
+
 def _hhmm_minutes(text: str | None) -> int | None:
     """'09:30' → 570；脏值返回 None。"""
     raw = str(text or "").strip().replace("：", ":")
@@ -541,6 +577,26 @@ def access_chain_minutes(a: VisitItem, b: VisitItem) -> int | None:
     return got["minutes"] if got else None
 
 
+def gap_point(item: VisitItem) -> GeoPoint | None:
+    """排期/校验用的腿点：真坐标优先；**餐卡占位**回退继承锚点。
+
+    与 ``legs._point`` / H5 ``legPoint`` 同口径（真坐标 > anchor_location）。
+    占位午饭/晚饭自己没有 location，但锚在上一站或下一站上（anchor_location
+    由 _meal_anchor/attach_meal_cards 写入）——腿行能画出「距下一站 1.1km·
+    步行 18 分钟」，排期却把它当无坐标断链，下一站仍停在餐卡收尾时刻
+    （用户实报 2026-12-05：18:30 晚饭 → 18:30 南锣鼓巷，腿被吞）。
+
+    只对 food 放大锚点：酒店晨卡等其它锚定件另有 morning_hotel_missing_gap
+    上限口径，不能在这里当作真实落点参与普通腿计算。
+    """
+    loc = getattr(item, "location", None)
+    if loc is not None:
+        return loc
+    if (getattr(item, "category", "") or "") == "food":
+        return getattr(item, "anchor_location", None)
+    return None
+
+
 def travel_gap_needed(a: VisitItem, b: VisitItem) -> int | None:
     """相邻两点 a→b 需要的走行分钟。
 
@@ -554,14 +610,15 @@ def travel_gap_needed(a: VisitItem, b: VisitItem) -> int | None:
     - 双方有坐标：max(TRAVEL_GAP_FLOOR_MIN, taxi_leg_min(km))——
       餐/酒店/钉件与观光件同口径（秦俑情 11:00 散场→41km 外餐厅
       12:20 零车程案：钉不可挪由铁律 19 管移动，本条管间隔计算与披露）；
-    - 任一方无坐标：返回 None（算不出），调用方须留痕；例外=锚在
-      班次点上的占位卡（继承档案后按回城返向链算，2026-11-16）。
+    - 任一方无坐标：返回 None（算不出），调用方须留痕；例外=餐卡占位
+      回退 anchor_location（与 legs 展示腿同口径）、以及锚在班次点上的
+      占位卡（继承档案后按回城返向链算，2026-11-16）。
     口径与兜底 _leg_windows 的 pad 一致：max(30, taxi_leg_min(haversine))。
     """
-    b_loc = b.location
+    b_loc = gap_point(b)
     if b_loc is None:
         return None
-    a_loc = a.location
+    a_loc = gap_point(a)
     if a_loc is None:
         # 锚定占位卡（午饭/晚饭）自己没有坐标：仅当锚在班次点上（继承
         # 了接驳档案）时回城返向链才成立（2026-11-16「回城三段」）；
@@ -685,13 +742,15 @@ def travel_gap_violations(day_no: int, visits: list[VisitItem]) -> list[RuleViol
                             day=day_no,
                         )
                     )
-        if getattr(cur, "location", None) is not None:
+        if gap_point(cur) is not None:
             last_real = cur
         elif (cur.category or "") not in ("transfer", "transport"):
             # 占位餐卡等无坐标非换乘卡吃掉链检查（旧语义保留：嵌套晚饭案
             # 的前后对查不了，也不跨它查前对——引擎实测矩阵与打车口径
             # 有分钟级紧张，跨查会误报）；仅 transfer 合成接驳卡（回城卡）
             # 跨过查真站对（R38 主修）。
+            # 2026-12-05：有 anchor_location 的餐卡占位不算「无坐标」
+            # （gap_point 口径），否则「晚饭 → 南锣鼓巷」的腿在链上消失。
             last_real = None
     return out
 
@@ -921,12 +980,19 @@ def _check_pace(
             )
         )
     # effective sightseeing ratio: Σ visit duration / day time span.
+    #
+    # 跨城日豁免（2026-12-05）：当天有城际 TransferItem（到达/出发日）时，
+    # 日窗被航班/高铁和两端 90 分钟缓冲吃掉，用整天跨度算「有效游览占比」
+    # 必然误报（it-665d00e2bea1 Day4 落地 12:00、Day7 落地 12:00 两例——
+    # 用户看着「占比 26%/23%」却无法再塞点）。节奏量化只约束真正的市内
+    # 游览日；跨城日的容量由 rule 4/5 的衔接缓冲与生成端容量模型负责。
     timed = [
         i
         for i in day_items
         if i.start_time is not None and _eff_end_minutes(i) is not None
     ]
-    if timed:
+    has_intercity_transfer = any(isinstance(i, TransferItem) for i in day_items)
+    if timed and not has_intercity_transfer:
         span = max(_eff_end_minutes(i) for i in timed) - min(
             _minutes(i.start_time) for i in timed
         )

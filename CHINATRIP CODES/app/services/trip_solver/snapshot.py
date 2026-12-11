@@ -56,6 +56,7 @@ def _cand(raw: dict[str, Any]) -> CandidateItem:
         remote=bool(raw.get("remote", False)),
         city=raw.get("city"),
         diversity_group=raw.get("diversity_group"),
+        geo_cluster=raw.get("geo_cluster"),
         family_id=raw.get("family_id"),
         meal_slot=raw.get("meal_slot"),
         same_venue=raw.get("same_venue"),

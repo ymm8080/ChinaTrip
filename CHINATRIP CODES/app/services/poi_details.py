@@ -15,6 +15,7 @@ import logging
 import re
 import time
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from uuid import uuid4
 
 from geoalchemy2 import Geometry
@@ -241,10 +242,15 @@ _GENERIC_TAILS = (
 )
 
 
+@lru_cache(maxsize=65536)
 def _name_overlap(a: str | None, b: str | None) -> bool:
     """名单互含匹配,仅认头/尾相接:尾接多余段须为通用类尾词(灵隐飞来峰↔
     灵隐飞来峰景区),头接多余段须 ≤3 字地市前缀(北京颐和园);中段嵌含
-    不再认——挡「颐和园-船坞」类子设施借本体世遗牌升档。"""
+    不再认——挡「颐和园-船坞」类子设施借本体世遗牌升档。
+
+    2026-12-05：备选装配对 1.9M 次同名对里重复调用（同主点 × 同池行在
+    档/类/时长多条判定路径上反复比），纯字符串函数加缓存——同名对只算
+    一次。"""
     a, b = (a or "").strip(), (b or "").strip()
     if len(a) < 3 or len(b) < 3:
         return False
@@ -839,7 +845,9 @@ class PoiDetailStore:
                 )
                 rows_out = []
         if not rows_out:
-            nonactive = self._nonactive_pids()
+            # force_refresh：不用 300s 缓存——status 闸已确认本名下线，
+            # 内存 _memory 不能借旧 active 快照复活已下线行。
+            nonactive = self._nonactive_pids(force_refresh=True)
             for pid, v in self._memory.items():
                 if pid in nonactive:
                     continue
@@ -877,7 +885,7 @@ class PoiDetailStore:
                 )
                 rows_out = []
         if not rows_out:
-            nonactive = self._nonactive_pids()
+            nonactive = self._nonactive_pids(force_refresh=True)
             for pid, v in self._memory.items():
                 if pid in nonactive:
                     continue
@@ -905,6 +913,115 @@ class PoiDetailStore:
 
         best = max(rows_out, key=pick)
         return best
+
+    def candidates_by_names(
+        self, cities: list[str] | None, names: list[str] | None
+    ) -> dict[str, dict]:
+        """批量精确同名候选（2026-12-05 生成墙钟预算）。
+
+        生成快照此前对每条必去逐城调 ``candidate_by_name``——40 条必去 ×
+        每查一次 0.3-2s（无 name_zh 索引的整表扫 + 每条重算 heritage）
+        实测 13-60s，是 /sites/confirm 首版生成 2 分钟的最大单段。这里
+        一次 ``name_zh IN (...)`` 取回全部行，按与 ``candidate_by_name``
+        相同的 pick 规则择优；别名（JSONB 元素）用一条 OR 查询兜底；
+        DB 不可用回落到内存一遍扫描。返回 ``{请求名: 最佳候选行}``，
+        未命中的名字不出现在表里（调用方照旧走文本匹配/骨架兜底）。
+        """
+        wanted: list[str] = []
+        for raw in names or []:
+            n = str(raw or "").strip()
+            if n and n not in wanted:
+                wanted.append(n)
+        if not wanted:
+            return {}
+        city_names: list[str] = []
+        for raw in cities or []:
+            c = str(raw or "").strip()
+            if not c:
+                continue
+            for v in (c, c.removesuffix("市"), f"{c.removesuffix('市')}市"):
+                if v and v not in city_names:
+                    city_names.append(v)
+
+        by_name: dict[str, list[dict]] = {}
+
+        def _collect(rows) -> None:
+            for row, loc_txt in rows:
+                cand = _candidate_from_row(row, loc_txt)
+                key = str(cand.get("name") or row.name_zh or "").strip()
+                if key:
+                    by_name.setdefault(key, []).append(cand)
+
+        if self._db_available():
+            try:
+                with self._factory() as session:
+                    q = session.query(
+                        Poi, func.ST_AsText(Poi.location).label("loc_txt")
+                    ).filter(Poi.name_zh.in_(wanted))
+                    if city_names:
+                        q = q.filter(Poi.city.in_(city_names))
+                    q = q.filter((Poi.status.is_(None)) | (Poi.status == "active"))
+                    _collect(q.limit(max(50, len(wanted) * 8)).all())
+                    missing = [n for n in wanted if n not in by_name]
+                    if missing:
+                        _alias = or_(*[Poi.name_aliases.contains([n]) for n in missing])
+                        aq = session.query(
+                            Poi, func.ST_AsText(Poi.location).label("loc_txt")
+                        ).filter(_alias)
+                        if city_names:
+                            aq = aq.filter(Poi.city.in_(city_names))
+                        aq = aq.filter(
+                            (Poi.status.is_(None)) | (Poi.status == "active")
+                        )
+                        for row, loc_txt in aq.limit(max(50, len(missing) * 8)).all():
+                            cand = _candidate_from_row(row, loc_txt)
+                            aliases = row.name_aliases or []
+                            for n in missing:
+                                if n in aliases:
+                                    by_name.setdefault(n, []).append(cand)
+            except Exception:
+                self._note_db_failure()
+                logger.warning(
+                    "poi_details: candidates_by_names db failed, memory fallback",
+                    exc_info=True,
+                )
+
+        missing = [n for n in wanted if n not in by_name]
+        if missing:
+            nonactive = self._nonactive_pids(force_refresh=True)
+            wanted_set = set(missing)
+            for pid, v in self._memory.items():
+                if pid in nonactive:
+                    continue
+                key = str(v.get("name") or "").strip()
+                if key not in wanted_set:
+                    continue
+                vcity = str(v.get("city") or "").removesuffix("市")
+                if (
+                    cities
+                    and vcity
+                    and vcity not in {c.removesuffix("市") for c in cities}
+                ):
+                    continue
+                loc = v.get("location")
+                by_name.setdefault(key, []).append(
+                    _memory_candidate_row(
+                        pid, v, f"POINT({loc[0]} {loc[1]})" if loc else None
+                    )
+                )
+
+        if not by_name:
+            return {}
+        heritage = self._heritage_names()
+
+        def pick(h: dict) -> tuple:
+            return (
+                1 if h.get("location") else 0,
+                -apply_tier_tag(h, heritage),
+                h.get("rating") or 0.0,
+            )
+
+        return {name: max(rows, key=pick) for name, rows in by_name.items() if rows}
 
     # 自由输入点名（2026-11-14「规划引擎根本不读输入」）：英文名/别名按词
     # 边界整段短语匹配，单词型名字只认长度 ≥6 的专名（Mutianyu），防
@@ -1427,14 +1544,20 @@ class PoiDetailStore:
                 out.append((v.get("name") or "", 1 if src == "unesco" else 2))
         return out
 
-    def _nonactive_pids(self) -> set[str]:
+    def _nonactive_pids(self, *, force_refresh: bool = False) -> set[str]:
         """全库下线行 source_poi_id 集（300s TTL 缓存）——内存回退路的
         退役闸：_memory 行由 upsert 写入、不带 status，靠身份集对齐
         DB 路的 (status IS NULL OR 'active') 口径（2026-11-04 公园/遗址
-        下线后，DB 抖动 300s 回退窗会把已下线行重新捞进候选/检索）。"""
+        下线后，DB 抖动 300s 回退窗会把已下线行重新捞进候选/检索）。
+
+        force_refresh=True 跳过 TTL 缓存直接重查——status 闸在已确认
+        某名已下线后再做「是否有 active 同名」复查时必须用最新集合，
+        否则缓存里旧 active 快照 + 内存 _memory 会把刚下线的点复活
+        （朱家角大清邮局类：置 inactive 后仍进提案卡）。"""
         now = time.monotonic()
         if (
-            self._nonactive_pids_cache is not None
+            not force_refresh
+            and self._nonactive_pids_cache is not None
             and now - self._nonactive_pids_at < _DB_DOWN_COOLDOWN_SECONDS
         ):
             return self._nonactive_pids_cache
@@ -1456,21 +1579,44 @@ class PoiDetailStore:
         return self._nonactive_pids_cache or set()
 
     def nonactive_names(self, city: str | None) -> set[str]:
-        """同城下线行名字集（含别名）——图商补量旁路的退役闸：库命中
-        <10 时 live 捞回的同名行若在库已下线，不得重新进候选池
-        （2026-11-04）。DB 不可达时返回空集（有日志，不拦）。"""
+        """下线行名字集（含别名）——图商补量旁路的退役闸：库命中 <10 时
+        live 捞回的同名行若在库已下线，不得重新进候选池（2026-11-04）。
+
+        2026-12-07 跨市口径修正：下线行的 ``city`` 可能是省级/归属地
+        （如 ``大明宫遗址博物馆`` 记的是 ``陕西`` 而非 ``西安``），按
+        「city == 请求城」收窄会漏掉它，确认卡与规划都照常放行。现在
+        以**全库下线名集**为底，city 给定时再减掉「该城有 active 同名/
+        别名行」的名字（active 孪生胜过下线孪生，不误杀）；city 为空
+        （多城会话定不出城）时直接返回全库下线名集。DB 不可达时返回
+        空集（有日志，不拦）。"""
         names: set[str] = set()
         if not self._db_available():
             return names
+        c = (city or "").strip().removesuffix("市")
         try:
             with self._factory() as session:
-                q = session.query(Poi.name_zh, Poi.name_aliases).filter(
-                    Poi.status.isnot(None), Poi.status != "active"
+                rows = (
+                    session.query(Poi.name_zh, Poi.name_aliases)
+                    .filter(Poi.status.isnot(None), Poi.status != "active")
+                    .all()
                 )
-                c = (city or "").strip().removesuffix("市")
+                alive: set[str] = set()
                 if c:
-                    q = q.filter(Poi.city.in_({c, f"{c}市"} - {""}))
-                for name, aliases in q.all():
+                    live_rows = (
+                        session.query(Poi.name_zh, Poi.name_aliases)
+                        .filter(
+                            (Poi.status.is_(None)) | (Poi.status == "active"),
+                            Poi.city.in_({c, f"{c}市"}),
+                        )
+                        .all()
+                    )
+                    for name, aliases in live_rows:
+                        if name:
+                            alive.add(str(name))
+                        for a in aliases or []:
+                            if a:
+                                alive.add(str(a))
+                for name, aliases in rows:
                     if name:
                         names.add(name)
                     for a in aliases or []:
@@ -1479,6 +1625,9 @@ class PoiDetailStore:
         except Exception:
             self._note_db_failure()
             logger.warning("poi_details: nonactive names query failed", exc_info=True)
+            return set()
+        if c:
+            names -= alive
         return names
 
     def top_pois_in_city(
@@ -1719,19 +1868,26 @@ class PoiDetailStore:
             with self._factory() as session:
                 # ta_location_id 是 varchar、TA 表 location_id 是 bigint ——
                 # 显式 cast（审计 SQL 同口径 t.location_id::text = r.ta_location_id）
-                ta_count = (
-                    session.query(func.max(TripadvisorLocation.rating_count))
-                    .filter(
-                        cast(TripadvisorLocation.location_id, String)
-                        == Restaurant.ta_location_id
+                # 2026-12-05 生成墙钟：此前是**相关标量子查询**——restaurants
+                # 每行都重扫一次 TA 表（北京/上海各 4.7s，快照构建 9.4s）。
+                # 改为一次 group-by 子查询 + left join，同结果、单次扫描。
+                ta_sub = (
+                    session.query(
+                        cast(TripadvisorLocation.location_id, String).label("loc_id"),
+                        func.max(TripadvisorLocation.rating_count).label("ta_count"),
                     )
-                    .scalar_subquery()
+                    .group_by(cast(TripadvisorLocation.location_id, String))
+                    .subquery()
                 )
                 rows = (
                     session.query(
                         Restaurant,
                         func.ST_AsText(Restaurant.location).label("loc_txt"),
-                        ta_count.label("ta_count"),
+                        ta_sub.c.ta_count,
+                    )
+                    .outerjoin(
+                        ta_sub,
+                        ta_sub.c.loc_id == Restaurant.ta_location_id,
                     )
                     .filter(
                         Restaurant.city.in_(city_names),

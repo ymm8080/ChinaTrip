@@ -91,7 +91,6 @@ from app.services.agent.plan import (
     _resolve_brief_cities,
     _trip_brief,
     clarify_questions,
-    current_violations,
     dedupe_plan_visits,
     drop_dangling_visits,
     enforce_entry_gate,
@@ -120,7 +119,12 @@ from app.services.itinerary.hotfix_1117 import (
     retime_remote_day_from_access,
 )
 from app.services.itinerary.legs import annotate_legs, attach_return_cards
-from app.services.itinerary.models import UnplacedCandidate
+from app.services.itinerary.models import (
+    UnplacedCandidate,
+    day_timeline_key,
+    order_day_items,
+)
+from app.services.itinerary.pipeline import align_render_card_cities
 from app.services.itinerary.request_coverage import (
     dedupe_unplaced_against_scheduled,
     demote_untimed_musts,
@@ -155,6 +159,7 @@ from app.services.task_queue import TaskStore, get_task_store
 from app.services.trains import get_train_service
 from app.services.translate import TranslationService
 from app.services.trip_orchestrator.nlu import (
+    _norm_site_name,
     _restart_named_musts,
     _restart_route_only,
 )
@@ -336,7 +341,22 @@ class PlanStartRequest(BaseModel):
             return v
         from app.services.itinerary.models import canonical_city
 
-        return [canonical_city(c) for c in v]
+        cleaned = [canonical_city(c) for c in v if str(c or "").strip()]
+        # Drop malformed non-closure duplicates (e.g. [BJ, Shanghai, Xi'an, Shanghai]).
+        out: list[str] = []
+        for i, city in enumerate(cleaned):
+            key = str(city or "").strip().lower()
+            seen = [str(c or "").strip().lower() for c in out]
+            if key not in seen:
+                out.append(city)
+                continue
+            if len(out) > 1 and key == seen[0] and i == len(cleaned) - 1:
+                out.append(city)  # legitimate round trip closure
+                continue
+            if i == len(cleaned) - 1:
+                out = [c for c in out if str(c or "").strip().lower() != key]
+                out.append(city)
+        return out
 
     days: int | None = None
     preferences: str = ""
@@ -358,6 +378,9 @@ class PlanStartRequest(BaseModel):
     # 城际交通方式（2026-11-07 拍板）：auto=距离闸（>600km 航班、≤600km 火车），
     # train/flight=H5 起始页用户指定；全程城际段统一口径
     intercity_mode: Literal["auto", "train", "flight"] = "auto"
+    # 段间班次号（2026-12-07 用户令）：[起始→中间1, 中间1→中间2, 中间2→结束]，
+    # 空串=该段按距离自动。后端按距离选默认表查时刻，查不到再查另一张表。
+    leg_numbers: list[str] | None = None
     lang: str | None = None  # 双语 P2：会话回复语言 "en"/"zh"（缺省 zh）
     # 自由输入框里那一整句（2026-11-13「重新规划却回到上次行程」）：它写出
     # 的路线优先于表单回填值——用户刚打的这句才是新设置。
@@ -555,6 +578,21 @@ async def save_plan(
         )
         _BG_PREFETCH_TASKS.add(_warm)
         _warm.add_done_callback(_BG_PREFETCH_TASKS.discard)
+    # R93 孤儿接驳卡终闸（2026-12-04 圆明园重复腿案）：冻结快照前清掉宿主
+    # 站点已不在盘面的 access-out-/access-return-/taxi-board- 卡——幽灵班车
+    # 卡（1520 会话实录）不能进行程库；清到即落回会话。
+    from app.services.itinerary.pipeline import drop_orphan_render_cards
+
+    if drop_orphan_render_cards(plan):
+        logger.warning("plan/save %s orphan render cards dropped", session_id)
+        session.plan = plan
+        store.save(session)
+    # 接驳渲染卡城标终闸（2026-12-05 it-35388ff7afd7 Day3「上海」班车卡）：
+    # 冻进快照前把派生卡城标对齐当天实际城市，旧盘的错标不随保存入库。
+    if align_render_card_cities(plan):
+        logger.warning("plan/save %s render-card cities aligned", session_id)
+        session.plan = plan
+        store.save(session)
     # 入库终闸（2026-10-28 变脸 x4 事故）：冻结快照前强制同站合并——
     # 任何来源（旧代码进程编辑/历史脏会话）的重复站点从此进不了行程库；
     # 合并发生时把工作副本一并存回会话。
@@ -605,6 +643,7 @@ async def save_plan(
             logger.warning("plan/save %s rain-swap: %s", session_id, note)
         session.plan = plan
         store.save(session)
+    # R-1（2026-12-04 拍板必去统一出口）：save 路径与 GET 路径出口必须一致——
     record = itinerary_store.get(plan.itinerary_id)
     # 2026-11-13（用户拍板「CHANGE LOG … AFTER CLICK SAVE BUTTON」）：
     # 覆盖前先留一份旧计划，保存后写逐条 diff。
@@ -702,6 +741,8 @@ async def start_plan_from_itinerary(
     # 2026-11-22（用户实录「第四天西安→北京，酒店应该住北京，测试显示西安」）：
     # 老行程快照/引擎物化的酒店卡可能带着「出发城」——开档统一按实际住哪儿
     # 拨回（占位卡才改，手输真实酒店不动）。
+    # 派生接驳卡城标先对齐（2026-12-05 it-35388ff7afd7 Day3「上海」班车卡）
+    align_render_card_cities(plan)
     sync_stay_cities(plan.days)
     session = PlanSession(
         session_id=uuid.uuid4().hex,
@@ -758,7 +799,7 @@ async def start_plan_from_itinerary(
     body: dict = {"session_id": session.session_id, "state": session.state}
     body["plan"] = _with_free_meal_fill(_plan_for_response(session.plan), session)
     body["assumptions"] = session.assumptions
-    body["violations"] = current_violations(session)
+    body["violations"] = delivered_violations(body["plan"])
     return body
 
 
@@ -1315,6 +1356,7 @@ async def get_plan_session(
     """规划会话读取（2026-10-28）：H5 刷新/重开页面恢复行程卡用。返回前跑
     一遍实测腿刷新（annotate → 缺坐标回填 → 缓存回放 → 新对高德/百度实测），
     旧行程打开即有距离与步行信息，无需先做一次编辑。"""
+
     if not x_device_id:
         raise HTTPException(status_code=400, detail="missing_device_id")
     session = store.get(session_id, device_id=x_device_id)
@@ -1388,6 +1430,24 @@ async def get_plan_session(
         for note in drop_notes:
             logger.warning("plan/session %s untimed-drop: %s", session_id, note)
         session.plan.assumptions.extend(drop_notes)
+    # 越午夜溢出读闸（2026-12-06 it-5f87bf5a8859 Day7 M50 00:13 案）：
+    # 凌晨 <04:00 的观光卡是前一晚顶过午夜的溢出，不是当天第一站——与
+    # 23:00 假条目同口径移出转想排并披露。幂等：移出件无时刻。
+    from app.services.agent.plan import _evict_past_midnight_sights
+
+    for note in _evict_past_midnight_sights(session.plan):
+        logger.warning("plan/session %s past-midnight evict: %s", session_id, note)
+        if note not in (session.plan.assumptions or []):
+            session.plan.assumptions.append(note)
+    # 观光日终读闸（2026-12-09）：旧会话/引擎盘把日间观光排到 21:00 之后
+    # （田子坊 22:43 / 外滩 00:43 实录）——打开即与入场闸同源收口。必去
+    # 清时刻由下方 _audit_must_coverage 的 rescue 顶进白天窗。
+    from app.services.agent.plan import _evict_past_day_end_sights
+
+    for note in _evict_past_day_end_sights(session.plan):
+        logger.warning("plan/session %s day-end evict: %s", session_id, note)
+        if note not in (session.plan.assumptions or []):
+            session.plan.assumptions.append(note)
     # 雨日调换读闸（2026-11-11 拍板「天气真值每日漂移，打开行程自动更
     # 新天气，同时根据雨天走调换逻辑」）：现查天气库——雨日不耐雨组合
     # 与干日耐雨组合对调，钉/场次/餐酒店不动；双语披露进 assumptions。
@@ -1407,6 +1467,10 @@ async def get_plan_session(
     # 白天入场闸读闸（2026-11-17 二拍）同位落库：越闸非钉普通观光卡退回
     # 无时刻+披露（幂等；豁免面与 solver.generic_entry_cap 同源）。
     session.plan.assumptions.extend(enforce_entry_gate(session.plan))
+    # 接驳渲染卡城标读闸（2026-12-05 it-35388ff7afd7 Day3「上海」班车卡）：
+    # 引擎物化旧盘把 9 天 [北京,西安,上海] 的第 3 天班车卡标成上海，H5 天头
+    # 「第 3 天 · 上海」——打开即按当天实际城市拨正派生卡（幂等，不动真站点）。
+    align_render_card_cities(session.plan)
     # 住宿卡收口（2026-11-22 二拍）：GET 也是恢复口——老快照的酒店卡城/
     # 时刻可能是按错城算出来的（D5 晨卡 05:15 = 用西安酒店算北京班车）。
     # 只动占位卡、幂等；城真被拨正的那天，晨卡时刻同步复位到日始窗口。
@@ -1436,12 +1500,39 @@ async def get_plan_session(
                 fill_structural_leg_numbers,
             )
 
+            # 用户班次优先：命中后对应腿已有号，自动回填会自然跳过，
+            # 同一 25s 读闸预算内不再为这些腿重复查一遍时刻表。
+            try:
+                from app.services.trip_solver.user_leg_numbers import (
+                    apply_user_leg_numbers,
+                )
+
+                _uln = list(getattr(session, "leg_numbers", None) or [])
+                if _uln:
+                    _unotes = await apply_user_leg_numbers(
+                        session.plan,
+                        leg_numbers=_uln,
+                        cities=list(getattr(session, "cities", None) or []),
+                        city_days=dict(getattr(session, "city_days", None) or {}),
+                        origin_days=int(getattr(session, "origin_days", 0) or 0),
+                        days=int(getattr(session, "days", 0) or 0),
+                        start_date=getattr(session, "start_date", None),
+                        trains=getattr(agent, "_trains", None),
+                        flights=getattr(agent, "_flights", None),
+                        assumptions=session.assumptions,
+                        deadline=_gate_deadline,
+                    )
+                    if _unotes:
+                        session.assumptions.extend(_unotes)
+            except Exception:
+                logger.warning("plan/get: user leg numbers failed", exc_info=True)
             _heal_leg_notes = await fill_structural_leg_numbers(
                 session.plan,
                 start_date=getattr(session, "start_date", None),
                 trains=getattr(agent, "_trains", None),
                 flights=getattr(agent, "_flights", None),
                 assumptions=session.assumptions,
+                deadline=_gate_deadline,
             )
             if _heal_leg_notes:
                 session.assumptions.extend(_heal_leg_notes)
@@ -1467,6 +1558,46 @@ def _next_monday_beijing_iso() -> str:
     today = (datetime.now(timezone.utc) + timedelta(hours=8)).date()
     ahead = (7 - today.weekday()) or 7  # 周一 0 → 7 天后；周日 6 → 1 天后
     return (today + timedelta(days=ahead)).isoformat()
+
+
+def _plan_start_site_confirm_body(session: PlanSession) -> dict:
+    """景点清单确认轮的 /plan/start 响应体——生成前候选卡与生成后确认卡共用。
+
+    生成前卡（site_list_preconfirm）还没排行程，这里不能碰 plan 字段；H5
+    只按 state + sites + site_groups 出卡（planRenderReply 先于行程卡分支）。
+    """
+    body: dict = {"session_id": session.session_id, "state": session.state}
+    gated_sites = _site_status_gate(session, session.pending_sites)
+    body["sites"] = gated_sites
+    body["sites_source"] = session.pending_sites_source
+    body["site_cities"] = {
+        n: _canonical_city((getattr(session, "site_cities", None) or {}).get(n, ""))
+        for n in _site_card_names(session)
+    }
+    body["site_kinds"] = {
+        n: (getattr(session, "site_kinds", None) or {}).get(n, "sight")
+        for n in _site_card_names(session)
+    }
+    body["site_names_en"] = _site_names_en_payload(session)
+    if session.pending_sites_source == "plan":
+        # 按城市分组 + 心愿单面 + 每城「未纳入」备选 + 每城容量。
+        body["site_groups"] = _site_groups_payload(session)
+        body["site_capacity"] = _site_capacity_payload(session)
+    # R25：文字日程（site_days 非空）→ 同一张卡上问顺序选边
+    _sd = {
+        str(n): int(d)
+        for n, d in (getattr(session, "site_days", None) or {}).items()
+        if str(n) in set(gated_sites) and isinstance(d, int) and d > 0
+    }
+    if _sd:
+        body["sequence_ask"] = {
+            "days": _sd,
+            "options": ["keep", "replan", "both"],
+        }
+    if session.history and session.history[-1].role == "assistant":
+        body["reply"] = session.history[-1].content
+    body["clarify"] = clarify_questions(session)
+    return body
 
 
 @router.post("/plan/start")
@@ -1843,6 +1974,105 @@ async def start_plan(
         and not _no_route_info
     ):
         return {"state": "intake", "start_date_hint": text_date}
+    # 2026-12-05（用户令「initial planning take too long. fix」）：纯表单
+    # + confirm_sites 开局此前必进 CP-SAT 缝先跑完整生成（生产 /plan/start
+    # 实测 90.7s），完了才由 _save_session 开生成后确认卡。这里复用 legacy
+    # agent.start(confirm_sites_first=True) 同款 fast path：plan-less 会话
+    # → open_site_list_preconfirm 从候选主池秒级出卡，用户确认后由
+    # _confirm_preplan 才跑一次完整生成（legacy / 引擎缝各自按既有口径收口）。
+    # 链接 / 带图 / brief 读点轮要先跑自己的确认卡，不能抢它们的卡，故排除。
+    preconfirm_session: PlanSession | None = None
+    if (
+        request.confirm_sites
+        and not request.images
+        and not _has_link
+        and not _will_mine_sites_via_llm
+        and not (start_brief or "").strip()
+        and start_cities
+        and ts_days > 0
+        and request.start_date
+    ):
+        try:
+            from app.services.lang_ctx import SUPPORTED
+
+            _cand = PlanSession(
+                session_id=uuid.uuid4().hex,
+                device_id=x_device_id,
+                account_id=account,
+                cities=[_normalize_city(c) for c in start_cities if c and c.strip()],
+                days=ts_days,
+                preferences=request.preferences or "",
+                start_date=request.start_date,
+                city_days={
+                    _normalize_city(k): v
+                    for k, v in (ts_city_days or {}).items()
+                    if isinstance(v, int) and v >= 1
+                },
+                origin_days=max(0, int(start_origin_days or 0)),
+                intercity_mode=(
+                    request.intercity_mode
+                    if request.intercity_mode in ("train", "flight")
+                    else "auto"
+                ),
+                leg_numbers=[
+                    str(x).strip().upper() for x in (request.leg_numbers or [])
+                ][:3],
+                lang=request.lang if request.lang in SUPPORTED else None,
+                arrival_no=(ts_arrival_no or "").strip().upper() or None,
+                arrival_time=(request.arrival_time or "").strip() or None,
+                departure_no=(ts_departure_no or "").strip().upper() or None,
+                departure_time=(request.departure_time or "").strip() or None,
+                arrival_date=(request.arrival_date or "").strip() or None,
+                departure_date=(request.departure_date or "").strip() or None,
+                intake_done=bool(request.intake),
+                confirm_sites=True,
+            )
+            _cand.history.append(
+                ChatMessage(
+                    role="user",
+                    content=(
+                        f"帮我规划行程：{_cand.days} 天，"
+                        f"城市：{'、'.join(_cand.cities) or '（城市未定）'}；"
+                        f"偏好：{_cand.preferences or '无'}"
+                    ),
+                )
+            )
+            if agent.open_site_list_preconfirm(_cand):
+                preconfirm_session = _cand
+            else:
+                logger.info(
+                    "plan/start: preconfirm declined; seam/legacy serves "
+                    "(dev=%s cities=%s days=%s)",
+                    x_device_id,
+                    start_cities,
+                    ts_days,
+                )
+        except Exception:
+            logger.warning(
+                "plan/start preconfirm site list open failed; seam/legacy serves",
+                exc_info=True,
+            )
+    if preconfirm_session is not None:
+        if _defaulted_start:
+            # 默认下周一不是用户给的日期；卡片不显 assumptions，落会话随
+            # 确认后的首版行程一起披露（与正常生成首屏同口径）。
+            preconfirm_session.assumptions.append(
+                L(
+                    f"表单未提供出发日期，已按下周一 {request.start_date} 起排；"
+                    "要换日期，改表单「开始日期」重新规划即可。",
+                    f"No start date was supplied, so the trip starts "
+                    f"{request.start_date} (next Monday) by default — change the "
+                    "start date in the form to re-plan.",
+                )
+            )
+        _save_session(agent, store, preconfirm_session)
+        logger.info(
+            "plan/start: preconfirm served in fast path (dev=%s sid=%s sites=%s)",
+            x_device_id,
+            preconfirm_session.session_id,
+            len(preconfirm_session.pending_sites),
+        )
+        return _plan_start_site_confirm_body(preconfirm_session)
     # P3 seam (F-35/F-42, default legacy = zero behavior change): when
     # TRIP_SOLVER=cpsat and the serving stack is ready, generate through
     # the model engine in a worker thread; any failure falls back to the
@@ -1861,6 +2091,9 @@ async def start_plan(
     # musts 交给引擎；跨城跳过披露随会话带出。legacy 路径不受影响（它自己
     # 在 _generate_v0 里吸收），这里只在引擎缝分支生效。
     seam_wish_musts: list[str] = []
+    # 2026-12-04：心愿来源标记——区分「对话框点名」与「心愿单吸收」的
+    # must_visits，清单轮按此分档（手填/对话 > 心愿单 > 已排 > 备选）。
+    seam_wish_names: list[str] = []
     seam_wish_notes: list[str] = []
     # D-12（2026-12-03）：开局 brief 点名必去（在下方引擎缝内同源解析，
     # 与 musts/披露同生命周期；不进缝时恒空）。
@@ -1915,9 +2148,12 @@ async def start_plan(
                 seam_wish_musts, seam_wish_notes = await agent._absorb_wishlist(
                     wish_probe
                 )
+                seam_wish_names = list(
+                    getattr(wish_probe, "absorbed_wish_names", None) or []
+                )
             except Exception:
                 logger.warning("plan/start seam wishlist absorb failed", exc_info=True)
-                seam_wish_musts, seam_wish_notes = [], []
+                seam_wish_musts, seam_wish_notes, seam_wish_names = [], [], []
 
             # D-12（2026-12-03）：开局 brief 点名必去进引擎缝。此前点名解析
             # 只在 live.py 从 preferences 收（:1974），R60 闸翻转后 brief 直
@@ -2031,14 +2267,51 @@ async def start_plan(
                 try:
                     from app.services.trip_solver.leg_numbers import (
                         fill_structural_leg_numbers,
+                        leg_numbers_budget_seconds,
                     )
 
+                    # 用户班次与自动回填共用一条墙钟预算：用户号先落，
+                    # 命中腿已有号码后自动回填自然跳过，避免同一腿查两遍。
+                    _leg_deadline = monotonic() + leg_numbers_budget_seconds()
+                    try:
+                        from app.services.trip_solver.user_leg_numbers import (
+                            apply_user_leg_numbers,
+                        )
+
+                        _uln = list(getattr(trip_session, "leg_numbers", None) or [])
+                        if _uln:
+                            _unotes = await apply_user_leg_numbers(
+                                trip_session.plan,
+                                leg_numbers=_uln,
+                                cities=list(
+                                    getattr(trip_session, "cities", None) or []
+                                ),
+                                city_days=dict(
+                                    getattr(trip_session, "city_days", None) or {}
+                                ),
+                                origin_days=int(
+                                    getattr(trip_session, "origin_days", 0) or 0
+                                ),
+                                days=int(getattr(trip_session, "days", 0) or 0),
+                                start_date=getattr(trip_session, "start_date", None),
+                                trains=getattr(agent, "_trains", None),
+                                flights=getattr(agent, "_flights", None),
+                                assumptions=trip_session.assumptions,
+                                deadline=_leg_deadline,
+                            )
+                            if _unotes:
+                                trip_session.assumptions.extend(_unotes)
+                    except Exception:
+                        logger.warning(
+                            "plan/start: user leg numbers failed", exc_info=True
+                        )
                     _leg_notes = await fill_structural_leg_numbers(
                         trip_session.plan,
                         start_date=trip_session.start_date,
                         trains=getattr(agent, "_trains", None),
                         flights=getattr(agent, "_flights", None),
                         assumptions=trip_session.assumptions,
+                        deadline=_leg_deadline,
                     )
                     if _leg_notes:
                         trip_session.assumptions.extend(_leg_notes)
@@ -2105,6 +2378,9 @@ async def start_plan(
                 origin_days=start_origin_days,
                 start_date=request.start_date,
                 intercity_mode=request.intercity_mode,
+                leg_numbers=[
+                    str(x).strip().upper() for x in (request.leg_numbers or [])
+                ][:3],
                 lang=request.lang,
                 brief=start_brief,
                 arrival_no=request.arrival_no,
@@ -2121,6 +2397,10 @@ async def start_plan(
                 # 换设备登录心愿归属：会话创建即带账号，legacy
                 # _generate_v0 → _absorb_wishlist 能按 owner_account_id 读行
                 account_id=account,
+                # 生成前清单确认轮（2026-12-04 用户令「引擎别让各城景点
+                # 候选卡等 3 分钟」）：开局带 confirm_sites 时先秒级出候选
+                # 卡，完整生成推迟到用户确认之后。
+                confirm_sites_first=bool(request.confirm_sites),
             )
         except PoiStoreUnavailableError:
             # 库降级（DB 锁存+空内存）不出占位假行程——干净 503 让前端
@@ -2183,6 +2463,10 @@ async def start_plan(
         session.must_visits = list(
             dict.fromkeys([*(session.must_visits or []), *seam_wish_musts])
         )
+        if seam_wish_names:
+            session.absorbed_wish_names = list(
+                dict.fromkeys([*(session.absorbed_wish_names or []), *seam_wish_names])
+            )
         if seam_wish_musts:
             session.assumptions.append(
                 L(
@@ -2238,37 +2522,7 @@ async def start_plan(
         body["clarify"] = clarify_questions(session)
         return body
     if session.state == "site_confirm":
-        body["sites"] = session.pending_sites
-        body["sites_source"] = session.pending_sites_source
-        body["site_cities"] = {
-            n: _canonical_city((getattr(session, "site_cities", None) or {}).get(n, ""))
-            for n in _site_card_names(session)
-        }
-        body["site_kinds"] = {
-            n: (getattr(session, "site_kinds", None) or {}).get(n, "sight")
-            for n in _site_card_names(session)
-        }
-        body["site_names_en"] = _site_names_en_payload(session)
-        if session.pending_sites_source == "plan":
-            # 景点清单确认轮（2026-11-29）：按城市分组 + 心愿单面 + 每城
-            # 「未纳入」备选 + 每城容量（2026-12-03 超选扣减口径）。
-            body["site_groups"] = _site_groups_payload(session)
-            body["site_capacity"] = _site_capacity_payload(session)
-        # R25：文字日程（site_days 非空）→ 同一张卡上问顺序选边
-        _sd = {
-            str(n): int(d)
-            for n, d in (getattr(session, "site_days", None) or {}).items()
-            if str(n) in set(session.pending_sites) and isinstance(d, int) and d > 0
-        }
-        if _sd:
-            body["sequence_ask"] = {
-                "days": _sd,
-                "options": ["keep", "replan", "both"],
-            }
-        if session.history and session.history[-1].role == "assistant":
-            body["reply"] = session.history[-1].content
-        body["clarify"] = clarify_questions(session)
-        return body
+        return _plan_start_site_confirm_body(session)
     # R25d：both 选边后的引擎自排版会话号（H5 据此渲染「查看引擎版」）
     if getattr(session, "alt_session_id", None):
         body["alt_session_id"] = session.alt_session_id
@@ -2294,7 +2548,7 @@ async def start_plan(
             session.assumptions.append(_note)
         body["plan"] = _with_free_meal_fill(_plan_for_response(session.plan), session)
     body["assumptions"] = session.assumptions
-    body["violations"] = current_violations(session)
+    body["violations"] = delivered_violations(body["plan"])
     return body
 
 
@@ -2312,6 +2566,7 @@ async def message_plan(
 ) -> dict:
     """§6.12 双车道分流的消息回合：闸门分类 → 快车道直答 / 慢车道入队
     「已受理」/ 主车道走完整 agent 管线。每回合记 lane + 耗时指标。"""
+
     if not x_device_id:
         raise HTTPException(status_code=400, detail="missing_device_id")
     session = store.get(session_id, device_id=x_device_id)
@@ -2366,6 +2621,7 @@ async def message_plan(
         trip_session = None
         trip_outcome = None
         restart_wish_musts: list[str] = []
+        restart_wish_names: list[str] = []
         restart_wish_notes: list[str] = []
         try:
             from app.services.trip_solver.entry import (
@@ -2423,12 +2679,19 @@ async def message_plan(
                         restart_wish_musts,
                         restart_wish_notes,
                     ) = await agent._absorb_wishlist(wish_probe)
+                    restart_wish_names = list(
+                        getattr(wish_probe, "absorbed_wish_names", None) or []
+                    )
                 except Exception:
                     logger.warning(
                         "plan/message restart seam wishlist absorb failed",
                         exc_info=True,
                     )
-                    restart_wish_musts, restart_wish_notes = [], []
+                    restart_wish_musts, restart_wish_notes, restart_wish_names = (
+                        [],
+                        [],
+                        [],
+                    )
 
                 def _ts_restart():
                     # R13k：镜像 legacy restart_with_brief 的 fresh-start
@@ -2460,14 +2723,53 @@ async def message_plan(
                     try:
                         from app.services.trip_solver.leg_numbers import (
                             fill_structural_leg_numbers,
+                            leg_numbers_budget_seconds,
                         )
 
+                        _leg_deadline = monotonic() + leg_numbers_budget_seconds()
+                        try:
+                            from app.services.trip_solver.user_leg_numbers import (
+                                apply_user_leg_numbers,
+                            )
+
+                            _uln = list(
+                                getattr(trip_session, "leg_numbers", None) or []
+                            )
+                            if _uln:
+                                _unotes = await apply_user_leg_numbers(
+                                    trip_session.plan,
+                                    leg_numbers=_uln,
+                                    cities=list(
+                                        getattr(trip_session, "cities", None) or []
+                                    ),
+                                    city_days=dict(
+                                        getattr(trip_session, "city_days", None) or {}
+                                    ),
+                                    origin_days=int(
+                                        getattr(trip_session, "origin_days", 0) or 0
+                                    ),
+                                    days=int(getattr(trip_session, "days", 0) or 0),
+                                    start_date=getattr(
+                                        trip_session, "start_date", None
+                                    ),
+                                    trains=getattr(agent, "_trains", None),
+                                    flights=getattr(agent, "_flights", None),
+                                    assumptions=trip_session.assumptions,
+                                    deadline=_leg_deadline,
+                                )
+                                if _unotes:
+                                    trip_session.assumptions.extend(_unotes)
+                        except Exception:
+                            logger.warning(
+                                "plan/message: user leg numbers failed", exc_info=True
+                            )
                         _leg_notes = await fill_structural_leg_numbers(
                             trip_session.plan,
                             start_date=trip_session.start_date,
                             trains=getattr(agent, "_trains", None),
                             flights=getattr(agent, "_flights", None),
                             assumptions=trip_session.assumptions,
+                            deadline=_leg_deadline,
                         )
                         if _leg_notes:
                             trip_session.assumptions.extend(_leg_notes)
@@ -2493,6 +2795,12 @@ async def message_plan(
                 session.must_visits = list(
                     dict.fromkeys([*(session.must_visits or []), *restart_wish_musts])
                 )
+                if restart_wish_names:
+                    session.absorbed_wish_names = list(
+                        dict.fromkeys(
+                            [*(session.absorbed_wish_names or []), *restart_wish_names]
+                        )
+                    )
                 if restart_wish_musts:
                     session.assumptions.append(
                         L(
@@ -2820,6 +3128,10 @@ def _restore_measured_legs(plan, snap):
     restored = 0
     days = list(getattr(plan, "days", ()) or ())
     for a, b, _km in leg_pairs(plan):
+        # 2026-12-04 用户令：酒店缺失上限腿不回灌实测（起点=未知酒店，
+        # 缓存对是城心假起点——回灌会顶掉「最多约 1 小时」口径）。
+        if getattr(a, "next_leg_hotel_missing", False):
+            continue
         src = getattr(a, "leg_source", None)
         if src and src != "estimate":
             continue
@@ -2853,6 +3165,39 @@ def _restore_measured_legs(plan, snap):
     return restored
 
 
+def _sweep_orphan_render_cards(plan):
+    """R93（2026-12-04 圆明园重复腿案）：下发副本清孤儿接驳卡——宿主站点
+    已不在盘面（任何一天）的 access-out- / access-return- / taxi-board-
+    卡（1520 会话实录：八达岭在站点确认时已删，Day1 仍挂 09:00「去程·
+    前门发车中心→班车约110分」幽灵卡，腿链跨幽灵卡重算 → 同一段回程
+    打车三处显示、交通时长重复计入）。copy-on-write：无孤儿时原对象透传，
+    session.plan 本体不动。"""
+    if plan is None:
+        return plan
+    from app.services.itinerary.pipeline import (
+        _render_card_owner_id,
+        drop_orphan_render_cards,
+    )
+
+    site_day = {
+        i.item_id: d.day
+        for d in plan.days
+        for i in d.items
+        if i.item_id and _render_card_owner_id(i.item_id) is None
+    }
+    if not any(
+        (owner := _render_card_owner_id(i.item_id)) is not None
+        and (owner not in site_day or site_day[owner] != d.day)
+        for d in plan.days
+        for i in d.items
+    ):
+        return plan
+    out = plan.model_copy(deep=True)
+    dropped = drop_orphan_render_cards(out)
+    logger.info("plan: orphan render cards swept: %d", dropped)
+    return out
+
+
 def _with_gap_bridges(plan):
     """R12 响应件：>=45 分钟同日空档挂「前往下一站」交通桥卡（幂等、
     非变异链路下游再挂一次也安全）。展示糖——挂挂失守绝不挂挂挂挂
@@ -2884,6 +3229,88 @@ def _dedupe_plan_assumptions(plan):
     return plan.model_copy(update={"assumptions": deduped})
 
 
+def _anchor_nested_food_cards(plan) -> None:
+    """把完全嵌在景点窗内的自由餐卡锚到宿主坐标（rule 1 同址豁免）。
+
+    2026-12-05 it-665d00e2bea1 出站副本实录：长安十二时辰（主题街区）
+    18:05-21:05 内嵌 19:05 晚饭，heal_free_meal_cards 只给了时刻没给锚点，
+    validator 按「双订」报 rule 1。街区时间包含餐厅时间是既定口径
+    （fusion_food_nested），出站副本补锚即可，不挪时刻、不拆嵌套。
+    """
+    for day in getattr(plan, "days", ()) or ():
+        timed = [
+            i
+            for i in day.items
+            if isinstance(i, VisitItem) and i.start_time and i.end_time
+        ]
+        hosts = [
+            i
+            for i in timed
+            if (i.category or "") not in ("food", "hotel", "transfer", "transport")
+            and i.location is not None
+        ]
+        for meal in timed:
+            if (meal.category or "") != "food":
+                continue
+            fs = meal.start_time.hour * 60 + meal.start_time.minute
+            fe = meal.end_time.hour * 60 + meal.end_time.minute
+            if fe < fs:
+                continue
+            for host in hosts:
+                hs = host.start_time.hour * 60 + host.start_time.minute
+                he = host.end_time.hour * 60 + host.end_time.minute
+                if hs <= fs and fe <= he:
+                    meal.anchor_location = host.location.model_copy()
+                    meal.anchor_from_prev = True
+                    break
+
+
+def _settle_response_timeline(plan) -> None:
+    """出站副本时间线收口：消除非嵌套卡的时间重叠（rule 1）。
+
+    只跑在响应副本上，兜住自由餐填充/回城卡/桥卡重挂后的时序漂移。钉住卡
+    不动；同址嵌套餐（街区里的餐厅）不拆。引擎/会话本体不受影响。
+    """
+    from app.services.itinerary.solver import fusion_food_nested
+
+    for day in getattr(plan, "days", ()) or ():
+        for _ in range(20):
+            timed = sorted(
+                (
+                    i
+                    for i in day.items
+                    if isinstance(i, VisitItem) and i.start_time and i.end_time
+                ),
+                key=lambda i: (
+                    i.start_time.hour * 60 + i.start_time.minute,
+                    i.end_time.hour * 60 + i.end_time.minute,
+                ),
+            )
+            changed = False
+            for prev, cur in zip(timed, timed[1:]):
+                ps = prev.start_time.hour * 60 + prev.start_time.minute
+                pe = prev.end_time.hour * 60 + prev.end_time.minute
+                cs = cur.start_time.hour * 60 + cur.start_time.minute
+                ce = cur.end_time.hour * 60 + cur.end_time.minute
+                ce_eff = ce + 24 * 60 if ce < cs else ce
+                if pe <= cs or cur.pinned:
+                    continue
+                if fusion_food_nested(prev, cur, (ps, pe), (cs, ce)):
+                    continue
+                dur = ce_eff - cs
+                new_start = pe
+                if new_start >= 24 * 60:
+                    continue
+                cur.start_time = time(new_start // 60, new_start % 60)
+                new_end = new_start + dur
+                cur.end_time = time((new_end // 60) % 24, new_end % 60)
+                cur.duration_minutes = dur
+                changed = True
+                break
+            if not changed:
+                break
+
+
 def _with_free_meal_fill(plan, session):
     """R41h-b：出站计划统一过一遍「自由餐卡 → 就近真餐厅」填充。
 
@@ -2898,9 +3325,37 @@ def _with_free_meal_fill(plan, session):
         from types import SimpleNamespace as _SN
 
         _resp = _copy.deepcopy(plan)
-        heal_free_meal_cards(
-            _SN(plan=_resp, session_id=getattr(session, "session_id", "?"))
+        # R39c：keep/both=引擎盘，读路径只换店不重排（引擎刻意排的嵌套/
+        # 并窗形状不改）；legacy/引擎重解盘照旧按铁律 7 收口。
+        _keep_seq = str(getattr(session, "sequence_choice", "") or "") in (
+            "keep",
+            "both",
         )
+        heal_free_meal_cards(
+            _SN(plan=_resp, session_id=getattr(session, "session_id", "?")),
+            retime=not _keep_seq,
+        )
+        # 街区宿主窗内的自由餐卡补锚（rule 1 同址嵌套豁免），再收口时间线。
+        _anchor_nested_food_cards(_resp)
+        _settle_response_timeline(_resp)
+        # 2026-12-05 用户实报 Day2「transportation leg time is not calculated
+        # for next site start time」的存量面兜底：老版本 heal 把占位餐卡换成
+        # 真店后已落库，出站不再经过 filled 分支——这里对出站副本统一再收口
+        # 一次（与装配出口/GET 读闸同一个 enforce_travel_gaps，幂等），保证
+        # 「交通腿时间计入下一站开幕」对已持久化的命名餐卡同样生效。
+        if not _keep_seq:
+            try:
+                from app.services.trip_solver.assembly.materialize import (
+                    enforce_travel_gaps as _enforce_gaps,
+                )
+
+                for _gn in _enforce_gaps(_resp):
+                    if _gn not in _resp.assumptions:
+                        _resp.assumptions.append(_gn)
+            except Exception:  # noqa: BLE001 - 收口失败绝不能挡住出站
+                logger.warning(
+                    "plan: response travel-gap enforce failed", exc_info=True
+                )
         # R58b：填充重算（heal 内全量 annotate）不得把实测腿打回直线估算。
         _restore_measured_legs(_resp, _measured_leg_snapshot(plan))
         _resp_final = _resp
@@ -2929,7 +3384,63 @@ def _with_free_meal_fill(plan, session):
         reconcile_return_projection(_resp_final)
     except Exception:
         logger.warning("plan: return projection reconcile failed", exc_info=True)
+    # 交付前最后一道物理闸（2026-12-07 上海 D8/D9 实报）：上面所有收口
+    # 都跑在自由餐填充/桥卡重挂之前，出站盘仍可能带两件整日件同日重叠、
+    # 真餐厅 0/15 分钟贴排。这里按校验器同一口径再收一次；修不动的移出
+    # 并披露，保证 body["violations"] 看到的就是这份已收口的盘。
+    # 空盘（legacy 营救等只给 ready 状态、尚无 plan 的会话）没有卡可收，
+    # 且本助手奉行「绝不挡出站」——跳过并在异常时只记日志。
+    if _resp_final is not None:
+        try:
+            from app.services.itinerary.closeout import close_out_response
+
+            # 不再 deepcopy：成功路径 _resp_final 本就是出站副本；填充失败
+            # 路径按 R64ob 契约必须保持「原样返回会话盘同一引用」，深拷会把
+            # 身份换掉。收口与后面的 scrub/reconcile 一样就地修正。
+            for _note in close_out_response(_resp_final):
+                if _note not in _resp_final.assumptions:
+                    _resp_final.assumptions.append(_note)
+        except Exception:
+            logger.warning("plan: response closeout failed", exc_info=True)
+    # R12 桥卡必须在自由餐卡填充/顺延**之后**重挂（幂等先清后挂）：餐卡会
+    # 占用/移动时间线，按旧形状算出的桥卡会与午晚餐厅卡重叠（it-665d00e2bea1
+    # 出站副本实录：午餐 12:45-13:15 与同窗 leg-bridge 双卡）。重挂后桥卡
+    # 永远只填最终形状的真空档。
+    _settle_response_timeline(_resp_final)
+    try:
+        from app.services.trip_solver.assembly.bridges import attach_gap_bridges
+
+        _resp_final = attach_gap_bridges(_resp_final)
+    except Exception:
+        logger.warning("plan: response gap bridges reattach failed", exc_info=True)
+    # 观光日终闸（2026-12-09，交付口径）：响应副本收口结束后复核一次——
+    # 自由餐填充后跑过的 enforce 顺延出站盘，最后补上这道 21:00 日终闸，
+    # 交付的 plan/violations 与用户看到的卡永远同源同一份、不留 >21:00
+    # 的观光假行程。这里是交付副本（没有营救窗口），排不下就明说让位。
+    if _resp_final is not None:
+        try:
+            from app.services.itinerary.solver import enforce_sightseeing_day_end
+
+            _resp_final.assumptions.extend(
+                enforce_sightseeing_day_end(_resp_final, demote_musts=True)
+            )
+        except Exception:  # noqa: BLE001 - 收口失败绝不能挡住出站
+            logger.warning("plan: response day-end gate failed", exc_info=True)
     return _resp_final
+
+
+def delivered_violations(plan) -> list:
+    """交付盘口径的校验结果（2026-12-09 Day8 实报）：`violations` 描述的对象
+    必须是用户**实际看到**的那份盘。
+
+    读口径（GET / from-itinerary / start）此前直接校验 `session.plan`（收口与
+    自由餐推荐之前的底稿）：交付副本已被 `_with_free_meal_fill` 收口的贴排，
+    刷新后仍会把旧错报回来；只在交付副本里补出来的真餐厅，其通勤腿错误又
+    没人看见。统一改为校验 `body["plan"]`（与 `_plan_turn_body` 同款）。
+    """
+    if plan is None:
+        return []
+    return validate_plan(plan, poi_hours=[]).violations
 
 
 def _plan_for_response(plan):
@@ -2939,6 +3450,7 @@ def _plan_for_response(plan):
     「早晨卡只有出发时间，没有 DURATION」），最后挂同级备选 chip。所有
     返回完整行程的端点（start / from-itinerary / _plan_turn_body 一族）
     统一走本入口，禁止旁路。"""
+    plan = _sweep_orphan_render_cards(plan)
     plan = _dedupe_plan_assumptions(plan)
     plan = _plan_with_alternatives(
         _morning_point_cards(_hotel_cards_front_back(_strip_untimed_items(plan)))
@@ -2978,43 +3490,45 @@ def _hotel_cards_front_back(plan):
     修两形状：①升旗锚缝尾 realign 只改时刻不动位次（天安门 07:10 曾显示
     在 day 中部、前面还是 09:30 的八达岭）；②旧快照里被误推到锚后的晨卡
     在此钳回首个非酒店卡之前（start = 首卡 start − 30，C-13 打包窗口径）。
-    非变异：会话本体与持久快照不动（同 _morning_point_cards 契约）。"""
+    非变异：会话本体与持久快照不动（同 _morning_point_cards 契约）。
+
+    2026-12-06 it-5f87bf5a8859 Day7（M50 00:13 越午夜溢出）：排序改走
+    ``order_day_items`` 的跨午夜感知口径——凌晨溢出卡排到当天最后，不再被
+    当成「首个非酒店卡」把晨卡钳成 00:00。只有首卡 ≥00:30 才钳（钳不出
+    30 分钟窗口就保持原时刻，绝不下发 00:00）。"""
     if plan is None:
         return plan
     out = plan.model_copy(deep=True)
     for d in out.days:
         if not d.items:
             continue
+        ordered = order_day_items(d.items)
         mornings = [
             i
-            for i in d.items
+            for i in ordered
             if isinstance(i, VisitItem)
             and (i.item_id or "").startswith("hotel-morning")
         ]
-        nights = [
+        others = [
             i
-            for i in d.items
-            if isinstance(i, VisitItem) and (i.item_id or "").startswith("hotel-night")
+            for i in ordered
+            if not (i.item_id or "").startswith(("hotel-morning", "hotel-night"))
         ]
-        ids_m = {id(i) for i in mornings}
-        ids_n = {id(i) for i in nights}
-        others = [i for i in d.items if id(i) not in ids_m and id(i) not in ids_n]
-        others.sort(key=lambda i: (i.start_time is None, i.start_time or time(0, 0)))
         if mornings:
             first = next((i for i in others if i.start_time is not None), None)
             m = mornings[0]
-            if (
-                first is not None
-                and m.start_time is not None
-                and (m.start_time.hour * 60 + m.start_time.minute)
-                > (first.start_time.hour * 60 + first.start_time.minute)
-            ):
-                f_min = first.start_time.hour * 60 + first.start_time.minute
-                new_start = max(0, f_min - 30)
-                dur = int(m.duration_minutes or 30)
-                m.start_time = time(new_start // 60 % 24, new_start % 60)
-                m.end_time = time((new_start + dur) // 60 % 24, (new_start + dur) % 60)
-        d.items = mornings + others + nights
+            if first is not None and m.start_time is not None:
+                m_min = m.start_time.hour * 60 + m.start_time.minute
+                # 首卡按跨午夜口径取时间线分钟（凌晨溢出不会成为首卡）。
+                f_min = day_timeline_key(first, d.items)[0]
+                if m_min > f_min and f_min >= 30:
+                    new_start = f_min - 30
+                    dur = int(m.duration_minutes or 30)
+                    m.start_time = time(new_start // 60 % 24, new_start % 60)
+                    m.end_time = time(
+                        (new_start + dur) // 60 % 24, (new_start + dur) % 60
+                    )
+        d.items = ordered
     return out
 
 
@@ -3229,19 +3743,105 @@ def _audit_must_coverage(session: PlanSession) -> None:
         session.plan.assumptions.append(advice)
 
 
+def _r87_close_out(session) -> list[str]:
+    """R87 级联收口（腿间隔自愈 → 腿窗让位 → 铁律 7 顺延）。
+
+    2026-12-05（it-fc76fdeb4b1c 实报 Day3/Day7 铁律 7）：此前这段只在
+    `_plan_turn_body` **装配完响应之后**跑，而 `_save_session` 又在其之前
+    落库——交付体与库内盘面都停在收口前的脏状态（日志明确有 travel-gap
+    enforce，但返回的 plan/violations 与库里都还是 0 分钟贴排）。现在落库
+    前（`_save_session`）与响应装配前（`_plan_turn_body`）共用同一入口。
+    幂等：间隔已合法即零动作、零备注。
+    """
+    if session.plan is None:
+        return []
+    from app.services.trip_solver.assembly.materialize import (
+        enforce_travel_gaps,
+        reseat_cards_inside_transfer_window,
+    )
+
+    notes: list[str] = []
+    for note in reseat_cards_inside_transfer_window(session.plan):
+        logger.warning(
+            "plan/session %s xfer-window reseat (turn delivery): %s",
+            session.session_id,
+            note,
+        )
+        notes.append(note)
+    # 先做「最小前推」的 enforce（钉/场次锚不动、只推后不重排），再做
+    # heal_leg_gaps 的 legacy 兜底（清空重排会从当天晨间重铺，0 分钟贴排
+    # 若先交给它，M50 会被重排到 08:30）。enforce 修净后 heal 幂等空转；
+    # enforce 修不动（钉卡冲突/整日回滚）时 heal 才补位。
+    for note in enforce_travel_gaps(session.plan):
+        logger.warning(
+            "plan/session %s travel-gap enforce (turn delivery): %s",
+            session.session_id,
+            note,
+        )
+        notes.append(note)
+    for note in heal_leg_gaps(session.plan):
+        logger.warning(
+            "plan/session %s leg-gap heal (turn delivery): %s",
+            session.session_id,
+            note,
+        )
+        notes.append(note)
+    # 观光出站三闸（2026-12-09）：收口阶段补的 enforce/heal 可能把观光卡
+    # 顺延过入场闸或 21:00 日终，而此处此前完全不复检——库里与交付体都
+    # 停在闸前（会话 it-5fb55be2345c Day7 田子坊 22:43-00:13、外滩
+    # 00:43-02:05 实录）。三闸与读闸同源、幂等：
+    #   1) 越午夜清闸：00:xx 回绕 / 23:59 钳制假条目直接移出；
+    #   2) 入场闸：16:30/15:30 后开场的日间观光，必去清时刻交 audit 营救；
+    #   3) 日终闸：21:00 后仍在当天内的晚场观光，同理收口。
+    from app.services.agent.plan import (
+        _evict_past_day_end_sights,
+        _evict_past_midnight_sights,
+        enforce_entry_gate,
+    )
+
+    for gate in (
+        _evict_past_midnight_sights,
+        enforce_entry_gate,
+        _evict_past_day_end_sights,
+    ):
+        for note in gate(session.plan):
+            logger.warning(
+                "plan/session %s sight gate (%s): %s",
+                session.session_id,
+                gate.__name__,
+                note,
+            )
+            notes.append(note)
+    if notes:
+        assumptions = list(getattr(session.plan, "assumptions", None) or [])
+        for note in notes:
+            if note not in assumptions:
+                assumptions.append(note)
+        session.plan.assumptions = assumptions
+    # 闸后必去营救/披露：清掉时刻的必去必须顶回白天窗，营救不了才诚实
+    # 落 unplaced——保存路径也要跑到，否则落库的盘面会留下无时刻必去。
+    _audit_must_coverage(session)
+    return notes
+
+
 def _save_session(
     agent: PlanningAgent, store: PlanSessionStore, session: PlanSession
 ) -> None:
     """落库前的一致性钩子 + 落库（2026-11-29 景点清单确认轮）：会话开局带了
     confirm_sites 时，首版行程第一次以「可出图」状态落库前先开清单确认轮；
     轮已开着则让清单对齐当前行程。确认态必须随会话一起持久化，所以开轮在
-    save 之前。开轮失败不拦落库（退化为直接出图）。"""
+    save 之前。开轮失败不拦落库（退化为直接出图）。
+
+    2026-12-05：落库前先跑 R87 收口——修复「收口只在响应装配后跑、库里
+    永远停在收口前」的交付/持久化错位（见 `_r87_close_out`）。"""
     opener = getattr(agent, "open_site_list_confirm", None)
     if opener is not None:
         try:
             opener(session)
         except Exception:
             logger.warning("plan: site-list confirm open failed", exc_info=True)
+    _resync_engine_shuttle_timetable(session)
+    _r87_close_out(session)
     store.save(session)
 
 
@@ -3252,43 +3852,145 @@ def _site_list_round_open(session) -> bool:
     )
 
 
+def _site_status_gate(session, names: list[str]) -> list[str]:
+    """确认卡 proposal 前 status 闸：库里明确下线/退役的名字不进卡。
+
+    2026-12-05 用户令「we should hv status gate」。口径：
+    - 只按「城市 + 精确名/别名」判下线，不做包含匹配——同城 active 的
+      「北外滩国客中心」不能被 inactive 的「…沙滩嘉年华」带下去。
+    - 库里查不到 / 有 active 同名行 / store 不可达时都保留（用户自建点与
+      故障降级不误杀）；只静默剔除，不改写会话结构。
+    - 2026-12-07：下线名集按城预取并缓存（全库下线名查询 ~20–70ms，按名
+      重查会让整卡多出秒级开销）；``nonactive_names(city)`` 已按「全库
+      下线 − 本城 active 孪生」口径覆盖省级 city 的下线行。
+    """
+    names = [n for n in names if n]
+    if not names:
+        return []
+    try:
+        store = get_poi_detail_store()
+        city_of = getattr(session, "site_cities", None) or {}
+        default_cities = [
+            _canonical_city(c) for c in (getattr(session, "cities", None) or []) if c
+        ]
+        default_city = default_cities[0] if len(default_cities) == 1 else ""
+        retired_cache: dict[str, set[str]] = {}
+
+        def retired_for(city: str) -> set[str]:
+            key = city or ""
+            if key not in retired_cache:
+                retired_cache[key] = {
+                    _norm_site_name(x)
+                    for x in (store.nonactive_names(key) or set())
+                    if x
+                }
+            return retired_cache[key]
+
+        kept: set[str] = set()
+        for name in names:
+            city = _canonical_city(city_of.get(name)) or default_city
+            if not _name_is_offline_in(store, city, name, retired_for(city)):
+                kept.add(name)
+            else:
+                logger.info("plan: site status gate dropped %s / %s", city or "*", name)
+        return [n for n in names if n in kept]
+    except Exception:
+        logger.warning(
+            "plan: site status gate unavailable; keeping names", exc_info=True
+        )
+        return names
+
+
+def _name_is_offline_in(store, city: str, name: str, retired: set[str]) -> bool:
+    """名字是否在库里明确下线——retired 为调用方按城预取并归一的名集。
+
+    口径：
+    - 城市已知时按「城市 + 精确名/别名」判，不做包含匹配；
+    - 城市未知（多城会话里没标城）时用全库名集（``nonactive_names("")``）；
+    - 库里查不到 / 有 active 同名行 / store 出错时都不算下线（不误杀
+      用户自建点与故障降级）。
+    """
+    if not name:
+        return False
+    n = _norm_site_name(name)
+    if not n:
+        return False
+    if n not in retired:
+        return False
+    try:
+        alive = store.candidate_by_name(city, name)
+    except Exception:
+        alive = None
+    # 同名 active 行（多源行复活 / active 孪生）胜过下线孪生，不误杀。
+    return alive is None
+
+
+def _name_is_offline(store, city: str, name: str) -> bool:
+    """单名复查（保留给既有调用/测试）：按城取一次下线名集再判。
+
+    批量路径（``_site_status_gate``）走 ``_name_is_offline_in`` 预取缓存，
+    避免每个名字都重查全库。"""
+    if not name:
+        return False
+    try:
+        retired = {
+            _norm_site_name(x)
+            for x in (store.nonactive_names(city or "") or set())
+            if x
+        }
+    except Exception:
+        return False
+    return _name_is_offline_in(store, city, name, retired)
+
+
 def _site_card_names(session) -> list[str]:
     """确认卡上的全部地名：待确认清单 + 「未纳入」备选 + 心愿单面（英文名/
-    城市/类别映射同样覆盖备选与心愿）。"""
-    return [
-        *session.pending_sites,
-        *(
-            name
-            for names in (getattr(session, "pending_site_wishes", None) or {}).values()
-            for name in names
-        ),
-        *(
-            name
-            for names in (getattr(session, "pending_site_alts", None) or {}).values()
-            for name in names
-        ),
-    ]
+    城市/类别映射同样覆盖备选与心愿）。status 闸在出卡前统一过一遍。"""
+    return _site_status_gate(
+        session,
+        [
+            *session.pending_sites,
+            *(
+                name
+                for names in (
+                    getattr(session, "pending_site_wishes", None) or {}
+                ).values()
+                for name in names
+            ),
+            *(
+                name
+                for names in (
+                    getattr(session, "pending_site_alts", None) or {}
+                ).values()
+                for name in names
+            ),
+        ],
+    )
 
 
 def _site_groups_payload(session) -> list[dict]:
     """景点清单确认轮的按城市分组载荷：已排景点（行程序）+ 用户点名要的
     （必去/自建）+ 心愿单面 + 每城「未纳入」备选；城市顺序 = 在行程中首次
-    出现的顺序。取值优先级（2026-12-04 用户令）：手填/对话输入 > 心愿单 >
-    已排 > 备选——wants 与 sites 分开，卡面才能按同一优先级排版。"""
+    出现的顺序。取值优先级（2026-12-04 用户令）：手填/对话点名 > 心愿单 >
+    已排 > 备选——wants 与 sites 分开，卡面才能按同一优先级排版。
+
+    2026-12-04 二令「对话框和点名卡手填 > 心愿单」：心愿行开局被
+    _absorb_wishlist 并进 must_visits 强钉，但来源已记在
+    absorbed_wish_names——这些点归心愿单行，不占对话框点名的顶排。"""
     from app.services.agent.plan import _same_site
 
     named = [
         *(getattr(session, "must_visits", None) or []),
         *(getattr(session, "created_sites", None) or []),
     ]
+    absorbed = list(getattr(session, "absorbed_wish_names", None) or [])
 
     def _by_user(name: str) -> bool:
         return any(_same_site(name, n) for n in named)
 
-    groups: dict[str, list[str]] = {}
-    for name in session.pending_sites:
-        city = _canonical_city((getattr(session, "site_cities", None) or {}).get(name))
-        groups.setdefault(city, []).append(name)
+    def _from_wishlist(name: str) -> bool:
+        return any(_same_site(name, w) for w in absorbed)
+
     # 备选/心愿键同样归一——存量会话/旧写入的键可能带「市」尾，按规范键对上
     alts: dict[str, list[str]] = {}
     for key, names in (getattr(session, "pending_site_alts", None) or {}).items():
@@ -3296,17 +3998,52 @@ def _site_groups_payload(session) -> list[dict]:
     wishes: dict[str, list[str]] = {}
     for key, names in (getattr(session, "pending_site_wishes", None) or {}).items():
         wishes.setdefault(_canonical_city(key), []).extend(names)
+    # 卡面四面共用同一道 status 闸：inactive 的名字一律不 proposal（含旧会话
+    # 快照、用户点名/心愿/备选各面），active 同名与库外自建点照常保留。
+    allowed = set(
+        _site_status_gate(
+            session,
+            [
+                *session.pending_sites,
+                *[n for names in wishes.values() for n in names],
+                *[n for names in alts.values() for n in names],
+            ],
+        )
+    )
+    alts = {k: [n for n in v if n in allowed] for k, v in alts.items()}
+    wishes = {k: [n for n in v if n in allowed] for k, v in wishes.items()}
+    groups: dict[str, list[str]] = {}
+    for name in session.pending_sites:
+        if name not in allowed:
+            continue
+        city = _canonical_city((getattr(session, "site_cities", None) or {}).get(name))
+        groups.setdefault(city, []).append(name)
     out: list[dict] = []
     for city, names in groups.items():
         # 心愿面与已排面互斥：清单轮开着时用户加了点、sync 重写清单后，
         # 已排进本城的点不再重复出现在心愿行（同一 chip 两处会重复计数）。
-        _w = [w for w in (wishes.get(city) or []) if w not in names]
-        _want = [n for n in names if _by_user(n)]
+        # 但被吸收成必去的心愿行例外——它们本来就该在心愿行（低对话框点名
+        # 一档），从顶排 wants 挪过来。
+        _w = [
+            w
+            for w in (wishes.get(city) or [])
+            if not any(_same_site(w, n) for n in names)
+        ]
+        _w += [
+            n
+            for n in names
+            if _from_wishlist(n) and not any(_same_site(n, w) for w in _w)
+        ]
+        _want = [n for n in names if _by_user(n) and not _from_wishlist(n)]
+
+        def _in_wish(n):
+            return any(_same_site(n, w) for w in _w)
+
         out.append(
             {
                 "city": city,
                 "wants": _want,
-                "sites": [n for n in names if n not in _want],
+                "sites": [n for n in names if n not in _want and not _in_wish(n)],
                 "wishes": _w,
                 "alts": list(alts.get(city) or []),
             }
@@ -3315,23 +4052,13 @@ def _site_groups_payload(session) -> list[dict]:
 
 
 def _site_capacity_payload(session) -> dict[str, int]:
-    """每城本次可排景点位数（城基准天数 × 4），清单卡用来给「还能加几个」
-    与超选提示。与求解器 SIGHT_CAP_PER_DAY 同口径。"""
-    try:
-        from app.services.trip_orchestrator.rounds import (
-            _SITE_CAP_PER_DAY,
-        )
-        from app.services.trip_orchestrator.rounds import (
-            _canonical_city as _cc,
-        )
+    """每城本次可排景点位数 = 该城活动天数 × 4。
 
-        cap: dict[str, int] = {}
-        if session.plan is not None:
-            for day in session.plan.days:
-                key = _cc(day.base_city or "")
-                if key:
-                    cap[key] = cap.get(key, 0) + _SITE_CAP_PER_DAY
-        return cap
+    单一口径来自 PlanningAgent._site_capacity_by_city，卡片计数与后端扣减
+    不能再各算各的（2026-12-06 上海 3 天卡面出 15 个的根因之一）。
+    """
+    try:
+        return PlanningAgent._site_capacity_by_city(session)
     except Exception:
         logger.warning("plan: site capacity payload failed", exc_info=True)
         return {}
@@ -3353,7 +4080,9 @@ def _site_names_en_payload(session) -> dict[str, str]:
         return {}
 
 
-def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True) -> dict:
+def _plan_turn_body(
+    session, reply: str, change, *, alternatives: bool = True, _r87_guard: bool = True
+) -> dict:
     """Shared response envelope for message + sites/confirm turns."""
     if _site_list_round_open(session) and session.history:
         _q = (
@@ -3370,7 +4099,8 @@ def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True) -
         "session_id": session.session_id,
     }
     if session.state == "site_confirm":
-        body["sites"] = session.pending_sites
+        gated_sites = _site_status_gate(session, session.pending_sites)
+        body["sites"] = gated_sites
         body["sites_source"] = session.pending_sites_source
         body["site_cities"] = {
             n: _canonical_city((getattr(session, "site_cities", None) or {}).get(n, ""))
@@ -3381,16 +4111,15 @@ def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True) -
             for n in _site_card_names(session)
         }
         body["site_names_en"] = _site_names_en_payload(session)
+        # 每城上限始终随卡呈现，供前端计数/超出提示（2026-12-03 超选口径统一）
+        body["site_capacity"] = _site_capacity_payload(session)
         if session.pending_sites_source == "plan":
-            # 景点清单确认轮（2026-11-29）：按城市分组 + 心愿单面 + 每城
-            # 「未纳入」备选 + 每城容量（2026-12-03 超选扣减口径）。
             body["site_groups"] = _site_groups_payload(session)
-            body["site_capacity"] = _site_capacity_payload(session)
         # R25：文字日程（site_days 非空）→ 同一张卡上问顺序选边
         _sd = {
             str(n): int(d)
             for n, d in (getattr(session, "site_days", None) or {}).items()
-            if str(n) in set(session.pending_sites) and isinstance(d, int) and d > 0
+            if str(n) in set(gated_sites) and isinstance(d, int) and d > 0
         }
         if _sd:
             body["sequence_ask"] = {
@@ -3446,18 +4175,51 @@ def _plan_turn_body(session, reply: str, change, *, alternatives: bool = True) -
         annotate_legs(session.plan, only_missing=True)
         # 必去覆盖审计（2026-11-17）：出站闸最后一道——必去无声消失自动补披露。
         _audit_must_coverage(session)
+        # 站点地址/营业时间读路径兜底（2026-12-04）：旧会话/legacy 路径生成
+        # 时可能未带 address，GET 打开前从 poi 库补齐，防卡面「无地址」。
+        # 只填空、不覆盖；store 缺失时静默跳过，绝不拖死 GET。
+        # 2026-12-04 500 事故：本函数没有 agent 形参（二十多个出站口共用），
+        # 原实现引用未定义名 agent / session_id，且 import 写在 try 外——
+        # NameError 直接把 GET /plan 与 sites/confirm 打成 http_500（确认卡
+        # 明明已落盘却回失败）。store 走进程级单例（与 api 层 441/488 行同源），
+        # import 也收进 try：显示糖绝不允许挡交付。
+        try:
+            from app.services.trip_solver.live import _fill_detail_from_store
+
+            _fill_detail_from_store(session.plan, get_poi_detail_store())
+        except Exception:  # noqa: BLE001 - 显示糖，失败不挡交付
+            logger.warning(
+                "plan/get %s address backfill failed",
+                session.session_id,
+                exc_info=True,
+            )
+        # R87 级联收口（GET /plan/{id} 同款出站闸）：必须在 `_resp_plan`
+        # 装配之前跑——收口会改 `session.plan` 的时刻，晚于副本装配则交付体
+        # 仍是收口前的脏盘（2026-12-05 it-fc76fdeb4b1c Day7 实锤：库里与
+        # 返回体都还是 16:30 贴排，日志却有 travel-gap enforce）。幂等。
+        if _r87_guard:
+            _r87_close_out(session)
+            # 收口三闸可能清掉必去时刻——audit 必须在其后重跑，才能把
+            # 必去顶回白天窗或诚实落 unplaced（2026-12-09）。
+            _audit_must_coverage(session)
         # 2026-11-13 快路径：备选 chip 装配是整池扫描（18 件 ~4.5s），
         # 加心愿回合先跳过——卡片本体完整，备选在下次普通回合/打开行程补回。
         _resp_plan = (
             _plan_for_response(session.plan)
             if alternatives
-            else _with_gap_bridges(_strip_untimed_items(session.plan))
+            else _with_gap_bridges(
+                _strip_untimed_items(_sweep_orphan_render_cards(session.plan))
+            )
         )
         # R41e/R41h-b + R57c-final：自由餐卡就近推荐与 board-day 打车段
         # 清零（scrub 收在 _with_free_meal_fill 内、出站副本交付前）——
         # 所有出站口单点覆盖，fast_turn（alternatives=False）同样生效。
         body["plan"] = _with_free_meal_fill(_resp_plan, session)
-        body["violations"] = current_violations(session)
+        # 校验口径 = 用户实际看到的出站盘（含自由餐推荐/桥卡重挂后的最终
+        # 形状），不再只校验 session.plan：旧口径会漏掉出站副本里餐卡/桥卡
+        # 的重叠，也会把只在内存里临时补卡的 session 报错带出去
+        # （it-665d00e2bea1：正文有 food-dinner-ph-d6 重叠，库里却没有这张卡）。
+        body["violations"] = delivered_violations(body["plan"])
     if change is not None:
         body["change"] = change
     return body
@@ -3503,7 +4265,11 @@ async def confirm_plan_sites(
         except Exception:
             logger.warning("plan/sites_confirm alt-plan failed", exc_info=True)
     _save_session(agent, store, session)
-    return _plan_turn_body(session, reply, change)
+    # 2026-12-05 用户令「GENERATE PLANNING 超过 2 分钟，improve」：确认后
+    # 首版生成是延迟最敏感的一屏——同级备选 chip 是整池扫描的展示糖
+    # （40 件计划实测 13s 纯 CPU），先跳过；卡片本体完整，用户下次打开
+    # 行程/下一轮对话由 GET 或 message 的 _plan_turn_body 默认装配补回。
+    return _plan_turn_body(session, reply, change, alternatives=False)
 
 
 @router.post("/plan/{session_id}/images")
@@ -3724,7 +4490,7 @@ async def move_plan_item(
     if session.plan is None:
         raise HTTPException(status_code=400, detail="no_plan")
     try:
-        _, _, notes = agent.move_item(
+        _, _, notes = await agent.move_item(
             session, item_id, new_day=request.day, after_item_id=request.after_item_id
         )
     except ValueError as exc:
@@ -3991,7 +4757,7 @@ async def select_plan_departure(
         else L("已按所选班次重排", "Re-planned on the selected departure")
     )
     reply = base + (f"（{'；'.join(notes)}）" if notes else "")
-    return _plan_turn_body(session, reply, None)
+    return _plan_turn_body(session, reply, None, _r87_guard=False)
 
 
 class PlanTransferModeRequest(BaseModel):

@@ -2157,17 +2157,24 @@ def _ready_single_city_session(agent):
 
 
 def test_category_wish_single_city_records_city_without_asking():
+    """泛称愿望（喝茶这类品类/活动）单城自动落地，行名保持原话。
+
+    2026-12-05 分界：「博物馆人文」是偏好问答的风格选项词（
+    PREFERENCE_STYLE_OPTIONS），从聊天道拾到也不建行——原用例拿它当泛称
+    愿望样本，与 12-05 拍板撞车，改用同为泛称的「喝茶」（76a8a725 原始
+    例子之一）。风格选项不建行由 test_pref_split 单独盯。
+    """
     svc = TripItemService()
     llm = ScriptedLLM([v0_reply(_single_city_items())])
     agent = PlanningAgent(llm, trip_items=svc)
     session = _ready_single_city_session(agent)
     iid = session.plan.itinerary_id
-    llm.replies.append(edit_reply("好的", [], wishes=["博物馆人文"]))
-    session, reply, _ = run(agent.message(session, "我想看点博物馆人文"))
+    llm.replies.append(edit_reply("好的", [], wishes=["喝茶"]))
+    session, reply, _ = run(agent.message(session, "我想喝点茶"))
     # 泛称愿望自动记唯一行程城市，行名维持用户原话
     _save(agent, session)
     rows = [r for zone in svc.list_groups(iid).values() for r in zone]
-    assert [(r["name"], r["city"]) for r in rows] == [("博物馆人文", "上海")]
+    assert [(r["name"], r["city"]) for r in rows] == [("喝茶", "上海")]
     # 不追问：待答复队列为空，回复里没有城市问句
     assert session.pending_wish_cities == []
     assert "还没确定是哪个城市" not in reply
@@ -2179,12 +2186,12 @@ def test_category_wish_multi_city_stays_cityless_without_asking():
     agent = PlanningAgent(llm, trip_items=svc)
     session = _ready_hz_session(agent)
     iid = session.plan.itinerary_id
-    llm.replies.append(edit_reply("好的", [], wishes=["博物馆人文"]))
-    session, reply, _ = run(agent.message(session, "我想看点博物馆人文"))
+    llm.replies.append(edit_reply("好的", [], wishes=["喝茶"]))
+    session, reply, _ = run(agent.message(session, "我想喝点茶"))
     # 多城留空（就近落实语义），但同样不再追问
     _save(agent, session)
     rows = [r for zone in svc.list_groups(iid).values() for r in zone]
-    assert [(r["name"], r["city"]) for r in rows] == [("博物馆人文", None)]
+    assert [(r["name"], r["city"]) for r in rows] == [("喝茶", None)]
     assert session.pending_wish_cities == []
     assert "还没确定是哪个城市" not in reply
 
@@ -2330,6 +2337,95 @@ def test_absorb_wishlist_dedupes_same_site():
     assert rerun_absorbed == []  # rerun absorbs nothing new
 
 
+# --- 退役 POI 准入闸（2026-12-07 大明宫遗址博物馆案）----------------------
+
+
+class _RetiredStore(PoiDetailStore):
+    """内存模式 store，只回答「某城×名已下线」——模拟省级 city 的下线行：
+
+    真实库中 ``大明宫遗址博物馆`` 的 city 是 ``陕西``，按「city == 西安」收窄
+    会漏；这里直接让 ``nonactive_names(西安)`` 命中它，验证准入闸按名字拦下。
+    """
+
+    def __init__(self, retired, city: str):
+        super().__init__()
+        self._retired = set(retired)
+        self._city = city.removesuffix("市")
+
+    def nonactive_names(self, city):
+        c = (city or "").removesuffix("市")
+        return set(self._retired) if c == self._city else set()
+
+    def candidate_by_name(self, city, name):
+        return None
+
+
+class _WishRows:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def list_groups(self, *args, **kwargs):
+        return {"wishlist": list(self.rows)}
+
+    def update(self, *args, **kwargs):
+        pass
+
+
+def test_absorb_wishlist_skips_retired_poi():
+    agent = PlanningAgent(
+        ScriptedLLM([]),
+        trip_items=_WishRows(
+            [{"name": "大明宫遗址博物馆", "city": "西安", "id": "w1"}]
+        ),
+        poi_details=_RetiredStore({"大明宫遗址博物馆"}, "西安"),
+    )
+    session = PlanSession(session_id="s1", device_id="d1", cities=["西安"], days=2)
+    absorbed, notes = run(agent._absorb_wishlist(session))
+    assert absorbed == []
+    assert session.must_visits == []
+    assert any("大明宫遗址博物馆" in n and "已下线" in n for n in notes)
+
+
+def test_collect_candidates_skips_retired_must_visit():
+    agent = PlanningAgent(
+        ScriptedLLM([]), poi_details=_RetiredStore({"大明宫遗址博物馆"}, "西安")
+    )
+    candidates, assumptions = run(
+        agent._collect_candidates(["西安"], ["大明宫遗址博物馆"])
+    )
+    assert not any(c.get("name") == "大明宫遗址博物馆" for c in candidates)
+    assert any("已下线" in a for a in assumptions)
+
+
+def test_add_must_visits_skips_retired_poi():
+    agent = PlanningAgent(
+        ScriptedLLM([]), poi_details=_RetiredStore({"大明宫遗址博物馆"}, "西安")
+    )
+    item = VisitItem(
+        item_id="v1", name="兵马俑", city="西安", day=1, duration_minutes=90
+    )
+    session = PlanSession(
+        session_id="s1",
+        device_id="d1",
+        cities=["西安"],
+        days=1,
+        state="ready",
+        plan=ItineraryPlan(
+            itinerary_id="it_t",
+            cities=["西安"],
+            days=[DayPlan(day=1, base_city="西安", items=[item])],
+        ),
+    )
+    session.must_visits = ["大明宫遗址博物馆"]
+    session, summary, reply = run(agent._add_must_visits(session, ["大明宫遗址博物馆"]))
+    assert summary is None
+    assert "已下线" in reply
+    names = {
+        i.name for d in session.plan.days for i in d.items if isinstance(i, VisitItem)
+    }
+    assert "大明宫遗址博物馆" not in names
+
+
 def test_wishlist_coverage_mirrors_city_gate():
     # 2026-11-08 城市闸镜像：吸收端跳过的行（提示城不在行程 / 多城行程
     # 定不出城的专名心愿）不得从补排端回流成必去；行程内城市照补。
@@ -2379,6 +2475,74 @@ def test_wishlist_coverage_mirrors_city_gate():
     }
     assert any("博物馆" in n for n in names)
     assert "看变脸" not in names and "李子坝站" not in names
+
+
+def test_wishlist_coverage_skips_excluded_rows_from_other_itineraries():
+    """2026-12-08 it-376f6fa5fa0f 上海 ADD ON 串北京案：输入只说「上海中心
+    大厦 ADD ON DAY8 MORNING」，全量重排后的铁律19 却在 incompatible 的
+    北京第1天/西安第4天报「必去/钉住条目未排入时刻」。根因是补排兜底
+    _ensure_wishlist_coverage 漏了吸收端 _absorb_wishlist 的两道闸——用户
+    明确删掉（EXCLUSION 标记）或清单点掉（avoid_sites）的站点回心愿单后，
+    被任何回合的补排扫回、无时刻钉死。补排必须与吸收同口径：这类行永不回流。"""
+    from app.services.itinerary.models import DayPlan, ItineraryPlan
+
+    excluded_bj = "北京市东城区王府井商业街区"
+    excluded_xa = "西安博物院"
+    kept = "博物馆"
+
+    class Rows:
+        def list_groups(self, *a, **k):
+            return {
+                "wishlist": [
+                    # 别的行程删掉、回心愿单的行（源码实测 exclusion_flag=True）
+                    {
+                        "name": excluded_bj,
+                        "city": "北京",
+                        "id": "w-bj",
+                        "exclusion_flag": True,
+                        "itinerary_id": "it-5d081f36ea34",
+                    },
+                    {
+                        "name": excluded_xa,
+                        "city": "西安",
+                        "id": "w-xa",
+                        "exclusion_flag": True,
+                        "itinerary_id": "it-0b412b052661",
+                    },
+                    {"name": kept, "city": "上海", "id": "w-ok"},
+                ]
+            }
+
+        def update(self, *a, **k):
+            pass
+
+    agent = PlanningAgent(ScriptedLLM([]), trip_items=Rows())
+    item = VisitItem(item_id="v1", name="豫园", city="上海", day=1, duration_minutes=90)
+    session = PlanSession(
+        session_id="s-sh-addon",
+        device_id="d1",
+        cities=["北京", "西安", "上海"],
+        days=3,
+        state="ready",
+        avoid_sites=[excluded_xa],  # 另测 avoid 闸：即使无 EXCLUSION 也不回流
+        plan=ItineraryPlan(
+            itinerary_id="it-376f6fa5fa0f",
+            cities=["北京", "西安", "上海"],
+            days=[
+                DayPlan(day=1, base_city="北京", items=[]),
+                DayPlan(day=2, base_city="西安", items=[]),
+                DayPlan(day=3, base_city="上海", items=[item]),
+            ],
+        ),
+    )
+    run(agent._ensure_wishlist_coverage(session))
+    names = {
+        i.name for d in session.plan.days for i in d.items if isinstance(i, VisitItem)
+    }
+    # 上海行程内、未删的心愿照补；两条被排除的异地心愿一条都不回流。
+    assert any(kept in n for n in names)
+    assert not any(excluded_bj in n for n in names)
+    assert not any(excluded_xa in n for n in names)
 
 
 def test_wishlist_coverage_reads_account_owned_rows():

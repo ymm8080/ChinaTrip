@@ -108,6 +108,52 @@ _MOCK_TIMETABLE: dict[tuple[str, str], tuple[_RawTrain, ...]] = {
 
 _MOCK_COVERED_PAIRS = tuple(_MOCK_TIMETABLE.keys())
 
+#: 项目默认城市（规划城市下拉 PLAN_CITIES：H5 `app/static/index.html` 的
+#: `[中文, 英文]` 行，39 座；注释称与后端 KNOWN_CITIES/CITY_ALIASES 同口径）。
+#: 2026-12-07 日批刷新口径取自这里——默认城市全组合（去同城）即每日刷新对。
+_DEFAULT_PLAN_CITIES: tuple[str, ...] = (
+    "北京",
+    "上海",
+    "杭州",
+    "苏州",
+    "南京",
+    "西安",
+    "成都",
+    "重庆",
+    "广州",
+    "深圳",
+    "天津",
+    "武汉",
+    "长沙",
+    "厦门",
+    "青岛",
+    "大连",
+    "三亚",
+    "丽江",
+    "桂林",
+    "洛阳",
+    "敦煌",
+    "兰州",
+    "拉萨",
+    "昆明",
+    "大理",
+    "张家界",
+    "黄山",
+    "无锡",
+    "绍兴",
+    "嘉兴",
+    "舟山",
+    "哈尔滨",
+    "沈阳",
+    "长春",
+    "郑州",
+    "济南",
+    "福州",
+    "泉州",
+    "威海",
+    "珠海",
+)
+
 
 def _duration_minutes(dep: time, arr: time) -> int:
     """Minutes from dep to arr; arr earlier than dep means next-day arrival."""
@@ -180,7 +226,12 @@ class CtripTrainSource:
 
     name = "ctrip"
 
-    def __init__(self, *, timeout_seconds: float = 5.0) -> None:
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 5.0,
+        max_combos: int = 6,
+    ) -> None:
         self._timeout_seconds = timeout_seconds  # 预留：真实实现接入时使用
 
     async def fetch(self, from_city: str, to_city: str, date: str) -> list[TrainOption]:
@@ -204,7 +255,12 @@ class MeituanTrainSource:
 
     name = "meituan"
 
-    def __init__(self, *, timeout_seconds: float = 5.0) -> None:
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 5.0,
+        max_combos: int = 6,
+    ) -> None:
         self._timeout_seconds = timeout_seconds  # 预留：真实实现接入时使用
 
     async def fetch(self, from_city: str, to_city: str, date: str) -> list[TrainOption]:
@@ -397,9 +453,11 @@ class Train12306Source:
         *,
         timeout_seconds: float = 5.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        max_combos: int = _MAX_QUERY_COMBOS,
     ) -> None:
         self._timeout_seconds = timeout_seconds
         self._transport = transport  # 测试注入 httpx.MockTransport
+        self._max_combos = max_combos  # from×to 候选站组合查询预算（默认全量拉）
         self._stations: dict[str, str] | None = None
         self._active_path: str | None = None  # 记住本进程命中的查询路径
 
@@ -427,7 +485,7 @@ class Train12306Source:
             # 电报码锚集（2026-11-01）：行内站场是码不是名，站名∪码双锚
             from_codes = {stations[n] for n in from_names}
             to_codes = {stations[n] for n in to_names}
-            combos = list(product(from_names, to_names))[:_MAX_QUERY_COMBOS]
+            combos = list(product(from_names, to_names))[: self._max_combos]
             # 2026-10-28 探针实测：并发 x3 全 200、4.8s→2.6s、复测无封锁；
             # 单组合失败降级跳过（原先一个组合抛错拖垮整个 fetch）。
             sem = asyncio.Semaphore(3)
@@ -587,6 +645,16 @@ class RemoteTrainService(TrainService):
         self._fail_streak: dict[str, int] = {}
         self._open_until: dict[str, float] = {}
 
+    def reset_breaker(self) -> None:
+        """清空源级熔断与连败计数。
+
+        日批刷新作业逐个城市对串行调用同一实例；前几对偶发失败不应把
+        1h 熔断连坐到后面整批城市对（2026-12-07 收 06:40 批次全降级的
+        根因之一）。只影响调用方主动重置，规划链行为不变。
+        """
+        self._fail_streak.clear()
+        self._open_until.clear()
+
     async def search(
         self, from_city: str, to_city: str, date: str
     ) -> list[TrainOption]:
@@ -618,8 +686,15 @@ class RemoteTrainService(TrainService):
                 self.last_source = name
                 return options
             logger.info("train source %s returned no trains", name)
-        self.last_source = "mock"
-        return await self._fallback.search(from_city, to_city, date)
+        self.last_source = "none"
+        logger.warning(
+            "All train sources failed for %s→%s on %s; no train data available "
+            "(requesting without train legs or using alternative legs)",
+            from_city,
+            to_city,
+            date,
+        )
+        return []
 
 
 _SOURCE_FACTORIES = {
@@ -638,7 +713,10 @@ def _build_remote_chain(settings) -> RemoteTrainService:
     避免两处各写一份源顺序逻辑。
     """
     sources = [
-        _SOURCE_FACTORIES[name](timeout_seconds=settings.train_query_timeout_seconds)
+        _SOURCE_FACTORIES[name](
+            timeout_seconds=settings.train_query_timeout_seconds,
+            max_combos=getattr(settings, "train_max_query_combos", _MAX_QUERY_COMBOS),
+        )
         for name in settings.travel_train_source_order
         if name in _SOURCE_FACTORIES
     ]

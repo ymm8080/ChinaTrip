@@ -35,7 +35,7 @@ def _morning_with_taxi():
 
 def _out_chain_card():
     c = VisitItem(
-        item_id="access-out-d3-1",
+        item_id="access-out-hotel-morning-d3",
         name="🚌 乘车前往慕田峪长城",
         day=3,
         seq=2,
@@ -48,7 +48,7 @@ def _out_chain_card():
 
 def _board():
     return VisitItem(
-        item_id="taxi-board-d3-3",
+        item_id="taxi-board-hotel-morning-d3",
         name="🚕 打车前往乘车点",
         day=3,
         seq=3,
@@ -76,7 +76,7 @@ class _Session:
 
 
 def test_fill_scrubs_board_day_taxi_on_response_copy(monkeypatch):
-    monkeypatch.setattr(planmod, "heal_free_meal_cards", lambda sn: None)
+    monkeypatch.setattr(planmod, "heal_free_meal_cards", lambda sn, **kwargs: None)
     plan = _plan()
     out = planmod._with_free_meal_fill(plan, _Session())
     m = out.days[0].items[0]

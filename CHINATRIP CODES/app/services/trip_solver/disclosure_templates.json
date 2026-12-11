@@ -49,6 +49,10 @@
     "relax_remote_exclusive": {
       "zh": "已放松：远郊日专属限制，当日可能混排城市点（已披露）",
       "en": "relaxed: remote-day exclusivity; city stops may share the day (disclosed)"
+    },
+    "relax_geo_cluster": {
+      "zh": "已放松：同片区同天硬约束（当日天数容纳不下整簇，已披露）",
+      "en": "relaxed: same-cluster-same-day hard rule (cluster cannot fit one day; disclosed)"
     }
   }
 }

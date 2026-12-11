@@ -46,9 +46,20 @@ def canonical_city(name: object) -> str:
     return str(name or "").strip().removesuffix("市")
 
 
+def _ensure_mode(mode: object) -> str:
+    """Ensure mode is a lowercase stripped string; safely handle TransferItem objects or any non-string."""
+    if isinstance(mode, str):
+        return mode.strip().lower()
+    # Fallback: try to extract a .mode attribute if it's an object (e.g., TransferItem),
+    # otherwise default to empty string which maps to INTERCITY_BUFFER_MINUTES
+    if hasattr(mode, "mode") and isinstance(getattr(mode, "mode", None), str):
+        return mode.mode.strip().lower()
+    return ""
+
+
 def arrival_buffer_minutes(mode: str | None) -> int:
     """落地侧缓冲：飞机 150 / 火车 120 / 其它沿用铁律 4 的 90。"""
-    mode = (mode or "").strip().lower()
+    mode = _ensure_mode(mode)
     if mode == "flight":
         return ARRIVAL_BUFFER_FLIGHT_MINUTES
     if mode == "train":
@@ -123,6 +134,13 @@ class VisitItem(BaseModel):
     next_leg_mode: Literal["taxi", "walk", "access", "same_venue"] | None = None
     next_leg_cost_cny: int | None = None
     next_leg_cost_note: str | None = None
+    # 酒店信息缺失的上限腿（2026-12-04 用户令「first transportation leg from
+    # hotel ... show as maximum 1 hour estimation due to missing hotel
+    # information, click into 高德 in the same way as others」）：酒店卡没验证
+    # （无真坐标）时，晨卡出发腿/末站回酒店腿算不出真实车程——annotate_legs
+    # 挂「最多约 1 小时」上限腿并打此标；前端统一腿行照常渲染与点击，
+    # 文案换上限口径，不报假公里数。酒店验证后 annotate 全量重算即恢复真测算。
+    next_leg_hotel_missing: bool = False
     # 独立回城卡（2026-11-16 用户拍板「回程卡应该是独立卡」）：合成卡只在
     # 响应副本上生成，前端据 synthetic 隐藏改点/钉住/删除等编辑入口。
     synthetic: bool = False
@@ -433,3 +451,104 @@ class CrowdProfile(str, Enum):
     slow = "slow"  # 0.6 - families with kids / elderly
     normal = "normal"  # 1.0
     fast = "fast"  # 1.2 - solo / sporty
+
+
+# --- 跨午夜时间线口径 -------------------------------------------------------
+# 2026-12-06 it-5f87bf5a8859 Day7 实报：M50创意园排在 00:13–01:53，H5 按
+# HH:MM 原样排序把它当成「当天第一站」顶到最前，晨卡反被钳成 00:00。
+# 口径：开始时刻早于 04:00 的卡，若当天还有白天行程，视为前一晚行程顶过
+# 午夜的「溢出」，在当日时间线里按 +24h 记账、排到当天最后——它不是当天
+# 的第一站。整天卡都在 04:00 之前的异常日不启用（避免把整批凌晨卡改到
+# 次日）。
+OVERNIGHT_CUTOFF_MINUTES = 4 * 60
+#: 无时刻卡的排序哨兵：排在所有有时刻卡之后。
+_UNTIMED_ORDER_MINUTES = 24 * 60 + 1
+
+
+def _item_start_minutes(item) -> int | None:
+    t = getattr(item, "start_time", None)
+    if t is None:
+        return None
+    return t.hour * 60 + t.minute
+
+
+def day_has_daytime_cards(items) -> bool:
+    """当天是否存在「白天/正常时段」的卡（开始 ≥ 04:00）。"""
+    for item in items or ():
+        m = _item_start_minutes(item)
+        if m is not None and m >= OVERNIGHT_CUTOFF_MINUTES:
+            return True
+    return False
+
+
+def timeline_minutes(t: time, *, spill_after_midnight: bool = False) -> int:
+    """墙钟 time → 当日时间线分钟；跨午夜溢出卡按 +24h 记账。"""
+    m = t.hour * 60 + t.minute
+    if spill_after_midnight and m < OVERNIGHT_CUTOFF_MINUTES:
+        return m + 24 * 60
+    return m
+
+
+def is_overnight_overflow(item, items) -> bool:
+    """该卡是否为「跨午夜溢出」：开始 <04:00 且当天另有白天卡。"""
+    m = _item_start_minutes(item)
+    return (
+        m is not None and m < OVERNIGHT_CUTOFF_MINUTES and day_has_daytime_cards(items)
+    )
+
+
+def day_timeline_key(item, items) -> tuple[int, str]:
+    """当天时间线排序键（跨午夜感知）：凌晨溢出卡排到最后。
+
+    注意：**不要**在 ``list.sort(key=...)`` 的 key 回调里把正在排序的列表
+    作为 ``items`` 传进来——CPython 的 ``list.sort`` 会在排序期间把列表
+    临时清空（并发修改探测），``day_has_daytime_cards`` 会失真。排序请用
+    ``order_day_items`` 或 ``day_time_sorter``。"""
+    return _timeline_key(item, has_daytime=day_has_daytime_cards(items))
+
+
+def day_time_sorter(items):
+    """返回当天时间线排序键函数（跨午夜感知）。
+
+    ``has_daytime`` 在排序开始前一次性算好，后续 key 回调只读闭包——避开
+    ``list.sort`` 期间列表被临时清空的问题。
+    """
+    has_daytime = day_has_daytime_cards(items)
+    return lambda item: _timeline_key(item, has_daytime=has_daytime)
+
+
+def _timeline_key(item, *, has_daytime: bool) -> tuple[int, str]:
+    t = getattr(item, "start_time", None)
+    item_id = str(getattr(item, "item_id", "") or "")
+    if t is None:
+        return (_UNTIMED_ORDER_MINUTES, item_id)
+    m = t.hour * 60 + t.minute
+    if has_daytime and m < OVERNIGHT_CUTOFF_MINUTES:
+        m += 24 * 60
+    return (m, item_id)
+
+
+def _is_hotel_morning_card(item) -> bool:
+    return str(getattr(item, "item_id", "") or "").startswith("hotel-morning")
+
+
+def _is_hotel_night_card(item) -> bool:
+    return str(getattr(item, "item_id", "") or "").startswith("hotel-night")
+
+
+def order_day_items(items) -> list:
+    """当天卡终态归位：晨卡恒最前、夜卡恒最后，其余按跨午夜感知时间线稳定排序。
+
+    非变异：返回新列表，元素引用不变。晨/夜卡按 item_id 前缀
+    （hotel-morning* / hotel-night*）识别，与 hotel_stays 同口径。
+    """
+    items = list(items or ())
+    mornings = [i for i in items if _is_hotel_morning_card(i)]
+    nights = [i for i in items if _is_hotel_night_card(i)]
+    others = [
+        i
+        for i in items
+        if not _is_hotel_morning_card(i) and not _is_hotel_night_card(i)
+    ]
+    others.sort(key=day_time_sorter(items))
+    return mornings + others + nights

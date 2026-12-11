@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..inputs.hours_caps import EVENING_OK_BEST
-from ..inputs.weather import RAIN_INDOOR_PENALTY, is_rainy
 from .c01_c04 import day_date
 from .slack import SlackFlags
 
@@ -35,8 +34,10 @@ def _near_colocate_pairs(snapshot) -> list:
     """R1 拆簇镜像选对面（R3a 剪枝同源口径）：requested 参与 + 同城 +
     直线 ≤NEAR_SAMEDAY_KM + 双坐标在场。
 
-    先剪枝后建式——CP 成本钉在存活对数上，与候选总数无关。返回
-    [(a, b, km)]，按距离升序、封顶 MAX_NEAR_COLOCATE_PAIRS。
+    2026-12-05 用户令「candidate sites cluster on geographic at the first
+    place」：用户输入点在快照装配期已打 `geo_cluster`（2km 紧凑小簇），
+    同簇 requested 对进入选对面——地理聚类从候选阶段就参与求解，
+    而不是装配后再补。仍按距离升序、封顶 MAX_NEAR_COLOCATE_PAIRS。
     """
     from app.services.itinerary.solver import NEAR_SAMEDAY_KM as _near_km
 
@@ -45,17 +46,19 @@ def _near_colocate_pairs(snapshot) -> list:
     cands = list(snapshot.candidates)
     pairs = []
     for i, a in enumerate(cands):
+        ga = getattr(a, "geo_cluster", None)
         for b in cands[i + 1 :]:
-            # requested-involved pruning (R3a): fill×fill colocate is
-            # secondary — keeps the pair count provable at trip scale
+            # requested-involved（R3a 剪枝）；同簇只放宽距离闸——填充之间
+            # 不加奖励（会把整簇 fill 挤到一天、破坏日平衡，2026-12-05 实测）。
             if not (a.rid or b.rid):
                 continue
+            same_cluster = bool(ga and ga == getattr(b, "geo_cluster", None))
             if a.lon is None or a.lat is None or b.lon is None or b.lat is None:
                 continue
             if a.city and b.city and a.city != b.city:
                 continue  # C-07 已禁跨城同日，不必奖励
             km = _hk(a.lon, a.lat, b.lon, b.lat)
-            if km > _near_km:
+            if km > _near_km and not same_cluster:
                 continue
             pairs.append((a, b, km))
     pairs.sort(key=lambda p: p[2])
@@ -76,20 +79,11 @@ PREFERENCE_CATEGORY_REWARD = 40
 # 对齐——午段（<15:00）落午餐卡、晚段（≥15:00）落晚餐卡。软奖励：
 # 流式时刻仍优先，槽标签跟时刻走（杀「09:00 的晚餐卡」倒挂）。
 MEAL_SLOT_BAND_SPLIT = 15 * 60
-# R12-H3（2026-11-20 用户拍板「同样的PRIORITY 并且天气允许，先安排
-# 远郊。远郊优先安排早晨 & 单天只有空闲才插入其它」）：远郊日序/
-# 开场软拉引——词法最末层=纯平手破除，不扰动覆盖/质量层；雨天硬
-# 闸限可行面，拉引只在可行面内生效；出程下限 08:30 在 C-08（
-# R12-H4）；「单天只有空闲才插其它」=F4b 日预算（远郊日同款）。
-REMOTE_DAY_WEIGHT = 60  # ×请求卡数=族级选天主张（R12-H6b）
-# R12-H8（2026-11-20 用户纠正「不是远郊受保护，而是高优先级的 MUST
-# VISIT 受保护；长城是优先级最高的」）：删点序=优先级=清单位序
-# （_coverage 列表位序权重），无远郊专项盾。
+# 远郊不提升 MUST GO 覆盖优先级，但在末级平手层保留额外选天加权：
+# 天气允许时优先给远郊簇选好天，并拉开独立日；出程下限 08:30 在 C-08。
+REMOTE_DAY_WEIGHT = 60
 REMOTE_EARLY_WEIGHT = 1
-# R12-H6（2026-11-20 用户拍板「按景点优先级和天气选天。如果景
-# 点间优先级一致，远郊优先好天」）：重要性加权天序拉引——优先级
-# 高的先挑天；同优先级下远郊额外面 +REMOTE_DAY_WEIGHT 胜出
-# （好天=雨天硬闸限可行面，拉引只在可行面内生效）。
+# 普通选天按请求卡重要性加权；远郊另加上述日期主张，不影响覆盖淘汰。
 PRIORITY_DAY_WEIGHT = 30
 MEAL_SLOT_BAND_REWARD = 25
 # R12-D（2026-11-19 拍板「尽量不要同样的菜肴——两家烤鸭店同日
@@ -159,38 +153,108 @@ class ObjectiveTier:
     sense: str  # min | max
 
 
+def must_coverage_weights(request, candidates) -> dict[str, int]:
+    """Priority-preserving must coverage weights (2026-12-05 用户令：容量不够
+    时「keep most prioritized sites」——慕田峪/兵马俑这类头档必去不得被几张
+    低优先点合力挤掉）。
+
+    删点序（用户拍板层级，全部在 CP-SAT 覆盖层内完成）：
+      ① user inputs —— 只认真人确认的必去（coverage 里 fills 无 rid 不计），
+         即「用户输入的点先于任何自动填充」；
+      ② site priority / tier —— 名录秩 site_rank（UNESCO 本体 < curated/国际
+         精选 < 5A < 其它；串号子项 20 不单独抬档，按普通档处理）；
+      ③ rate —— 库内数据分 quality；
+      ④ rate number —— 点评数 rating_count；
+      ⑤ 片单行序（同档同分同评的最终 tie-break）。
+    同一城市内沿此序赋**严格超递增权重**（`weight[i] > Σ 更低优先级权重`），
+    于是求解器宁可放弃任意数量的后排点，也不会为它们放弃一个更靠前的点。
+    不能退化成「求和权重」——那让 234 分的慕田峪扛不住南锣(138)+798(135)=273
+    的组合，被「两张低优」换走（it-daa30ed6db57 实锤）。
+
+    2026-12-08 用户令：remote 不是优先级，不在本函数抬权；远郊只通过
+    独占日、早出发、天气等约束生效。「想去」愿望与 fill 永不进 must
+    优先梯（wish 地板 1，fill 不进 coverage）。
+
+    城市之间互不比较（各有自己的天窗），故超递增只在城内建梯；跨城不会
+    出现北京点与西安点抢档。绑定不到城市的骨架必去（无坐标，本就排不进）
+    与「想去」愿望统一给地板权重 1，不参与优先级梯。
+    """
+    musts = list(getattr(request, "musts", ()) or [])
+    # rid → (city, site_rank, quality, rating_count)。排序层级（2026-12-08
+    # 用户令「PRIORITY & TIER」）：site_rank=名录秩（UNESCO 本体 0 <
+    # curated/intl 10 < 5A 30 < 其它 40；串号 20 归普通档），quality=库内
+    # 数据分，rating_count=点评数，片单行序仅作最终 tie-break。
+    info_by_rid: dict[str, tuple[str, int, float, int]] = {}
+    city_by_rid: dict[str, str] = {}
+    for c in candidates:
+        if not getattr(c, "rid", None) or (
+            getattr(c, "kind", "requested") != "requested"
+        ):
+            continue
+        rid = str(c.rid)
+        if rid not in city_by_rid and getattr(c, "city", None):
+            city_by_rid[rid] = str(c.city)
+        if rid not in info_by_rid:
+            try:
+                q = float(getattr(c, "quality", None) or 0.0)
+            except (TypeError, ValueError):
+                q = 0.0
+            try:
+                rc = int(getattr(c, "rating_count", None) or 0)
+            except (TypeError, ValueError):
+                rc = 0
+            try:
+                sr = int(getattr(c, "site_rank", 40))
+            except (TypeError, ValueError):
+                sr = 40
+            if sr == 20:  # 串号子项不单独抬档，与普通点同档比较质量/点评数
+                sr = 40
+            info_by_rid[rid] = (str(getattr(c, "city", None) or ""), sr, q, rc)
+    by_city: dict[str, list[str]] = {}
+    pos_by_rid: dict[str, int] = {}
+    unknown: list[str] = []
+    for pos, m in enumerate(musts):
+        rid = str(m.rid)
+        pos_by_rid[rid] = pos
+        city = city_by_rid.get(rid)
+        if city:
+            by_city.setdefault(city, []).append(rid)
+        else:
+            unknown.append(rid)
+    weights: dict[str, int] = {}
+    groups: list[list[str]] = list(by_city.values()) + [[rid for rid in unknown]]
+    for rids in groups:
+        if not rids:
+            continue
+
+        # 2026-12-05 用户令「user inputs → priority/tier → rate → rate number」：
+        # 城内按库内数据分（名录档+评分）降序，点评数降序，片单行序兜底——
+        # 再沿此序建严格超递增权重。于是「更高档/更受评的点」永远压过任意
+        # 数量更低档的点：不会出现「两张低优先点合力挤掉一张头档必去」。
+        #
+        # 只按名录档、质量、点评数、片单行序排序。remote 不进入此键；
+        # 串号子项已在读取 site_rank 时归一为普通档。
+        def _key(rid: str) -> tuple:
+            _city, sr, q, rc = info_by_rid.get(rid, ("", 40, 0.0, 0))
+            return (sr, -q, -rc, pos_by_rid.get(rid, 0))
+
+        ordered = sorted(rids, key=_key)
+        n = len(ordered)
+        for rank, rid in enumerate(ordered):
+            # 序首=最高优先级（权重最高）；1<< 保证严格超递增。
+            weights[rid] = 1 << (n - 1 - rank)
+    # 愿望（wishes）永不进优先梯：它们只是「若能排下更好」，不得与用户
+    # 确认的必去同权或更高（R88 八达岭顶掉慕田峪的根因）。
+    for w in getattr(request, "wishes", ()) or []:
+        weights[str(w.rid)] = 1
+    return weights
+
+
 def _coverage(bundle: "VarBundle", enriched: "EnrichedSnapshot") -> ObjectiveTier:
     request = enriched.snapshot.request
-    # R12-H10（2026-11-20 用户拍板「是你应该按照库里的数据来排。。
-    # 不是我给的」）：删点序=库内数据分（live 绑定落 quality：名录
-    # tags/来源+真值评分[名录缺评 4.8 地板]+时长档）；语料/旧快照
-    # quality 空=零漂移，importance 仍为乘子。
-    weights = {r.rid: max(1, r.importance) for r in request.musts}
-    weights.update({r.rid: 1 for r in request.wishes})
-    _q_by_rid: dict[str, int] = {}
-    for c in enriched.snapshot.candidates:
-        if c.rid and c.kind == "requested" and getattr(c, "quality", None):
-            try:
-                _q_by_rid[c.rid] = max(_q_by_rid.get(c.rid, 0), int(float(c.quality)))
-            except Exception:
-                pass
-    for rid, q in _q_by_rid.items():
-        if rid in weights:
-            weights[rid] *= max(1, q)
-    # R12-H10b：先排长城（用户算法第一步先排的远郊=锚）——锚不参与
-    # 删点序（权重抬到城内最高之上）；真排不下仍诚实弃排+披露。
-    _remote_rids = {
-        c.rid
-        for c in enriched.snapshot.candidates
-        if c.rid and (c.poi_id or c.cid) in enriched.access_by_poi
-    }
-    if _remote_rids:
-        _city_ws = [w for rid, w in weights.items() if rid not in _remote_rids]
-        if _city_ws:
-            _top = max(_city_ws)
-            for rid in _remote_rids:
-                if rid in weights:
-                    weights[rid] = max(weights[rid], _top + 1)
+    # 2026-12-05：删点序=清单位序（行序即优先级），城内超递增——高优先级必去
+    # 不再被多张低优先级点合力挤掉（清单卡「行序即优先级」的兑现）。
+    weights = must_coverage_weights(request, enriched.snapshot.candidates)
     expression = sum(
         bundle.unplaced[rid] * weights.get(rid, 1) for rid in bundle.unplaced
     )
@@ -261,10 +325,8 @@ def _preference(
     snapshot = enriched.snapshot
     model = bundle.model
     relax_tod = bool(slack and slack.relax_time_of_day)
-    relax_wx = bool(slack and slack.relax_weather)
     positive: list = []
     negative: list = []
-    weather_by_key = {(poi, day): cond for poi, day, cond in snapshot.weather}
     # R12-D 同菜系不重样（软罚，见 _same_cuisine_penalty）
     negative += _same_cuisine_penalty(bundle, enriched)
     # R29→R41：餐卡按天就近由 c09_c16._meal_near_gate 的餐馆侧硬闸承担，
@@ -380,29 +442,16 @@ def _preference(
                     model.AddBoolOr([blit.Not(), band.Not()]).OnlyEnforceIf(both.Not())
                     positive.append(MEAL_SLOT_BAND_REWARD * both)
 
+            # R91：天气只进选日层（weather_days），不进日内 preference，
+            # 更不参与正/反向选择；周末是日历偏好，不是天气状态。
             day_dt = day_date(snapshot.request.start_date, day)
-            iso = day_dt.isoformat() if day_dt is not None else None
-            condition = weather_by_key.get((cand.poi_id, iso))
-            rainy = is_rainy(condition)
             if (
                 cand.rid
                 and day_dt is not None
                 and day_dt.weekday() >= 5
-                and not (relax_tod or relax_wx)
+                and not relax_tod
             ):
                 negative.append(WEEKEND_PENALTY * lit)
-                if rainy:
-                    negative.append(RAIN_WEEKEND_EXTRA * lit)
-            if rainy and not relax_wx:
-                weather = enriched.weather.get((cand.cid, iso))
-                if weather:
-                    negative.append(int(weather["penalty"]) * lit)
-                else:
-                    # Indoor requested/fill items retain the legacy lighter
-                    # rainy-day cost instead of the outdoor 240-minute cost.
-                    negative.append(RAIN_INDOOR_PENALTY * lit)
-                if cand.rid and cand.remote:
-                    negative.append(REMOTE_RAIN_EXTRA * lit)
 
             if (cand.best_visit_time or "").lower() == "show" and not relax_tod:
                 early = model.NewBoolVar("obj_se_%s_%d" % (cand.cid, day))
@@ -652,14 +701,23 @@ def _makespan(bundle: "VarBundle", enriched: "EnrichedSnapshot") -> ObjectiveTie
     return ObjectiveTier("makespan_early_access", sum(terms), "min")
 
 
+def _geo_direction(
+    bundle: "VarBundle", enriched: "EnrichedSnapshot"
+) -> ObjectiveTier | None:
+    """R91 末级平手破除：同簇地理路径只允许正/反向时，优先正向。
+
+    上层已按覆盖/选日/偏好/车程/时刻完整评估；这一层只在全部平手时破平，
+    不改变可行性，也不重新引入天气。"""
+    if not bundle.geo_direction_terms:
+        return None
+    return ObjectiveTier("geo_direction", sum(bundle.geo_direction_terms), "min")
+
+
 def _remote_first(bundle: "VarBundle", enriched: "EnrichedSnapshot") -> ObjectiveTier:
-    """R12-H3/H6 选天与远郊优先（词法最末层=纯平手破除，不扰动覆
-    盖/质量层）：①按景点优先级选天=重要性加权天序拉引（优先级高
-    的先挑天；地理聚族同 rid 同拉=族整体选天）；②优先级一致时远郊
-    优先好天=远郊额外日拉引（雨天硬闸限可行面，拉引只在可行面内
-    生效）；③远郊优先早晨=开场软拉引（出程下限 08:30 在 C-08）；
-    ④单天只有空闲才插其它=F4b 日预算 + C-06 返程后至多一卡。
-    远郊游览卡与必去同优先级=覆盖权重/晚开分段罚已通用（记档）。
+    """末级平手破除：按重要性选天，远郊额外争取好天并拉早开场/返程。
+
+    远郊额外选天加权只影响日期，不提升覆盖淘汰优先级；独立日由 C-06、
+    早出发下限由 C-08、天气硬闸由输入层负责。
     """
     request = enriched.snapshot.request
     imp = {
@@ -680,10 +738,8 @@ def _remote_first(bundle: "VarBundle", enriched: "EnrichedSnapshot") -> Objectiv
             present = bundle.presence[(c.cid, day)]
             w = PRIORITY_DAY_WEIGHT * imp.get(c.rid, 3)
             if c.cid in remote:
-                # R12-H6b：远郊的选天主张是族级——按请求卡总数缩放，
-                # 压过任意数量同优先级城内卡的合计拉引（2026-11-20
-                # 用户拍板「优先级一致，远郊优先好天」；词法最末层，
-                # 只在覆盖/质量/行程等前层平手时生效）。
+                # 远郊簇在同优先级下优先选到合适日期；仅末级选天加权，
+                # 不改变 MUST GO 覆盖层的 PRIORITY/TIER 淘汰顺序。
                 w += REMOTE_DAY_WEIGHT * max(1, len(imp))
             terms.append(w * day * present)
             if c.cid in remote:
@@ -762,4 +818,7 @@ def build_objectives(
             _remote_first(bundle, enriched),
         ]
     )
+    _geo = _geo_direction(bundle, enriched)
+    if _geo is not None:
+        tiers.append(_geo)
     return tiers

@@ -58,7 +58,7 @@ run_hidden.vbs
 _tmp_grep*.txt
 tmp_t/
 trains_refresh.log
-uvicorn_h5*.log
+uvicorn_h5*.log*
 
 # POIS import runtime state marker (machine-local)
 .import_batch1_done.flag
@@ -234,3 +234,6 @@ tmp_probe/
 !CHINATRIP CODES/_probe_zjz_tables2.py
 !CHINATRIP CODES/_probe_zjz_wish.py
 .pytest_tmp/
+# 工具/agent 暂存（2026-12-04：不属于源码，避免污染 git status）
+.pytest_tmp_deploy/
+.workbuddy/

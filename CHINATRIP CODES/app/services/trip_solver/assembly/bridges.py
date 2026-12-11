@@ -23,7 +23,7 @@ from __future__ import annotations
 from datetime import time as _time
 from typing import TYPE_CHECKING
 
-from ...itinerary.models import VisitItem
+from ...itinerary.models import VisitItem, order_day_items
 
 if TYPE_CHECKING:  # pragma: no cover
     from ...itinerary.models import ItineraryPlan
@@ -245,12 +245,10 @@ def attach_gap_bridges(plan: "ItineraryPlan") -> "ItineraryPlan":
             )
         if added:
             day.items.extend(added)
-            day.items.sort(
-                key=lambda i: (
-                    (_mins(i.start_time) if i.start_time is not None else 24 * 60),
-                    str(i.item_id),
-                )
-            )
+            # 终态归位与出站副本同口径（order_day_items）：晨卡恒最前、
+            # 夜卡恒最后、跨午夜溢出卡（00:13 M50 实录）排到最后——此前
+            # 按 HH:MM 原样重排会把凌晨卡顶到当天第一站，并拆掉晨卡位次。
+            day.items = order_day_items(day.items)
     return plan
 
 
