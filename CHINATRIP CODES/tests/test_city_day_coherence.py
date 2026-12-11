@@ -170,6 +170,111 @@ def test_remote_must_never_moves_into_another_citys_day():
     assert day_no in (6, 7), f"远郊必去只能占自己那座城的天，实际第{day_no}天"
 
 
+def _f782_split_day(mid_item):
+    """it-f782e472 Day7 形状：南京停留末日 08:07 火车 → 上海（基准城=南京，
+    但南京段容量为 0——腿前只剩赶车时间）。"""
+    train = TransferItem(
+        item_id="t44",
+        day=7,
+        seq=2,
+        from_city="南京",
+        to_city="上海",
+        mode="train",
+        start_time=_t(8, 7),
+        end_time=_t(10, 3),
+        duration_minutes=116,
+    )
+    return DayPlan(day=7, base_city="南京", items=[train, mid_item])
+
+
+def test_untimed_departure_city_card_on_split_day_moves_to_host_day():
+    """it-f782e472 Day7（2026-12-11 用户实录）：无时刻南京卡（水墨大埝，
+    pinned+must，180 分钟）被片区相位塞进 08:07 出发火车日——基准城==卡城
+    的旧豁免让它焊在该天，随后兜底排程把它排到腿后的上海时段（12:33，
+    钉住豁免城市侧闸）。修复：基准城放行须同时满足「已排时或当天对该城
+    容量装得下」；死段无时刻卡归位到真正留得出时间的同城宿主日。
+    规则对偶：腿前属出发城（容量在此段）、腿后属到达城。"""
+    stray = _visit(
+        "v37",
+        "水墨大埝旅游区",
+        city="南京",
+        day=7,
+        dur=180,
+        xy=(118.61, 32.12),
+        pinned=True,
+        must=True,
+    )
+    plan = ItineraryPlan(
+        itinerary_id="it-f782e472",
+        cities=["北京", "南京", "上海"],
+        days=[
+            DayPlan(day=6, base_city="南京", items=[]),
+            _f782_split_day(stray),
+            DayPlan(day=8, base_city="上海", items=[]),
+        ],
+        start_date="2026-12-14",
+    )
+    assert _day_city_capacity(plan.days[1], "南京") == 0  # 死段前提
+    notes = _enforce_city_coherence(plan)
+    day_no, item = _find(plan, "水墨大埝旅游区")
+    assert day_no == 6, f"南京卡必须离开出发火车日死段，实际第{day_no}天"
+    assert item is not None and item.start_time is not None  # 兜底重排已落时刻
+    assert any("水墨大埝旅游区" in str(n) for n in notes)
+    assert _enforce_city_coherence(plan) == []  # 重放幂等：已排时不再震荡
+
+
+def test_unpinned_untimed_card_on_split_day_stays_put():
+    """反向防线（test_link_sites 先例）：未钉灰卡（pinned=False）焊在分割日
+    死段时，兜底排程的城市侧闸会拒排错侧、留未排灰卡在本城天披露——本闸
+    不挪窝（只有钉住卡豁免城市侧闸会被排错侧，才走上一条归位）。"""
+    stray = _visit(
+        "v-q",
+        "长江索道",
+        city="南京",
+        day=7,
+        dur=180,
+        xy=(118.80, 32.02),
+        pinned=False,
+        must=True,
+    )
+    plan = ItineraryPlan(
+        itinerary_id="it-f782e472-unpinned",
+        cities=["南京", "上海"],
+        days=[
+            DayPlan(day=6, base_city="南京", items=[]),
+            _f782_split_day(stray),
+        ],
+        start_date="2026-12-14",
+    )
+    assert _enforce_city_coherence(plan) == []
+    assert any(i is stray for i in plan.days[1].items)
+    assert stray.day == 7 and stray.start_time is None
+
+
+def test_untimed_home_city_card_with_capacity_stays_put():
+    """反向防线：无腿本城天、无时刻卡且当天容量装得下——本闸零改动
+    （终闸清算仍可把它的时刻排在本天，不许误挪走）。"""
+    item = _visit(
+        "v37",
+        "水墨大埝旅游区",
+        city="南京",
+        day=6,
+        dur=180,
+        xy=(118.61, 32.12),
+        pinned=True,
+        must=True,
+    )
+    plan = ItineraryPlan(
+        itinerary_id="it-f782e472-home",
+        cities=["南京"],
+        days=[DayPlan(day=6, base_city="南京", items=[item])],
+        start_date="2026-12-14",
+    )
+    assert _enforce_city_coherence(plan) == []
+    assert any(i is item for i in plan.days[0].items)
+    assert item.start_time is None  # 未被本闸重排（等终闸清算落本天）
+
+
 def test_validate_plan_flags_city_day_mismatch():
     plan = _route_plan()
     plan.days[1].items.append(_visit("v-tam", "天安门广场", city="北京", day=2, xy=BJ))

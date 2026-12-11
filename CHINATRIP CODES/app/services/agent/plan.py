@@ -9168,6 +9168,13 @@ def _reunite_tight_kin(plan: ItineraryPlan) -> None:
                 # 到达日保底 1 件在册；返程日可清空
                 if _countable_on(home) - extra_left - 1 < 1:
                     return False
+            if _day_city_capacity(host, str(m.city or "")) < (
+                m.duration_minutes or DEFAULT_VISIT_MINUTES
+            ):
+                # 分割日死段不收件（it-f782e472 Day7：归位按基准城把整族
+                # 并到出发火车日，该城当天容量 0 却照单全收）——宿主日必须
+                # 在腿的正确侧留得出这张卡的时长。
+                return False
             return not _stack_uncashable(plan, host, m)
 
         # 宿主纯度：宿主日上不属于本组件、且距全簇 >5km 的异簇可数件数
@@ -9421,6 +9428,14 @@ def _purify_cluster_days(plan: ItineraryPlan, *, relax_pins: bool = False) -> li
                     continue
                 if _countable_on(other) >= 4:
                     continue  # 4/日硬帽
+                if _day_city_capacity(other, vcity) < (
+                    v.duration_minutes or DEFAULT_VISIT_MINUTES
+                ):
+                    # 分割日死段不收件（it-f782e472 Day7：08:07 出发火车日
+                    # 基准城=南京但南京容量 0，纯度挪移按基准城放行把南京
+                    # 点塞进该天，随后兜底排到腿后的上海时段）——腿前/腿后
+                    # 两段的容量必须装得下这张卡才算宿主。
+                    continue
                 other_kin = _dominant_kin(other)
                 if other_kin is not None:
                     oxy = vxy
@@ -17232,8 +17247,28 @@ def _enforce_city_coherence(plan: ItineraryPlan) -> list[str]:
                 if not _day_city_skeleton(day):
                     continue  # 空骨架无从判断，维持放行
                 if _norm_city_key(day.base_city) == city:
-                    continue
-                if item.start_time is not None:
+                    # it-f782e472 Day7（2026-12-11）：基准城==卡城不再无条件
+                    # 放行——分割日（当天有城际腿）的基准城只是出发城时，
+                    # 留给该城的时间是发车前一段：08:07 南京→上海火车日
+                    # 南京容量为 0，钉住（pinned）的无时刻南京卡焊在该天必被
+                    # 兜底排程排到腿后的上海时段（12:33 水墨大埝实录——钉住
+                    # 豁免 solver/_city_side 城市侧闸是唯一漏口）。三条件齐
+                    # 才归位：pinned + 分割日 + 当天对该城容量不足。已排时、
+                    # 容量足够、无腿本城天（容量不足只是「未排」灰卡）一律照旧
+                    # 放行；未钉灰卡由城市侧闸自守不会被排错侧，留本天披露
+                    # （test_link_sites 先例：重庆必去灰卡留出发日不动）。
+                    if item.start_time is not None:
+                        continue
+                    if not getattr(item, "pinned", False):
+                        continue
+                    if _day_city_capacity(day, city) >= dur:
+                        continue
+                    if not any(
+                        isinstance(i, TransferItem) and not _is_incity_transfer(i)
+                        for i in day.items
+                    ):
+                        continue
+                elif item.start_time is not None:
                     continue
                 if _day_city_capacity(day, city) >= dur:
                     continue
@@ -39683,6 +39718,10 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             _fallback_sequence_times(candidate)
             candidate.assumptions.extend(_transfer_day_sweep(candidate, protect))
             _fallback_sequence_times(candidate)
+            # 城市日一致性收口（it-f782e472 Day7）：兜底排程对钉住卡豁免
+            # 城市侧闸，分割日死段（出发城上午发车）的无时刻卡会被排到腿
+            # 后异城时段——交付前按容量归位到真宿主日（本闸自带兜底重排）。
+            candidate.assumptions.extend(_enforce_city_coherence(candidate))
             # 编辑侧终闸（2026-11-03 Day4 城郊森林公园案）：普通日 None-None
             # 参访卡同样不得交付——仍排不上按 2026-11-02 拍板移除留痕。
             if _has_untimed_visits(candidate):
