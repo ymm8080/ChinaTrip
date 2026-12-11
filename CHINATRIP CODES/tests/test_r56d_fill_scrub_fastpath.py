@@ -35,7 +35,7 @@ def _morning_with_taxi():
 
 def _out_chain_card():
     c = VisitItem(
-        item_id="access-out-d3-1",
+        item_id="access-out-hotel-morning-d3",
         name="🚌 乘车前往慕田峪长城",
         day=3,
         seq=2,
@@ -48,7 +48,7 @@ def _out_chain_card():
 
 def _board():
     return VisitItem(
-        item_id="taxi-board-d3-3",
+        item_id="taxi-board-hotel-morning-d3",
         name="🚕 打车前往乘车点",
         day=3,
         seq=3,

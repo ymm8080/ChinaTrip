@@ -16,6 +16,7 @@ from __future__ import annotations
 from datetime import time
 from typing import TYPE_CHECKING, Optional
 
+from ...itinerary.hotfix_1117 import _is_landmark
 from ...itinerary.item_ids import ensure_unique_item_ids
 from ...itinerary.models import (
     DayPlan,
@@ -552,7 +553,13 @@ def _plan_capacity_removals(day: DayPlan, soft: int) -> list[VisitItem]:
     只用当前时间轴做低优先级前缀模拟：非保护观光卡按 site_rank 从低到
     高试删，直到模拟收口后末日不超 soft。返回的集合一次删除；调用方
     之后只做一次既有顺延/重排。钉住、场次锚、created/curated、餐酒、
-    酒店和交通不进池；必去最后才进池，且被删必报。"""
+    酒店和交通不进池；必去最后才进池，且被删必报。
+
+    名录本体（site_rank ≤ 10 的真实观光件，兵马俑/故宫/颐和园级）永
+    不进池——「再怎么删也不会删它」（2026-11-22 用户令，判据唯一真值
+    源 itinerary.hotfix_1117._is_landmark）。溢出由不可挪卡造成时宁可
+    返回空集交校验器诚实点名，也不拿本体当容量弃子（it-21181bbed06d
+    西安盘丢兵马俑的形态）。"""
     timed = [
         i
         for i in day.items
@@ -571,6 +578,7 @@ def _plan_capacity_removals(day: DayPlan, soft: int) -> list[VisitItem]:
             or item.curated
             or getattr(item, "fixed_sessions", None)
             or (item.category or "") in ("food", "hotel", "transport", "transfer")
+            or _is_landmark(item)  # 名录本体：容量让位永不动（兵马俑/故宫级）
         )
 
     pool = [i for i in timed if not protected(i) and int(i.duration_minutes or 0) > 0]
@@ -611,7 +619,10 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
     * 用户手钉/场次锚不挪（铁律 19）——挪不动就整日回滚，把违规留给
       校验器诚实点名（不制造更差的时刻表）。
     * 日终：可选卡（非必去/非钉/非餐酒/无场次）顶过日终软线让位留痕；
-      必去/餐/酒店可顺延到硬顶，再超=整日回滚。观光卡之软/硬线同源 sightseeing_day_end_cap（21:00 日终）：顺延不得把观光卡推过 21:00，否则「必去整日回滚 / 可选让位」闭环——不交付 21:00 之后的假行程；演出（cap=None）走原有口径。
+      必去/餐/酒店可顺延到硬顶，再超=整日回滚。观光卡之软/硬线同源
+      sightseeing_day_end_cap（21:00 日终）：顺延不得把观光卡推过 21:00，
+      否则「必去整日回滚 / 可选让位」闭环——不交付 21:00 之后的假行程；
+      演出（cap=None）走原有口径。
     * 改动后夜卡按「末件尾+30」重贴（_clamp_chain_gaps 同口径）。
     幂等：间隔已合法即零动作。"""
     from ...itinerary.rules import (
@@ -759,6 +770,7 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                         getattr(cur, "must", False)
                         or cur.pinned
                         or getattr(cur, "fixed_sessions", None)
+                        or _is_landmark(cur)  # 名录本体：不删，整日回滚交校验点名
                     ):
                         aborted = True
                         break
@@ -785,6 +797,7 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                     not getattr(cur, "must", False)
                     and not cur.pinned
                     and not getattr(cur, "fixed_sessions", None)
+                    and not _is_landmark(cur)  # 名录本体不当可选卡让位
                     and cat not in ("food", "hotel")
                 ):
                     day.items.remove(cur)
@@ -843,6 +856,11 @@ def enforce_travel_gaps(plan: ItineraryPlan) -> list[str]:
                 f"Day {day.day}: {len(dropped)} card(s) trimmed to keep travel legs",
             )
         )
+    # 容量撤下/日终让位直删站点卡后，级联清掉挂在被删宿主上的接驳渲染卡
+    # （R93 同口径终闸：幂等、O(n)，跨天孤儿一并收口）。
+    from ...itinerary.pipeline import drop_orphan_render_cards
+
+    drop_orphan_render_cards(plan)
     return notes
 
 
@@ -1055,6 +1073,13 @@ def materialize_plan(
                 # R6: 打分器/审计的大点豁免与免检口径需要与模型同源——
                 # tier 与 best_visit_time 必须随卡（此前只给了 unplaced 行）
                 tier=getattr(cand, "tier", None),
+                # R95（2026-12-11 it-21181bbed06d 西安盘丢兵马俑）：名录秩必须
+                # 随卡。引擎候选本就带 site_rank（live._row_site_rank /
+                # wish_seed.catalog_rank 同口径），但物化此前只透传 tier——卡
+                # 上 site_rank 恒 None，容量让位把 UNESCO 本体当「无秩=最不
+                # 重要」先删，`_is_landmark` 也永远判不出本体。legacy 通道早
+                # 已透传（plan._site_rank），这里是引擎通道的唯一缺口。
+                site_rank=getattr(cand, "site_rank", None),
                 best_visit_time=getattr(cand, "best_visit_time", None),
             )
             # R13o④（R13n 审计「切换后失效了」）：预约提示/购票链接随卡

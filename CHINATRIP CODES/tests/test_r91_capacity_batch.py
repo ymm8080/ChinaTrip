@@ -9,6 +9,15 @@ from app.services.itinerary.models import DayPlan, ItineraryPlan, VisitItem
 from app.services.trip_solver.assembly.materialize import (
     _plan_capacity_removals,
     enforce_travel_gaps,
+    materialize_plan,
+)
+from app.services.trip_solver.types import (
+    CandidateItem,
+    FactSnapshot,
+    RequestedItem,
+    Solution,
+    SolutionItem,
+    TripRequest,
 )
 
 
@@ -18,21 +27,24 @@ def _site(
     *,
     start: time,
     end: time,
-    rank: int,
+    rank: int | None,
     must: bool = False,
+    cat: str = "park",
+    pinned: bool = False,
 ) -> VisitItem:
     return VisitItem(
         item_id=item_id,
         name=name,
         city="北京",
         day=1,
-        category="park",
+        category=cat,
         start_time=start,
         end_time=end,
         duration_minutes=(end.hour * 60 + end.minute)
         - (start.hour * 60 + start.minute),
         site_rank=rank,
         must=must,
+        pinned=pinned,
     )
 
 
@@ -80,3 +92,99 @@ def test_must_removed_by_capacity_is_user_visible():
     assert "必去丙" in plan.unarranged_musts
     assert any(u.name == "必去丙" and u.reason == "capacity" for u in plan.unplaced)
     assert any("容量超出" in n and "必去丙" in n for n in notes)
+
+
+def test_capacity_removal_spares_the_landmark_even_when_overflow_is_unfixable():
+    """名录本体（site_rank 0，兵马俑）永不作容量牺牲品。
+
+    it-21181bbed06d 西安盘：溢出由钉死的晚场卡造成，删兵马俑根本救不回
+    末日，却把整盘唯一未保护的观光件（本体）当容量弃子删掉。本体不进池，
+    无合法牺牲品就返回空集，让下游按原口径诚实披露。
+    """
+    bing = _site(
+        "v-bing", "秦始皇帝陵博物院", start=time(9, 0), end=time(13, 0), rank=0
+    )
+    lunch = _site(
+        "food-lunch", "午餐", start=time(13, 0), end=time(14, 0), rank=None, cat="food"
+    )
+    dinner = _site(
+        "food-dinner", "晚餐", start=time(19, 0), end=time(20, 0), rank=None, cat="food"
+    )
+    # 钉住的晚场卡不可挪，溢出 30 分钟与兵马俑无关
+    late = _site(
+        "v-pinned", "夜游", start=time(20, 0), end=time(22, 0), rank=40, pinned=True
+    )
+    day = _plan([bing, lunch, dinner, late]).days[0]
+
+    victims = _plan_capacity_removals(day, 21 * 60 + 30)
+
+    assert "v-bing" not in [v.item_id for v in victims]
+    assert victims == []
+
+
+def test_capacity_removal_drops_the_must_before_the_landmark():
+    """名录本体压过必去：溢出时删必去、留兵马俑（不能「谁先到谁先删」）。"""
+    bing = _site(
+        "v-bing", "秦始皇帝陵博物院", start=time(14, 0), end=time(18, 0), rank=0
+    )
+    must = _site(
+        "v-must", "必去景点", start=time(18, 0), end=time(22, 0), rank=40, must=True
+    )
+    day = _plan([bing, must]).days[0]
+
+    victims = _plan_capacity_removals(day, 21 * 60 + 30)
+
+    assert [v.item_id for v in victims] == ["v-must"]
+    assert "v-bing" not in [v.item_id for v in victims]
+
+    plan = _plan([bing, must])
+    enforce_travel_gaps(plan)
+    names = [i.name for dd in plan.days for i in dd.items]
+    assert "秦始皇帝陵博物院" in names
+    assert "必去景点" not in names
+    assert any(u.name == "必去景点" and u.reason == "capacity" for u in plan.unplaced)
+
+
+def test_materialize_carries_site_rank_so_the_landmark_is_recognised():
+    """引擎物化的卡必须带名录秩——否则本体保护对真实计划全盲。
+
+    it-21181bbed06d 的根因：候选（live._row_site_rank）有 site_rank=0，
+    materialize_plan 只搬 tier，卡上 site_rank 恒 None → 容量排序按「无秩
+    50」先删兵马俑，_is_landmark 也判 False。本用例锁死「候选秩随卡」。
+    """
+    cand = CandidateItem(
+        cid="c-bing",
+        name="秦始皇帝陵博物院",
+        poi_id="p-bing",
+        kind="requested",
+        rid="r-bing",
+        category="sight",
+        site_rank=0,
+        suggested_duration_min=240,
+        city="西安",
+    )
+    snapshot = FactSnapshot(
+        schema_version=2,
+        request=TripRequest(
+            days=1,
+            cities=("西安",),
+            start_date="2026-12-14",
+            musts=(
+                RequestedItem(rid="r-bing", name="秦始皇帝陵博物院", poi_id="p-bing"),
+            ),
+        ),
+        candidates=(cand,),
+    )
+    solution = Solution(
+        status="OPTIMAL",
+        items=[SolutionItem(cid="c-bing", day=1, start_min=9 * 60, end_min=13 * 60)],
+    )
+
+    plan = materialize_plan(solution, snapshot)
+
+    card = next(
+        i for d in plan.days for i in d.items if getattr(i, "poi_id", None) == "p-bing"
+    )
+    assert isinstance(card, VisitItem)
+    assert card.tier is None
+    assert card.site_rank == 0

@@ -5669,6 +5669,18 @@ def _user_order_locked(session: PlanSession) -> bool:
     return bool(getattr(session, "order_locked", False))
 
 
+def _sweep_orphan_render_cards(plan: ItineraryPlan) -> int:
+    """evict 全族收口：站点卡被移出后级联清孤儿接驳渲染卡。
+
+    R93 同一终闸（pipeline.drop_orphan_render_cards）：宿主站点已不在盘面
+    或接驳卡跨天漂移时，access-out-/access-return-/taxi-board- 卡整卡移除。
+    幂等、O(n)，可安全在每次 evict 出口调用；只清渲染件不动真站点。
+    """
+    from app.services.itinerary.pipeline import drop_orphan_render_cards
+
+    return drop_orphan_render_cards(plan)
+
+
 def _apply_geo_invariants(
     plan: ItineraryPlan, *, relax_pins: bool = False
 ) -> list[str]:
@@ -9607,6 +9619,7 @@ def _evict_wedge_strays(plan: ItineraryPlan) -> list[str]:
                     "another day",
                 )
             )
+    _sweep_orphan_render_cards(plan)
     return dropped
 
 
@@ -14835,6 +14848,7 @@ def _evict_evening_gate_breachers(plan: ItineraryPlan) -> list[str]:
             "「%s」%s 后停止入场（白天入场闸），必去留在行程内待白天时段重排"
             % (it.name, cap_txt)
         )
+    _sweep_orphan_render_cards(plan)
     return notes
 
 
@@ -14918,6 +14932,7 @@ def _evict_past_midnight_sights(plan: ItineraryPlan) -> list[str]:
             "「%s」被排到了深夜/越午夜（当天窗口装不下），必去留在行程内"
             "待白天时段重排" % it.name
         )
+    _sweep_orphan_render_cards(plan)
     return notes
 
 
@@ -14937,7 +14952,10 @@ def _evict_past_day_end_sights(plan: ItineraryPlan) -> list[str]:
     """
     from app.services.itinerary.solver import enforce_sightseeing_day_end
 
-    return enforce_sightseeing_day_end(plan)
+    notes = enforce_sightseeing_day_end(plan)
+    # 日终闸移出的站点卡同样级联清孤儿接驳卡（R93 同口径终闸）。
+    _sweep_orphan_render_cards(plan)
+    return notes
 
 
 def _lunch_before_destination_visit(plan: ItineraryPlan) -> list[str]:
@@ -18393,6 +18411,7 @@ def _evict_third_cluster_extras(plan: ItineraryPlan) -> list[str]:
                     f"Day {day.day}: {item.name} is far off-cluster and was removed",
                 )
             )
+    _sweep_orphan_render_cards(plan)
     return notes
 
 
