@@ -13580,11 +13580,11 @@ def _clamp_chain_gaps(plan: ItineraryPlan) -> list[str]:
             cur = timed[idx]
             # 前一件就是本件的去程班车卡（access-out-<本件id>）：车程已含在
             # 卡窗内（到站时刻=班车卡尾），接驳链按 0 算——再叠头部链
-            #（打车+候车+车上≈197 分钟）= 双算车程，能把远郊点推 ~3 小时
-            #（2026-12-14 慕田峪回座案：到站 11:08 被钳到 14:25）。
-            _own_shuttle = str(
-                getattr(timed[idx - 1], "item_id", "") or ""
-            ) == ("access-out-" + str(getattr(cur, "item_id", "") or ""))
+            # （打车+候车+车上≈197 分钟）= 双算车程，能把远郊点推 ~3 小时
+            # （2026-12-14 慕田峪回座案：到站 11:08 被钳到 14:25）。
+            _own_shuttle = str(getattr(timed[idx - 1], "item_id", "") or "") == (
+                "access-out-" + str(getattr(cur, "item_id", "") or "")
+            )
             prev_located = None
             for back in range(idx - 1, -1, -1):
                 cand = timed[back]

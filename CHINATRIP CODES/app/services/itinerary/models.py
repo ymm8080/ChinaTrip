@@ -47,7 +47,8 @@ def canonical_city(name: object) -> str:
 
 
 def _ensure_mode(mode: object) -> str:
-    """Ensure mode is a lowercase stripped string; safely handle TransferItem objects or any non-string."""
+    """Ensure mode is a lowercase stripped string; safely handle
+    TransferItem objects or any non-string."""
     if isinstance(mode, str):
         return mode.strip().lower()
     # Fallback: try to extract a .mode attribute if it's an object (e.g., TransferItem),
