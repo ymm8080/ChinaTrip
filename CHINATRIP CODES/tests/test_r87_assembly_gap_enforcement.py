@@ -541,7 +541,7 @@ def test_assembly_and_edit_chain_and_leg_numbers_wired():
     from app.services.trip_solver import leg_numbers, live
     from app.services.trip_solver.assembly import materialize
 
-    assert "enforce_travel_gaps(plan)" in inspect.getsource(materialize.assemble)
+    assert "enforce_travel_gaps(plan" in inspect.getsource(materialize.assemble)
     edit_src = inspect.getsource(live.edit_session_via_trip_solver)
     assert edit_src.count("push_after_intercity(") == 2
     assert edit_src.count("enforce_travel_gaps(") == 2
@@ -550,4 +550,5 @@ def test_assembly_and_edit_chain_and_leg_numbers_wired():
     )
     get_src = inspect.getsource(api_plan.get_plan_session)
     assert "reseat_cards_inside_transfer_window(session.plan)" in get_src
-    assert "enforce_travel_gaps(session.plan)" in get_src
+    assert "enforce_travel_gaps(" in get_src
+    assert "manual_priority_names(session)" in get_src
