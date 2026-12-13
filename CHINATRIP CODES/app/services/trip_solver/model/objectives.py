@@ -665,6 +665,20 @@ def _preference(
     return ObjectiveTier("preference", expression, "max")
 
 
+def _priority_order(bundle: "VarBundle", enriched: "EnrichedSnapshot"):
+    """R98（2026-12-13 it-ecb072686a07）：日内顺序服从优先级——最高优
+    先在前（晨间单点槽）、开放街区/夜属性殿后。表达式与键口径在
+    priority_order.py（复用 C-03 order 字面量，零新变量）；无项时
+    返回 None（零漂移）。插入点=preference 之后、travel 之前：偏好
+    层值先锁死，本层只在同值空间里消除可消除的逆序，车程其次。"""
+    from .priority_order import build_violation_terms
+
+    terms, _bound = build_violation_terms(bundle, enriched.snapshot)
+    if not terms:
+        return None
+    return ObjectiveTier("priority_order", sum(terms), "min")
+
+
 def _travel(bundle: "VarBundle", enriched: "EnrichedSnapshot") -> ObjectiveTier:
     return ObjectiveTier("travel", sum(bundle.travel_terms), "min")
 
@@ -811,6 +825,9 @@ def build_objectives(
     if _dh is not None:
         tiers.append(_dh)
     tiers.append(_preference(bundle, enriched, slack))
+    _prio = _priority_order(bundle, enriched)
+    if _prio is not None:
+        tiers.append(_prio)
     tiers.extend(
         [
             _travel(bundle, enriched),

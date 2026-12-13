@@ -46,6 +46,18 @@ LADDER_TIER_DETERMINISTIC_BUDGET = 0.1
 #: 微调」，incumbent 完整热启动下第一组可行解几乎立刻可得。
 MEAL_POLISH_DETERMINISTIC_BUDGET = 0.35
 
+#: R98（2026-12-13 it-ecb072686a07）：层级截断时优先序打磨的确定性预算。
+#: 分日钉死后搜索面只剩日内时刻与时长微调，incumbent 本身即可行点；
+#: 墙钟下限保证大模型 presolve 有始有终（det 帽仍是真正的闸）。
+PRIORITY_POLISH_DETERMINISTIC_BUDGET = 0.35
+PRIORITY_POLISH_WALL_FLOOR_S = 2.0
+#: 打磨目标 ``K × 逆序数 − preference`` 的词典序系数：K 须压过冻结子
+#: 空间内 preference 的全部可变幅（在场集钉死后只剩时段带/时长偏离/
+#: 餐槽带，实测量级 <2e5），取 1e6 留足余量（系数上界 ~1e11，cp-sat
+#: int64 安全）。逆序为主目标、preference 只作同逆序面内的价格化
+#: 平手破除（时长偏离罚在其中——缩时腾位要付偏离价）。
+PRIORITY_POLISH_VIOL_WEIGHT = 1_000_000
+
 
 def _polish_meal_bindings(bundle, enriched, pref_tier, base_solver, floor, *, wall_s):
     """R41：分日锁死后的**餐绑定打磨**（小求解，与 preference 大层解耦）。
@@ -117,6 +129,126 @@ def _polish_meal_bindings(bundle, enriched, pref_tier, base_solver, floor, *, wa
         if (maximize and value < floor) or (not maximize and value > floor):
             return None  # 不如 incumbent：不采纳（调用方保留原解）
     return solver, solver.StatusName(status)
+
+
+def _polish_priority_order(bundle, enriched, pref_tier, incumbent_solver, *, wall_s):
+    """R98：层级截断（priority_order 层从未跑到）时的**冻结分日打磨**。
+
+    动机（2026-12-13 it-ecb072686a07 实盘）：55k 变量大行程的覆盖层
+    吃满预算后 weather_days 在 0.05s 地板 UNKNOWN、词典序循环断裂，
+    preference 之后的日内顺序层全部没跑——交付顺序是覆盖搜索随手
+    捡到的 incumbent 形状（潘家园先于天坛、永兴坊先于兵马俑）。
+
+    手法与 _polish_meal_bindings 同源、同样只用 assumptions（收工
+    ClearAssumptions + ClearHints 还原，不往模型里加约束）：
+
+    - **全分日钉死**（含餐/填充）：必去覆盖集与 incumbent 逐字不变，
+      覆盖绝不退化；unplaced 位由 presence 硬链决定，自然不变；
+    - **演出钉时刻**：在场 show 卡的 start 钉到 incumbent 场次
+      （pin 字面量 + assumption），班次不被打磨挪走；
+    - 时长在 tier 内浮动但**不缩短**（dur ≥ incumbent 时长，pin 字面
+      量 + assumption）：为腾挪顺序砍掉游览时长是用户可见的质量
+      损失；增长回典型值仍允许（preference 的偏离罚会为其定价）；
+    - 目标 = ``K × 逆序数 − preference``（K 见常量注）：截断时
+      preference 层从未跑过、incumbent 的 preference 值远非冻结子
+      空间最优——若按主梯词典序（preference 在前）打磨，自由都会
+      花在补 preference 上、逆序不动（it-ecb072686a07 实测两形态
+      皆然）。本层修复对象是顺序，故逆序为主、preference 为同值
+      面内的价格化平手破除；K > preference 可变幅 ⇒ 逆序只要改善
+      ≥1，preference 必不劣于 incumbent（incumbent 本身可行）。
+
+    采纳前复验：逆序数严格小于 incumbent、preference 不劣、逐槽在场
+    与 incumbent 一致；incumbent 逆序数已为 0 时直接跳过（零成本）。
+    任一失败/超时返回 None，调用方保留原 incumbent（行为与旧版一致）。
+    返回 (solver, status_name, 逆序数) 或 None。
+    """
+    from .priority_order import build_violation_terms, evaluate_linear
+
+    if incumbent_solver is None or wall_s <= 0.02:
+        return None
+    snapshot = enriched.snapshot
+    terms, _bound = build_violation_terms(bundle, snapshot)
+    if not terms:
+        return None
+    viol_expr = sum(terms)
+    inc_viol = evaluate_linear(incumbent_solver, viol_expr)
+    if inc_viol <= 0:
+        return None  # 已合法：零成本跳过
+    model = bundle.model
+    # 钉全分日：与 incumbent 逐槽一致 → 覆盖集不变。
+    for cid, day in bundle.cid_day_list:
+        lit = bundle.presence[(cid, day)]
+        model.AddAssumptions([lit if incumbent_solver.Value(lit) else lit.Not()])
+    # 在场演出钉场次时刻（pin 字面量 + assumption，可还原）。
+    by_cid = {c.cid: c for c in snapshot.candidates}
+    for cid, day in bundle.cid_day_list:
+        if (by_cid[cid].best_visit_time or "").lower() != "show":
+            continue
+        if not incumbent_solver.Value(bundle.presence[(cid, day)]):
+            continue
+        pin = model.NewBoolVar("prio_showpin_%s_%d" % (cid, day))
+        start_val = incumbent_solver.Value(bundle.start[(cid, day)])
+        model.Add(bundle.start[(cid, day)] == start_val).OnlyEnforceIf(pin)
+        model.AddAssumptions([pin])
+    # 时长下限 = incumbent 时长（不缩短；增长至 tier 上界允许）：
+    # pin 字面量 + assumption，同上可还原。在场候选的 dur 才有意义，
+    # 缺席者不受限（其 dur 变量不进任何交付）。
+    for cid, var in bundle.dur.items():
+        if not any(
+            incumbent_solver.Value(bundle.presence[(cid, d)]) for d in bundle.days
+        ):
+            continue
+        pin = model.NewBoolVar("prio_durpin_%s" % cid)
+        model.Add(var >= incumbent_solver.Value(var)).OnlyEnforceIf(pin)
+        model.AddAssumptions([pin])
+    # 完整热启动 = incumbent（钉死子空间内它仍然可行）。
+    model.ClearHints()
+    for cid, day in bundle.cid_day_list:
+        model.AddHint(
+            bundle.presence[(cid, day)],
+            incumbent_solver.Value(bundle.presence[(cid, day)]),
+        )
+        model.AddHint(
+            bundle.start[(cid, day)], incumbent_solver.Value(bundle.start[(cid, day)])
+        )
+    for cid, var in bundle.dur.items():
+        model.AddHint(var, incumbent_solver.Value(var))
+    for lit in bundle.meal_bound.values():
+        model.AddHint(lit, incumbent_solver.Value(lit))
+    if pref_tier is not None:
+        model.Minimize(PRIORITY_POLISH_VIOL_WEIGHT * viol_expr - pref_tier.expression)
+    else:
+        model.Minimize(viol_expr)
+    solver = cp_model.CpSolver()
+    solver.parameters.num_workers = 1
+    solver.parameters.random_seed = SOLVER_SEED
+    solver.parameters.max_time_in_seconds = wall_s
+    solver.parameters.max_deterministic_time = PRIORITY_POLISH_DETERMINISTIC_BUDGET
+    status = solver.Solve(model)
+    model.ClearAssumptions()
+    model.ClearHints()
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return None
+    pol_viol = evaluate_linear(solver, viol_expr)
+    if pol_viol >= inc_viol:
+        return None  # 没改善：不采纳
+    if pref_tier is not None and evaluate_linear(
+        solver, pref_tier.expression
+    ) < evaluate_linear(incumbent_solver, pref_tier.expression):
+        return None  # preference 退化：不采纳
+    for cid, day in bundle.cid_day_list:
+        if solver.Value(bundle.presence[(cid, day)]) != incumbent_solver.Value(
+            bundle.presence[(cid, day)]
+        ):
+            return None  # 在场集漂移（理论不可达，assumption 已钉死）
+    for cid, var in bundle.dur.items():
+        if not any(
+            incumbent_solver.Value(bundle.presence[(cid, d)]) for d in bundle.days
+        ):
+            continue  # 缺席者 dur 无交付语义
+        if solver.Value(var) < incumbent_solver.Value(var):
+            return None  # 时长缩短（理论不可达，dur-floor 已钉死）
+    return solver, solver.StatusName(status), pol_viol
 
 
 def _seed_greedy_fill_hints(bundle, enriched, prev_solver) -> None:
@@ -438,6 +570,34 @@ def solve(
         ):
             # R91：日期层（coverage/weather/day_hint）已收口；cluster 日期冻结。
             _freeze_cluster_dates(bundle, enriched, solver)
+
+    # R98：priority_order 层没跑到（截断断裂）时，冻结分日打磨日内顺序
+    # ——只在该层缺席时触发；层跑到过则其词典序结果原样保留。打磨以
+    # incumbent 为可行点热启动，在场集/覆盖不变，只消除硬约束允许
+    # 消除的逆序（晨间单点槽归最高优先级、开放街区殿后）。
+    if solver is not None and "priority_order" not in objective_values:
+        _pref_tier = next((t for t in tiers if t.name == "preference"), None)
+        _left = (
+            max(0.0, budget_s - (time.perf_counter() - started))
+            if budget_s > 0
+            else 0.0
+        )
+        _polished = _polish_priority_order(
+            bundle,
+            enriched,
+            _pref_tier,
+            solver,
+            wall_s=max(_left, PRIORITY_POLISH_WALL_FLOOR_S),
+        )
+        if _polished is not None:
+            _p_solver, _ps, _p_viol = _polished
+            if _p_solver.WallTime() >= max(_left, PRIORITY_POLISH_WALL_FLOOR_S) - 0.1:
+                wall_capped = True
+            solver = _p_solver
+            objective_values["priority_order"] = int(_p_viol)
+            # 打磨只在冻结分日子空间里证优/达优，不能冒称整层最优
+            # （与 R41 餐打磨同口径）。
+            fully_optimized = False
 
     wall_ms = int((time.perf_counter() - started) * 1000)
     if solver is None:
