@@ -290,3 +290,165 @@ def test_geo_sequence_respects_user_order_lock():
     assert not _user_order_locked(
         SimpleNamespace(order_locked=False, sequence_choice=None)
     )
+
+
+# --- 2026-12-13 it-f27133c838ff Day8 上海案：软时段锚不再当段界 ----
+
+
+def _sh_day8_plan() -> ItineraryPlan:
+    """上海 Day8 实录点位（it-f27133c838ff）：博物馆（人民广场西岸）→
+    科技馆（浦东）→ 外滩（西岸，evening）→ 黄浦江游览（东方明珠码头，
+    夜游信号）旧序跨江折返三度；整段地理最优合法序为
+    博物馆→科技馆→游船→外滩（只多换一对晚锚的相对序）。"""
+
+    def _hotel(item_id: str, name: str, s: time, e: time) -> VisitItem:
+        return VisitItem(
+            item_id=item_id,
+            name=name,
+            city="上海",
+            day=8,
+            category="hotel",
+            duration_minutes=30,
+            start_time=s,
+            end_time=e,
+            anchor_location=GeoPoint(lon=121.4737, lat=31.2304),
+            soft_pin=True,
+        )
+
+    def _sight(
+        item_id: str,
+        name: str,
+        lon: float,
+        lat: float,
+        dur: int,
+        s: time,
+        e: time,
+        *,
+        bvt: str | None = None,
+        hours: str | None = None,
+    ) -> VisitItem:
+        return VisitItem(
+            item_id=item_id,
+            name=name,
+            poi_id=f"poi-{item_id}",
+            city="上海",
+            day=8,
+            category="attraction",
+            duration_minutes=dur,
+            must=True,
+            best_visit_time=bvt,
+            opening_hours=hours,
+            start_time=s,
+            end_time=e,
+            location=GeoPoint(lon=lon, lat=lat),
+        )
+
+    items: list[object] = [
+        _hotel("hotel-morning-d8", "从酒店出发", time(8, 30), time(9, 0)),
+        _sight(
+            "v-museum",
+            "上海博物馆",
+            121.4756,
+            31.2283,
+            180,
+            time(9, 30),
+            time(12, 30),
+            bvt="any",
+            hours="09:00-17:00",
+        ),
+        _sight(
+            "v-scitech",
+            "上海科技馆",
+            121.5414,
+            31.2181,
+            256,
+            time(13, 0),
+            time(17, 16),
+            bvt="any",
+            hours="09:00-17:00",
+        ),
+        _sight(
+            "v-bund",
+            "外滩",
+            121.4903,
+            31.2398,
+            60,
+            time(17, 46),
+            time(18, 46),
+            bvt="evening",
+            hours="周一至周日 00:00-24:00",
+        ),
+        _sight(
+            "v-cruise",
+            "黄浦江游览（东方明珠码头）",
+            121.5080,
+            31.2443,
+            74,
+            time(19, 16),
+            time(20, 30),
+            bvt="evening",
+        ),
+        _hotel("hotel-night-d8", "回酒店", time(21, 0), time(21, 30)),
+    ]
+    return ItineraryPlan(
+        itinerary_id="it-f27133c838ff",
+        cities=["上海"],
+        days=[DayPlan(day=8, base_city="上海", items=items)],
+    )
+
+
+def test_geo_sequence_softanchors_join_pool_day8():
+    """软锚（外滩 evening / 黄浦江游览夜游信号）进池整段重排：只换晚锚
+    相对序省一次跨江；两晚锚落时仍 ≥17:00 且仍在科技馆闭馆窗内之前。"""
+    plan = _sh_day8_plan()
+    _geo_sequence_plan(plan)
+    sights = [
+        i.name
+        for i in plan.days[0].items
+        if isinstance(i, VisitItem) and str(i.category or "") not in ("food", "hotel")
+    ]
+    assert sights == [
+        "上海博物馆",
+        "上海科技馆",
+        "黄浦江游览（东方明珠码头）",
+        "外滩",
+    ], f"Day8 应整段地理重排为 博物馆→科技馆→游船→外滩，实际 {sights}"
+    starts = {
+        i.name: i.start_time for i in plan.days[0].items if isinstance(i, VisitItem)
+    }
+    # 夜窗守住：游船/外滩开场不早于 evening 窗下限 17:00
+    assert starts["外滩"] >= time(17, 0)
+    assert starts["黄浦江游览（东方明珠码头）"] >= time(17, 0)
+    # 科技馆整段仍在 09:00-17:00 营业窗内（开场 ≤ 入场闸，收口 ≤ 闭馆）
+    sci = next(
+        i
+        for i in plan.days[0].items
+        if isinstance(i, VisitItem) and i.name == "上海科技馆"
+    )
+    assert sci.end_time <= time(17, 0)
+    # 全日时刻单调不重叠
+    mins = [
+        i.start_time.hour * 60 + i.start_time.minute
+        for i in plan.days[0].items
+        if isinstance(i, VisitItem) and i.start_time is not None
+    ]
+    assert mins == sorted(mins)
+
+
+def test_geo_sequence_softanchor_pool_idempotent():
+    """整段重排后重跑零改动（已是地理最优序不再翻转）。"""
+    plan = _sh_day8_plan()
+    _geo_sequence_plan(plan)
+    first = [
+        (i.item_id, str(i.start_time) if i.start_time else None)
+        for i in plan.days[0].items
+        if isinstance(i, VisitItem)
+    ]
+    notes = _geo_sequence_plan(plan)
+    second = [
+        (i.item_id, str(i.start_time) if i.start_time else None)
+        for i in plan.days[0].items
+        if isinstance(i, VisitItem)
+    ]
+    assert first == second
+    assert notes == []

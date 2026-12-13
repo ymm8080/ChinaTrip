@@ -5580,31 +5580,176 @@ def _geo_best_sequence(
     return seq
 
 
+#: 软时段锚 best_visit_time（窄窗 sunrise 保持硬墙不进池，见
+#: _is_geo_soft_anchor）。
+_GEO_SOFT_ANCHOR_BVT = ("evening", "sunset")
+#: 整段重排采纳门槛（公里成本，含跨江罚）：省不出这点路不折腾盘面。
+_GEO_IMPROVE_MIN_KM = 2.0
+
+
+def _is_geo_soft_anchor(v: object) -> bool:
+    """仅因时段锚被挡在地理重排外的观光件（2026-12-13 上海 D8 案）：
+    evening/sunset 时段标或夜游信号（is_night_cruise_item）、无场次、
+    未被用户钉——可进整段地理池换位，但落时必须仍守时段窗（模拟器
+    把 _best_visit_window 当硬界）。与 _is_geo_movable 在时段锚一项上
+    互补：movable 恒 False 于此者，soft 恒 True。"""
+    if not isinstance(v, VisitItem):
+        return False
+    if str(v.category or "") in ("food", "hotel", "entertainment"):
+        return False
+    if _is_show_item(v) or _is_show_banquet_item(v):
+        return False
+    if v.fixed_sessions:
+        return False
+    if v.pinned or v.soft_pin:
+        return False
+    if _geo_item_loc(v) is None:
+        return False
+    bvt = str(v.best_visit_time or "").strip().lower()
+    return bvt in _GEO_SOFT_ANCHOR_BVT or is_night_cruise_item(v)
+
+
+def _geo_simulate_segment(
+    seq: list[VisitItem], start_wall: object, end_wall: object
+) -> list[tuple[VisitItem, int, int]] | None:
+    """整段候选序的落时模拟（solver 口径镜像，2026-12-13）：腿分钟走
+    taxi_leg_min(_geo_leg_km)（跨江罚同成本口径）；软锚件守
+    _best_visit_window [起,止] 硬界；营业窗整段须装下
+    (_fits_hours_window，含午休分段)；开场闸 generic_entry_cap
+    (None=豁免，含夜属性/夜游)；尾件结束 ≤ 次墙开场-腿（无次墙按
+    兜底日终 21:30）。任一环不可行返回 None——宁可不重排，不造新违例。"""
+    cursor = DAY_START_MINUTES
+    prev_loc: GeoPoint | None = None
+    prev_city = ""
+    if start_wall is not None:
+        prev_loc = _geo_item_loc(start_wall)
+        prev_city = str(getattr(start_wall, "city", None) or "")
+        wall_end = _item_end_minutes(start_wall)  # type: ignore[arg-type]
+        if wall_end is not None:
+            cursor = max(cursor, wall_end)
+    out: list[tuple[VisitItem, int, int]] = []
+    for v in seq:
+        loc = _geo_item_loc(v)
+        leg = (
+            taxi_leg_min(_geo_leg_km(prev_loc, loc, prev_city))
+            if prev_loc is not None
+            else 0
+        )
+        t = cursor + leg
+        win = _best_visit_window(v) if _is_geo_soft_anchor(v) else None
+        if win is not None:
+            t = max(t, win[0])
+        hours = _hours_from_visit(v)
+        if hours is not None and hours.opens is not None:
+            t = max(t, _minutes_of(hours.opens) or 0)
+        dur = int(v.duration_minutes or DEFAULT_VISIT_MINUTES)
+        cap = generic_entry_cap(v, hours)
+        if cap is not None and t > cap:
+            return None
+        if win is not None and t + dur > win[1]:
+            return None
+        if not _fits_hours_window(hours, t, dur):
+            return None
+        out.append((v, t, t + dur))
+        cursor = t + dur
+        prev_loc = loc
+        prev_city = str(getattr(v, "city", None) or "")
+    bound = 21 * 60 + 30
+    if end_wall is not None:
+        wall_start = _minutes_of(getattr(end_wall, "start_time", None))
+        if wall_start is not None:
+            bound = wall_start
+            wall_loc = _geo_item_loc(end_wall)
+            if wall_loc is not None and out:
+                last_loc = _geo_item_loc(out[-1][0])
+                last_city = str(getattr(out[-1][0], "city", None) or "")
+                bound -= taxi_leg_min(_geo_leg_km(last_loc, wall_loc, last_city))
+    bound = min(bound, 21 * 60 + 30)
+    if out and out[-1][2] > bound:
+        return None
+    return out
+
+
 def _geo_reorder_day(day: DayPlan) -> set[str] | None:
-    """单日交付前地理重排：可挪动观光点按酒店端点起终的最短链换序。
+    """单日交付前地理重排：池内观光点按酒店端点起终的最短链换序。
+    池 = 可挪动观光件 ∪ 软时段锚（evening/sunset/夜游，无场次未钉），
+    硬墙（餐/酒店/娱乐/场次/用户钉/sunrise 窄窗）仍是段界。含软锚的
+    段（≤ 全排列阈值）逐排列模拟落时、只采纳可行且省 ≥ 门槛里程
+    的最优序并回写时刻；纯可挪动段沿用旧段内最短链（只换序）。
     返回被换序的 item_id 集合；未被换序返回 None。"""
     items = list(day.items)
-    movers = [_is_geo_movable(i) for i in items]
     n = len(items)
     moved_ids: set[str] = set()
     changed = False
+
+    def _poolable(idx: int) -> bool:
+        return _is_geo_movable(items[idx]) or _is_geo_soft_anchor(items[idx])
+
     i = 0
     while i < n:
-        if not movers[i]:
+        if not _poolable(i):
             i += 1
             continue
         j = i
-        while j < n and movers[j]:
+        while j < n and _poolable(j):
             j += 1
         seg = items[i:j]
         if len(seg) >= 2:
             start_a = items[i - 1] if i > 0 else None
             end_a = items[j] if j < n else None
-            new_seq = _geo_best_sequence(seg, start_a, end_a)
-            if [v.item_id for v in new_seq] != [v.item_id for v in seg]:
-                items[i:j] = list(new_seq)
-                changed = True
-                moved_ids.update(v.item_id for v in new_seq)
+            has_soft = any(_is_geo_soft_anchor(v) for v in seg)
+            if has_soft and len(seg) <= _GEO_EXACT_PERM_LIMIT:
+                # 整段重排（2026-12-13 it-f27133c838ff Day8 上海实录：
+                # 上海博物馆→上海科技馆→外滩→黄浦江游览跨江折返三度，
+                # 软锚外滩/游船当段界把科技馆锁死在段内——整段最优合法
+                # 序为 博物馆→科技馆→游船→外滩，只多换一对锚的相对序，
+                # 省一次跨江。逐排列模拟落时守各自时段窗/开场闸后择优。）
+                cur_cost = _geo_seq_cost(seg, start_a, end_a)  # type: ignore[arg-type]
+                best_seq: tuple[VisitItem, ...] | None = None
+                best_sim: list[tuple[VisitItem, int, int]] | None = None
+                best_cost = float("inf")
+                for perm in permutations(seg):
+                    cost = _geo_seq_cost(list(perm), start_a, end_a)  # type: ignore[arg-type]
+                    if cost >= best_cost - 1e-9:
+                        continue
+                    sim = _geo_simulate_segment(list(perm), start_a, end_a)
+                    if sim is None:
+                        continue
+                    best_cost = cost
+                    best_seq = perm
+                    best_sim = sim
+                if (
+                    best_seq is not None
+                    and best_sim is not None
+                    and best_cost < cur_cost - _GEO_IMPROVE_MIN_KM
+                    and [v.item_id for v in best_seq] != [v.item_id for v in seg]
+                ):
+                    for v, s_min, e_min in best_sim:
+                        v.start_time = _time_of(s_min)
+                        v.end_time = _time_of(e_min)
+                    items[i:j] = list(best_seq)
+                    changed = True
+                    moved_ids.update(v.item_id for v in best_seq)
+            else:
+                # 纯可挪动段（或软锚大段回落）：旧口径按可挪动子段最短链。
+                k = i
+                while k < j:
+                    if not _is_geo_movable(items[k]):
+                        k += 1
+                        continue
+                    m = k
+                    while m < j and _is_geo_movable(items[m]):
+                        m += 1
+                    sub = items[k:m]
+                    if len(sub) >= 2:
+                        sub_start = items[k - 1] if k > 0 else None
+                        sub_end = items[m] if m < n else None
+                        new_seq = _geo_best_sequence(sub, sub_start, sub_end)
+                        if [v.item_id for v in new_seq] != [v.item_id for v in sub]:
+                            items[k:m] = list(new_seq)
+                            changed = True
+                            moved_ids.update(v.item_id for v in new_seq)
+                    k = m
         i = j
     if changed:
         day.items = items
@@ -5613,9 +5758,9 @@ def _geo_reorder_day(day: DayPlan) -> set[str] | None:
 
 def _geo_sequence_plan(plan: ItineraryPlan) -> list[str]:
     """交付边界日内地理排序自愈（2026-12-05 用户「同日游玩顺序要跟地理就近」）。
-    换序的可挪动观光点清时刻后经 _fallback_sequence_times(keep_list_order=True)
-    按新链重排落时；某点落不进（未排出时刻）则整日回滚，不留半改盘面。
-    返回双语假设备注（交付/自愈同一口径）。"""
+    含软时段锚的段经 _geo_simulate_segment 模拟落时后回写时刻（整段装不下
+    即整段不采纳）；纯可挪动段只换序。某点落不进（未排出时刻）则整日回滚，
+    不留半改盘面。返回双语假设备注（交付/自愈同一口径）。"""
     notes: list[str] = []
     changed: list[tuple[int, DayPlan, DayPlan, set[str], list[str]]] = []
     for idx, day in enumerate(plan.days):
