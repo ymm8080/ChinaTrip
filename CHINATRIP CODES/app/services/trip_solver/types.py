@@ -250,6 +250,9 @@ class Solution:
     # R31: C-06 remote-day exclusivity yielded to the user's own written
     # day plan (C-25 blocks). Disclosed on plan.assumptions.
     c06_yielded_to_day_plan: bool = False
+    # R97：覆盖层（必去覆盖）证最优——缺席必去=约束下真排不下（再加必去必得
+    # 换掉权重更高的点）。R32 覆盖重解据此跳过：同额重解不可能翻盘。
+    coverage_proven: bool = False
 
 
 def validate_snapshot(snapshot: FactSnapshot) -> list[str]:

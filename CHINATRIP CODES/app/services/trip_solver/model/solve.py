@@ -58,6 +58,39 @@ PRIORITY_POLISH_WALL_FLOOR_S = 2.0
 #: 平手破除（时长偏离罚在其中——缩时腾位要付偏离价）。
 PRIORITY_POLISH_VIOL_WEIGHT = 1_000_000
 
+#: R97（2026-12-13 it-ecb072686a07「手点必去上海中心大厦未排入」）：大池
+#: 覆盖层搜索口径。候选×天槽位 > BIG_POOL_SLOTS 即大池（与 R12-H19b 小模型
+#: 梯同阈值）。这类盘的覆盖层（必去覆盖）在默认搜索下每次 Solve 先付 3-6s
+#: presolve，再靠 LNS 从「全弃」incumbent 一步步捡回必去；Q3 预算（≈6.8s）
+#: 只够捡回一半，solve() 又把该弱解等式锁死 → 38 个必去 18 个被当「当日
+#: 容量不足」弃排，同一快照重跑 39/19/18 随负载翻覆。实测同模型：默认
+#: 搜索证优需 dtime 4.55；linearization_level=0 + optimize_with_core=True
+#: 单线程 dtime 0.76 即证最优（真排不下只有 6 个，手点的上海中心大厦/田子坊
+#: 在场）。覆盖目标=布尔 unplaced 位的加权和，正是 core 搜索的形状；LP
+#: 松弛在这类纯布尔大模型上只付成本不剪枝。只作用于大池的覆盖层——中小池
+#: 沿用既有调参口径（g01-g11 语料零漂移）。
+BIG_POOL_SLOTS = 150
+BIG_POOL_COVERAGE_DET_PER_SLOT = 0.02
+BIG_POOL_COVERAGE_DET_CAP = 5.0
+#: 覆盖层墙钟下限：让 dtime 帽成为真正的闸（墙钟只做安全网）——否则慢机器
+#: 上墙钟先到，结果又变回负载敏感。与 TOTAL_PLAN_BUDGET_S 同量级。
+BIG_POOL_COVERAGE_WALL_FLOOR_S = 30.0
+
+
+def big_pool_slots(enriched: "EnrichedSnapshot", bundle: "VarBundle") -> int:
+    """候选×天槽位数——大池判定的规模键（R97）。"""
+    return len(enriched.snapshot.candidates) * max(1, len(bundle.days))
+
+
+def big_pool_coverage_det(slots: int) -> float:
+    """大池覆盖层 dtime 帽下限：0.02/槽位，封顶 5.0。
+
+    150 槽位处恰好 3.0——与旧 R91b 多簇封顶值连续衔接，向上放宽到 5.0
+    （it-ecb072686a07 类 657 槽位盘的证优余量）。"""
+    return min(
+        BIG_POOL_COVERAGE_DET_CAP, BIG_POOL_COVERAGE_DET_PER_SLOT * max(0, slots)
+    )
+
 
 def _polish_meal_bindings(bundle, enriched, pref_tier, base_solver, floor, *, wall_s):
     """R41：分日锁死后的**餐绑定打磨**（小求解，与 preference 大层解耦）。
@@ -377,6 +410,8 @@ def solve(
     objective_values: dict[str, int] = {}
     greedy_seeded = False
     fully_optimized = True  # R3b: stays True only if every tier proves OPTIMAL
+    _slots = big_pool_slots(enriched, bundle)  # R97 大池判定
+    coverage_proven = False  # R97：覆盖层证最优 → 缺席必去=约束下真排不下
 
     # R12-H19（2026-11-20 用户拍板「当第二天删去天安门、颐和园后 时间
     # 有富裕可以回插一个 MUST VISIT 小景点。所以天安门能安排的下」）：
@@ -490,6 +525,16 @@ def solve(
             _det = max(_det, min(3.0, 0.35 * bundle.multi_geo_clusters))
         if tier.name in ("day_hint", "weather_days"):
             _det = max(_det, 1.2)
+        # R97：大池覆盖层——core 搜索 + 免 LP（覆盖目标=布尔 unplaced 位加权
+        # 和），dtime/墙钟下限见常量说明；墙钟截断判据按本层实际墙帽算。
+        _cap_ref = remaining
+        if tier.name == "coverage" and _slots > BIG_POOL_SLOTS:
+            _det = max(_det, big_pool_coverage_det(_slots))
+            _wall = max(_wall, BIG_POOL_COVERAGE_WALL_FLOOR_S)
+            candidate_solver.parameters.max_time_in_seconds = _wall
+            candidate_solver.parameters.linearization_level = 0
+            candidate_solver.parameters.optimize_with_core = True
+            _cap_ref = _wall
         candidate_solver.parameters.max_deterministic_time = _det
         if tier.sense == "min":
             bundle.model.Minimize(tier.expression)
@@ -499,7 +544,7 @@ def solve(
         status = candidate_solver.StatusName(status_code)
         # 判据宽松偏向标真（多标只多付对照对，绝不漏标=绝不把负载
         # 抖动当引擎确定性回归）：WallTime 贴到帽（±0.1s）即视为墙截断
-        if candidate_solver.WallTime() >= remaining - 0.1:
+        if candidate_solver.WallTime() >= _cap_ref - 0.1:
             wall_capped = True
         if coverage_assumptions:
             bundle.model.ClearAssumptions()
@@ -551,6 +596,8 @@ def solve(
         best = int(round(candidate_solver.ObjectiveValue()))
         objective_values[tier.name] = best
         fully_optimized = fully_optimized and status == "OPTIMAL"
+        if tier.name == "coverage" and status == "OPTIMAL":
+            coverage_proven = True
         if index == 0 and status == "OPTIMAL" and not greedy_seeded:
             # R4/R8-S4 贪心 fill incumbent 种子：tier① 证毕即种——
             # 原挂在 index==1 的 Solve 之后=死代码，tier② 大池在
@@ -665,6 +712,7 @@ def solve(
         n_cons=len(proto.constraints),
         wall_capped=wall_capped,
         c06_yielded_to_day_plan=c06_yielded,
+        coverage_proven=coverage_proven,
     )
     # F-62 收敛口径=引擎实际预算（Q3 披露放宽后携带真实预算）
     sol.budget_used_ms = int(budget_s * 1000)

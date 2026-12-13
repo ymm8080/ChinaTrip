@@ -1906,11 +1906,15 @@ def _recover_outcome(snapshot, outcome, budget_s):
     if missing_weighted < 0:
         missing_weighted = 0
 
+    # R97：覆盖层已证最优 → 缺席必去=约束下真排不下，同额重解不可能翻盘
+    # （大池此前每次都白付 12s 重解）；只有被截断的覆盖层才值得重解。
+    coverage_proven = bool(getattr(_sol, "coverage_proven", False))
     coverage_retry = (
         outcome.engine == ENGINE_CPSAT
         and plan is not None
         and not shrunk
         and missing > 0
+        and not coverage_proven
     )
 
     # R40: healthy plan but the day's tail must starts too late → retry with
