@@ -209,6 +209,28 @@ def test_main_ladder_top_rank_morning_open_block_last():
     assert sol.objective_values["priority_order"] == 0
 
 
+def test_c12c_inactive_hard_gate_gone_soft_mirror_only():
+    """R100 方案 B：C-12c 硬闸停用（模型无 am_ 字面量），但窗口逼迫
+    双晨点时仍可双双排上午（硬闸在时第二点必被拒）；晨间超点只吃
+    preference 软罚（镜像 scorer -12）。"""
+    snap = _snap(
+        [
+            _cand("am_a", rid="r-aa", hours="08:00-11:30"),
+            _cand("am_b", rid="r-ab", hours="08:00-11:30"),
+        ],
+        musts=("r-aa", "r-ab"),
+    )
+    enriched = enrich(snap)
+    bundle = build_model(enriched)
+    var_names = [v.name for v in bundle.model.Proto().variables]
+    assert not any(n.startswith("am_") for n in var_names)  # C-12c 字面量已不存在
+    sol = solve_snapshot(enriched)
+    assert sol.status in ("OPTIMAL", "FEASIBLE"), sol.status
+    starts = _starts(sol)
+    assert set(starts) == {"am_a", "am_b"}  # 两点都在（硬闸在则必弃其一）
+    assert all(st < 12 * 60 for _d, st in starts.values())
+
+
 def test_determinism_same_snapshot_same_plan():
     snap = _three_sight_snap()
     first = solve_snapshot(enrich(snap))

@@ -148,6 +148,7 @@ def test_plan_score_counts_morning_crowd():
     )
     sc = plan_score(plan)
     assert sc.counts["morning_crowd"] == 1
+    # R100 方案 B：硬闸停用、软罚保留（-12/超点）。
     assert sc.soft["morning_crowd"] == -12
     # 单晨点/无晨点不罚
     b2 = _visit("b", dur=60, start_time=time(13, 0), end_time=time(14, 0))

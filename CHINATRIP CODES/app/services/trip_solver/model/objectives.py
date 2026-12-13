@@ -65,9 +65,14 @@ def _near_colocate_pairs(snapshot) -> list:
     return pairs[:MAX_NEAR_COLOCATE_PAIRS]
 
 
-# R4r2: C-12c 上午单点闸的伴随激励——没有它求解器会整体避开上午
-# （0 个上午点不违反 ≤1 闸）导致 blank_morning −80/天
+# R4r2: 晨间占用激励——求解器会整体避开上午（0 个上午点）导致
+# blank_morning −80/天。R100（2026-12-13）：C-12c 上午单点硬闸停用，
+# 本奖励保留（多晨点允许后仍防空白上午，逐日封顶不变）。
 MORNING_OCCUPIED_REWARD = 40
+# R100 方案 B：C-12c 硬闸停用后，morning_crowd 软罚进 preference 层
+# 镜像 scorer PEN_MORNING_CROWD（-12/晨间超点）——硬闸的节奏偏好以
+# 软代价保留：可行性不再锁死，影子门 plan_score_delta 口径不变。
+MORNING_CROWD_PENALTY = 12
 CITYWALK_AFTERNOON_REWARD = 12  # 2026-11-06 拍板镜像：CITYWALK 倾向下午场
 BIG_FIRST_REWARD = 12  # 2026-11-04 拍板镜像：大点先排（池 ≤20 才建对）
 AFTERNOON_BIG_SINGLE_REWARD = 12  # 同拍板软面：下午大点 ≤1/日（镜像 scorer −12）
@@ -486,10 +491,12 @@ def _preference(
         model.AddMaxEquality(ent_any, ent_lits)
         positive.append(ENTERTAINMENT_PRESENT_REWARD * ent_any)
 
-    # R4r2 晨占用：每活动日 <12:00 有已排点 +80（与 C-12c ≤1 闸配套
+    # R4r2 晨占用：每活动日 <12:00 有已排点 +80（R100 后 C-12c 硬闸已停，
+    # 仅防空白上午；晨间超点软罚见下方 R100 镜像）
     for day in bundle.days:
         occ = model.NewBoolVar("obj_mocc_%d" % day)
         earlies = []
+        _morning_cands = []
         for cand in snapshot.candidates:
             if (cand.category or "") in ("food", "hotel", "transport"):
                 continue
@@ -503,9 +510,32 @@ def _preference(
                 [lit, early.Not()]
             )
             earlies.append(early)
+            _morning_cands.append(cand)
         if earlies:
             model.AddMaxEquality(occ, earlies)
             positive.append(MORNING_OCCUPIED_REWARD * occ)
+            # R100 方案 B：晨间超点软罚（镜像 scorer morning_crowd）：
+            # 每日晨间开场非钉观光点超出 1 的部分 −12/个。earlies 含钉件
+            # （R4r2 口径）；scorer 豁免钉件——此处按 (cid, day) 钉位剔除，
+            # 与打分口径对齐。excess 只给下界式：最大化目标会把它压到
+            # max(0, Σearlies−1)。
+            if len(earlies) > 1:
+                _pinned: set = set()
+                try:
+                    from .c01_c04 import _pinned_cids as _pc
+
+                    _pinned = _pc(snapshot.request, snapshot)
+                except Exception:
+                    _pinned = set()
+                _excess_terms = [
+                    e
+                    for e, cand in zip(earlies, _morning_cands)
+                    if (cand.cid, day) not in _pinned
+                ]
+                if len(_excess_terms) > 1:
+                    excess = model.NewIntVar(0, len(_excess_terms), "obj_mexc_%d" % day)
+                    model.Add(excess >= sum(_excess_terms) - 1)
+                    negative.append(MORNING_CROWD_PENALTY * excess)
 
     # R4r3 CITYWALK 下午场镜像（2026-11-06 拍板）：≥13:00 开场 +12
     for cand in snapshot.candidates:

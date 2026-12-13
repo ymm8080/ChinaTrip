@@ -904,6 +904,12 @@ def add_c12_afternoon_single_big(
 def add_c12c_morning_single(bundle: VarBundle, enriched: "EnrichedSnapshot") -> None:
     """上午单点（2026-11-03 拍板）：每活动日 <12:00 开场的非钉观光 ≤1。
     口径同 scorer.morning_crowd（钉件豁免，铁律 19）。
+
+    R100（2026-12-13 用户令 SET C-12C INACTIVE，方案 B）：本硬闸已
+    停用——build_model 不再调用本函数；晨间多个观光点开场不再违规。
+    软罚保留：scorer PEN_MORNING_CROWD=-12/超点继续作节奏偏好（计数
+    与软罚同在），只停硬闸不留不可行。函数体保留备直接复活（恢复
+    build_model 调用即可）。
     """
     snapshot = enriched.snapshot
     for day in bundle.days:

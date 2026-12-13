@@ -322,7 +322,7 @@ def build_model(
         add_c11_shows,
         add_c12_afternoon_single_big,
         add_c12_family_day,
-        add_c12c_morning_single,
+        # R100：add_c12c_morning_single 已停用（见 c09_c16 docstring），不再导入。
         add_c13_hotels,
         add_c14_coverage_before_fill,
         add_c15_remote_departure,
@@ -334,7 +334,9 @@ def build_model(
     add_c11_shows(bundle, enriched)
     add_c12_family_day(bundle, enriched)
     add_c12_afternoon_single_big(bundle, enriched)
-    add_c12c_morning_single(bundle, enriched)
+    # R100（2026-12-13 用户令 SET C-12C INACTIVE）：上午单点硬闸停用——
+    # 每日可有多个观光点在 12:00 前开场，晨间排序由 R98 priority_order
+    # 层（最高优先级在前）管辖。函数体保留在 c09_c16 备复活。
     add_c13_hotels(bundle, enriched)
     add_c14_coverage_before_fill(bundle, enriched)
     add_c15_remote_departure(bundle, enriched)
