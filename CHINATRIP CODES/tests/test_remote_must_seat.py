@@ -487,7 +487,8 @@ def test_saved_session_remote_must_is_reseated_on_its_shuttle_day(profile_store)
     plan.assumptions = [
         "必去「慕田峪长城」暂未排上时刻（当天排不下），已列入想去——可指定其他日期或缩短停留后加回",
         "18 个必去排不下（当前 9 天）：慕田峪长城、外滩。建议增加天数或精简必去清单。",
-        "day3 第3天 那家小馆(798艺术区店) 12:00 散场到 慕田峪长城 12:08 开场仅 8 分钟——已带腿重排 2 项",
+        "day3 第3天 那家小馆(798艺术区店) 12:00 散场到 慕田峪长城 "
+        "12:08 开场仅 8 分钟——已带腿重排 2 项",
     ]
 
     notes = reseat_stranded_remote_musts(plan, must_names=[MUTIANYU, "老北京胡同游"])
