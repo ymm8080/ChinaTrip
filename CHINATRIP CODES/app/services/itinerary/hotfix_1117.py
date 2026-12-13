@@ -30,7 +30,13 @@ from __future__ import annotations
 from datetime import time as _time
 from typing import TYPE_CHECKING, Optional
 
-from .models import DayPlan, TransferItem, VisitItem, day_time_sorter
+from .models import (
+    DayPlan,
+    TransferItem,
+    UnplacedCandidate,
+    VisitItem,
+    day_time_sorter,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from .models import ItineraryPlan
@@ -520,13 +526,28 @@ def fold_restaurant_visit_cards(plan, *, lang: str = "zh") -> list[str]:
 
 
 def rescue_entry_gated_musts(
-    plan, *, must_names: list[str] | None = None, lang: str = "zh"
+    plan,
+    *,
+    must_names: list[str] | None = None,
+    lang: str = "zh",
+    priority_order: list[str] | None = None,
+    must_go_names: list[str] | None = None,
 ) -> list[str]:
     """R12-E（2026-11-19 用户令「指定的天坛为什么漏了，而没指定的景山插进
     去了」）：入场闸/读闸 heal 把**已排上的必去**推过入场闸剥成无时刻后，
     当天未请求的填充卡必须让位——必去顶进让出的窗口（入场时刻 ≤ 闸 +
     不与邻卡重叠）。营救不了的（无填充可让/窗放不下）保持无时刻，由
     evict_fillers_when_must_unseated 清场兜底。幂等：有时刻的必去不再触发。
+
+    让位分档（2026-12-13 用户确认「本轮手动选择上海中心大厦 大于默认的
+    东方明珠」+「东方明珠不是必去」）：卡面 must 不等于必去——心愿行被
+    系统吸收进 must_visits 后卡也带 must 标（东方明珠即此形态）。给
+    ``priority_order`` + ``must_go_names``（真必去= must_visits 减吸收
+    心愿）时按档让位：真必去 > 已点名心愿/默认候选（含名录本体） >
+    未请求填充；同档按手排序位置、严格靠后者让位。心愿/默认的本体卡
+    （东方明珠 site_rank=10）不得以本体身份压过手选卡。已点名卡让位
+    成功后落 plan.unplaced 并渲染冲突原因（仅真必去进
+    unarranged_musts），绝不静默消失；填充卡照旧只移出+披露行。
     """
     from app.services.itinerary.solver import (
         generic_entry_cap,
@@ -543,6 +564,73 @@ def rescue_entry_gated_musts(
         for v in day.items:
             if isinstance(v, VisitItem) and getattr(v, "must", False):
                 names.add(str(v.name or "").strip())
+    # 手排序（2026-12-13）：序数越小越优先；匹配口径与容量闸同源
+    # （request_coverage 双胞胎互含，认 name/name_en）。
+    ordered_names = [
+        str(n or "").strip() for n in (priority_order or []) if str(n or "").strip()
+    ]
+    if ordered_names:
+        from .request_coverage import _name_matches
+
+        def _manual_index(item) -> int | None:
+            for idx, wanted in enumerate(ordered_names):
+                if _name_matches(wanted, item.name, getattr(item, "name_en", None)):
+                    return idx
+            return None
+    else:
+
+        def _manual_index(item) -> int | None:  # noqa: F811
+            return None
+
+    must_go_set = (
+        None
+        if must_go_names is None
+        else {str(n or "").strip() for n in must_go_names if str(n or "").strip()}
+    )
+
+    def _is_must_go(item) -> bool:
+        """真必去判定：给了 must_go_names 按其名册（吸收心愿不在册）；
+        未给时回退旧口径（卡面 must 且命中 must_names）。"""
+        if must_go_set is None:
+            return bool(
+                getattr(item, "must", False) and str(item.name or "").strip() in names
+            )
+        if str(item.name or "").strip() in must_go_set:
+            return True
+        if ordered_names:
+            return any(
+                _name_matches(w, item.name, getattr(item, "name_en", None))
+                for w in must_go_set
+            )
+        return False
+
+    def _listed_yielder(item, victim) -> bool:
+        """分档让位（2026-12-13）：手建/钉/餐宿/交通/渲染件绝对保护；
+        未点名卡不进本通道。真必去压已点名心愿/默认（含本体）；同档
+        按手排序、严格靠后者让位给靠前者。"""
+        if not isinstance(item, VisitItem):
+            return False
+        if (
+            item.pinned
+            or getattr(item, "created", False)
+            or (item.category or "") in ("food", "hotel", "transport", "transfer")
+            or str(getattr(item, "item_id", "") or "").startswith(
+                ("leg-bridge-", "access-out-", "access-return-", "taxi-board-")
+            )
+        ):
+            return False
+        idx = _manual_index(item)
+        if idx is None:
+            return False
+        cand_mg = _is_must_go(item)
+        vic_mg = _is_must_go(victim)
+        if vic_mg and not cand_mg:
+            return True  # 先清心愿/默认，再动必去
+        if vic_mg != cand_mg:
+            return False  # 心愿不得挤掉真必去
+        victim_idx = _manual_index(victim)
+        return victim_idx is not None and idx > victim_idx
+
     notes: list[str] = []
     for day in plan.days:
         stripped = [
@@ -565,7 +653,6 @@ def rescue_entry_gated_musts(
                 str(v.item_id or ""),
             ),
         )
-        fills = [v for v in timed if _is_filler(v)]
         for must in stripped:
             dur = int(must.duration_minutes or 120)
             cap = generic_entry_cap(must, None)
@@ -573,9 +660,26 @@ def rescue_entry_gated_musts(
             # 不得把日间观光顶到 21:00 后才开场（开场在 21:00 前可玩到晚上）。
             day_end = sightseeing_day_end_cap(must)
             placed = False
-            for fill in fills:
-                if fill in day.items and not _is_filler(fill):
+            # 候选让位卡：未请求填充优先；其次手排严格靠后的已点名卡
+            # （含名录本体，2026-12-13 用户确认手排序压过本体保护），
+            # 靠后者中序数越大越先让（最低优先先走）。
+            listed_yielders = [v for v in timed if _listed_yielder(v, must)]
+            listed_yielders.sort(
+                key=lambda v: (
+                    -(_manual_index(v) or 0),
+                    str(v.item_id or ""),
+                )
+            )
+            candidates = []
+            seen_ids: set[int] = set()
+            for cand in [v for v in timed if _is_filler(v)] + listed_yielders:
+                if id(cand) not in seen_ids:
+                    seen_ids.add(id(cand))
+                    candidates.append(cand)
+            for fill in candidates:
+                if fill not in day.items:
                     continue
+                was_filler = _is_filler(fill)
                 fs = fill.start_time.hour * 60 + fill.start_time.minute
                 if cap is not None and fs > cap:
                     continue
@@ -607,17 +711,73 @@ def rescue_entry_gated_musts(
                 end = start + dur
                 must.end_time = _time(end // 60 % 24, end % 60)
                 placed = True
-                fills.remove(fill)
-                notes.append(
-                    _n(
-                        lang,
-                        f"必去优先：第{day.day}天「{must.name}」入场闸内改排 "
-                        f"{_hm(start)}-{_hm(end)}，未请求的「{fill.name}」让位",
-                        f"Day {day.day}: must-visit '{must.name}' rescheduled to "
-                        f"{_hm(start)}-{_hm(end)} inside its entry gate; "
-                        f"unrequested '{fill.name}' gave way",
+                if was_filler:
+                    notes.append(
+                        _n(
+                            lang,
+                            f"必去优先：第{day.day}天「{must.name}」入场闸内改排 "
+                            f"{_hm(start)}-{_hm(end)}，未请求的「{fill.name}」让位",
+                            f"Day {day.day}: must-visit '{must.name}' rescheduled to "
+                            f"{_hm(start)}-{_hm(end)} inside its entry gate; "
+                            f"unrequested '{fill.name}' gave way",
+                        )
                     )
-                )
+                else:
+                    # 已点名卡让位：落想去并渲染冲突原因（绝不静默消失），
+                    # 其接驳渲染卡随宿主一起走，不留孤儿卡。
+                    fill_name = str(fill.name or fill.item_id)
+                    known = {str(u.name or "").strip() for u in (plan.unplaced or [])}
+                    if fill_name.strip() not in known:
+                        from app.services.trip_solver.model.certificate import (
+                            render_reason,
+                        )
+
+                        plan.unplaced = list(plan.unplaced or []) + [
+                            UnplacedCandidate(
+                                name=fill_name,
+                                name_en=getattr(fill, "name_en", None),
+                                poi_id=getattr(fill, "poi_id", None),
+                                category=getattr(fill, "category", None),
+                                tier=getattr(fill, "tier", None),
+                                duration_minutes=getattr(
+                                    fill, "duration_minutes", None
+                                ),
+                                location=getattr(fill, "location", None),
+                                city=getattr(fill, "city", None),
+                                day_hint=day.day,
+                                best_visit_time=getattr(fill, "best_visit_time", None),
+                                opening_hours=getattr(fill, "opening_hours", None),
+                                must=_is_must_go(fill),
+                                reason=render_reason(
+                                    "day_capacity_conflict", lang, name=fill_name
+                                ),
+                            )
+                        ]
+                    if _is_must_go(fill) and fill_name not in (
+                        plan.unarranged_musts or []
+                    ):
+                        plan.unarranged_musts = list(plan.unarranged_musts or []) + [
+                            fill_name
+                        ]
+                    from .pipeline import (
+                        _drop_dependent_render_cards,
+                        drop_orphan_render_cards,
+                    )
+
+                    _drop_dependent_render_cards(plan, getattr(fill, "item_id", None))
+                    drop_orphan_render_cards(plan)
+                    notes.append(
+                        _n(
+                            lang,
+                            f"必去优先：第{day.day}天「{must.name}」入场闸内改排 "
+                            f"{_hm(start)}-{_hm(end)}；按必去/手排顺序，"
+                            f"「{fill.name}」让位，已列入想去",
+                            f"Day {day.day}: must-visit '{must.name}' rescheduled to "
+                            f"{_hm(start)}-{_hm(end)} inside its entry gate; "
+                            f"later-listed '{fill.name}' gave way per manual order "
+                            "and moved to the wishlist",
+                        )
+                    )
                 break
             if not placed:
                 # 营救不了：让给 evict pass 清场（该必去仍无时刻）

@@ -243,8 +243,12 @@ def test_unlisted_must_yields_after_listed_wish():
     assert [v.item_id for v in victims] == ["v-w", "v-um"]
 
 
-def test_manual_order_still_spares_the_landmark():
-    """手排序不破名录本体保护：本体排在行尾也不进容量牺牲池。"""
+def test_manual_order_outranks_landmark_protection():
+    """2026-12-13 用户确认：手排序压过名录本体保护。
+
+    本体手排在必去之后时，本体先进牺牲池（行尾先删）；本体手排在
+    首位时仍靠手排位置被保（不是靠本体身份绝对保护）。
+    """
     must = _site(
         "v-must",
         "必去甲",
@@ -264,5 +268,49 @@ def test_manual_order_still_spares_the_landmark():
 
     victims = _plan_capacity_removals(day, 21 * 60 + 30, ["必去甲", "秦始皇帝陵博物院"])
 
-    assert [v.item_id for v in victims] == ["v-must"]
-    assert "v-bing" not in [v.item_id for v in victims]
+    assert [v.item_id for v in victims] == ["v-bing", "v-must"]
+
+    day_first = _plan([bing, must]).days[0]
+    victims_first = _plan_capacity_removals(
+        day_first, 21 * 60 + 30, ["秦始皇帝陵博物院", "必去甲"]
+    )
+    assert [v.item_id for v in victims_first] == ["v-must"]
+
+
+def test_capacity_clears_wish_tier_before_must_go():
+    """先清心愿档（2026-12-13 用户令）：容量溢出时心愿行先于真必去被删，
+    哪怕心愿在手排序里更靠前；档内再按行序倒序（丙行尾先删）。"""
+    wish = _site(
+        "v-wish",
+        "心愿乙",
+        start=time(9, 0),
+        end=time(13, 0),
+        rank=50,
+        must=False,
+    )
+    must_a = _site(
+        "v-musta",
+        "必去甲",
+        start=time(13, 0),
+        end=time(17, 0),
+        rank=20,
+        must=True,
+    )
+    must_c = _site(
+        "v-mustc",
+        "必去丙",
+        start=time(17, 0),
+        end=time(22, 30),
+        rank=20,
+        must=True,
+    )
+    day = _plan([wish, must_a, must_c]).days[0]
+
+    victims = _plan_capacity_removals(
+        day,
+        21 * 60 + 30,
+        ["心愿乙", "必去甲", "必去丙"],
+        ["心愿乙"],
+    )
+
+    assert [v.item_id for v in victims] == ["v-wish", "v-mustc"]

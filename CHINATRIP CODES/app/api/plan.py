@@ -1419,7 +1419,9 @@ async def get_plan_session(
     # 诚实点名），与装配出口同一函数，幂等（生产会话 ts-20261203225021
     # 探针实证：reseat 单跑治 2×rule4 造 2×rule7，组合后 0 errors）。
     for note in enforce_travel_gaps(
-        session.plan, manual_priority_names(session) or None
+        session.plan,
+        manual_priority_names(session) or None,
+        manual_wish_names(session) or None,
     ):
         logger.warning("plan/session %s travel-gap enforce: %s", session_id, note)
         if note not in (session.plan.assumptions or []):
@@ -3610,17 +3612,39 @@ def _resolve_must_poi_ids(
     return out
 
 
+def true_must_go_names(session) -> list[str]:
+    """真必去名单（2026-12-13 用户纠正）：只有手动输入 / 手动链接导入
+    的站点才是必去——即 ``must_visits`` 减去系统吸收的心愿行
+    （``absorbed_wish_names``）。东方明珠广播电视塔是默认推荐被吸收
+    成心愿后并进 must_visits 的，**不是必去**；上海中心大厦是手动
+    输入的真必去（must_visits 首位、未被吸收）。名单只认来源，不认
+    卡面 must 标记（吸收行卡面也带 must）。"""
+    absorbed = {
+        str(n or "").strip()
+        for n in (getattr(session, "absorbed_wish_names", None) or [])
+    }
+    return [
+        key
+        for key in (
+            str(n or "").strip() for n in (getattr(session, "must_visits", None) or [])
+        )
+        if key and key not in absorbed
+    ]
+
+
 def manual_priority_names(session) -> list[str]:
-    """用户手排清单序（2026-12-13 拍板）：``confirmed_sites`` 是生成前
-    清单确认轮整份勾选名单的行序（必去+心愿同列），为权威序；其后补
-    ``must_visits`` 里未在列的点名必去（对话后加的）。去重保序。装配
-    容量闸/读闸删点一律按此序倒序删（行尾先删），不得按 site_rank 插队
-    把 #1 点名挤掉（上海中心大厦在 #1 被 #31 东方明珠挤出案）。"""
+    """用户手排序（2026-12-13 拍板+纠正）：真必去（手动输入/手动链接）
+    行序在先 → 吸收心愿行（must_visits 中其余部分）行序 → 确认名单
+    余项（``confirmed_sites`` 是推荐生成序，不是手排序，故只作补漏，
+    不作权威序——上海中心大厦在 confirmed 里排 #36、手动序里是 #1）。
+    去重保序。装配容量闸/读闸删点按「填充 → 心愿 → 必去」分档、档内
+    按此序倒序删，不得按 site_rank 把 #1 手选点挤掉。"""
     out: list[str] = []
     seen: set[str] = set()
     for src in (
-        getattr(session, "confirmed_sites", None) or [],
+        true_must_go_names(session),
         getattr(session, "must_visits", None) or [],
+        getattr(session, "confirmed_sites", None) or [],
     ):
         for name in src:
             key = str(name or "").strip()
@@ -3628,6 +3652,13 @@ def manual_priority_names(session) -> list[str]:
                 seen.add(key)
                 out.append(key)
     return out
+
+
+def manual_wish_names(session) -> list[str]:
+    """心愿档名单：手排序中非真必去的部分（吸收心愿行 + 确认名单余项）。
+    容量/营救让位时心愿档先于必去档被清（2026-12-13 用户令）。"""
+    must_go = set(true_must_go_names(session))
+    return [n for n in manual_priority_names(session) if n not in must_go]
 
 
 def _audit_must_coverage(session: PlanSession) -> None:
@@ -3660,7 +3691,16 @@ def _audit_must_coverage(session: PlanSession) -> None:
     # R12-E（2026-11-19 用户令「指定的天坛为什么漏了，没指定的景山
     # 插进去了」）：先营救——被入场闸剥掉的必去顶进让出的填充窗口；
     # 营救不了再走必让位清场。
-    notes += rescue_entry_gated_musts(session.plan, must_names=must_names, lang=lang)
+    # 分档让位（2026-12-13 用户纠正）：东方明珠是吸收心愿不是必去，
+    # 真必去=must_visits 减吸收行；营救先清已点名心愿/默认本体卡，
+    # 再动同档靠后的卡（上海中心大厦手动输入 #1 > 东方明珠默认）。
+    notes += rescue_entry_gated_musts(
+        session.plan,
+        must_names=must_names,
+        lang=lang,
+        priority_order=manual_priority_names(session) or None,
+        must_go_names=true_must_go_names(session),
+    )
     # 让位清单（2026-11-22 上海→西安→北京案，用户「兵马俑 PRIORITY 最高，
     # 再怎么删也不会删它」）：让位不是撤完就算——撤不成就得放回，否则 D2
     # 只剩华清宫、下午空 5 小时，兵马俑/秦俑情凭空消失。
@@ -3675,7 +3715,11 @@ def _audit_must_coverage(session: PlanSession) -> None:
     notes += fold_restaurant_visit_cards(session.plan, lang=lang)
     # R-3（2026-12-04 用户拍板「按点名顺序降级，点名卡 > MUST VISIT」）：
     # 降级产物按 must_visits 原始点名序落 unplaced，先点名的先落想去。
-    untimed = demote_untimed_musts(session.plan, lang=lang, must_order=must_names)
+    untimed = demote_untimed_musts(
+        session.plan,
+        lang=lang,
+        must_order=manual_priority_names(session) or must_names,
+    )
     if evicted:
         # 读闸不做重解行程（2026-11-22 复核）：让位腾出的窗口只交给
         # rescue_entry_gated_musts 那条带入场闸/邻卡约束的安全通道（它在
@@ -3805,7 +3849,9 @@ def _r87_close_out(session) -> list[str]:
     # 若先交给它，M50 会被重排到 08:30）。enforce 修净后 heal 幂等空转；
     # enforce 修不动（钉卡冲突/整日回滚）时 heal 才补位。
     for note in enforce_travel_gaps(
-        session.plan, manual_priority_names(session) or None
+        session.plan,
+        manual_priority_names(session) or None,
+        manual_wish_names(session) or None,
     ):
         logger.warning(
             "plan/session %s travel-gap enforce (turn delivery): %s",

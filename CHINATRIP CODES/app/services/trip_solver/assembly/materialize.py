@@ -549,7 +549,10 @@ def _capacity_still_over_soft_after(
 
 
 def _plan_capacity_removals(
-    day: DayPlan, soft: int, priority_order: list[str] | None = None
+    day: DayPlan,
+    soft: int,
+    priority_order: list[str] | None = None,
+    wish_names: list[str] | None = None,
 ) -> list[VisitItem]:
     """R91：先算完整删除集合，不做真实重排。
 
@@ -560,16 +563,22 @@ def _plan_capacity_removals(
 
     删序（2026-12-13 用户令「KEEP SITES IN SEQUENCE OF MANUAL DEFINED
     SITE (MUST GO, wish list), then HIGH PRIORITY SITE AND REMOVE LOW
-    PRIORITY SITE」）：``priority_order`` 给定时按用户手排清单序删——
-    未点名非必去填充先删；已点名按清单行序倒序（行尾最低优先先删，
-    行首 #1 最后删）；未点名但卡面 must 的排最后。同档内仍按 site_rank
-    降序/晚卡优先做 tie-break，site_rank 不得越过手排序插队。未给序时
-    沿用旧口径（必去最后、site_rank 降序）。
+    PRIORITY SITE」+ 纠正「东方明珠不是必去，只有手动输入/手动链接的
+    站点才是必去/心愿」）：``priority_order`` 给定时分档删除——未点名
+    非必去填充先删 → 心愿档（``wish_names`` 命中者，含被吸收的心愿行）
+    按手排序倒序清 → 真必去档按手排序倒序删（行尾先、行首 #1 最后）→
+    未点名但卡面 must 的最后。同档内仍按 site_rank 降序/晚卡优先做
+    tie-break，site_rank 不得越过档位与手排序插队。未给序时沿用旧
+    口径（必去最后、site_rank 降序）。
 
-    名录本体（site_rank ≤ 10 的真实观光件，兵马俑/故宫/颐和园级）永
-    不进池——「再怎么删也不会删它」（2026-11-22 用户令，判据唯一真值
-    源 itinerary.hotfix_1117._is_landmark）。溢出由不可挪卡造成时宁可
-    返回空集交校验器诚实点名，也不拿本体当容量弃子（it-21181bbed06d
+    名录本体（site_rank ≤ 10 的真实观光件，兵马俑/故宫/颐和园级）：
+    无手排序时不进池——「再怎么删也不会删它」（2026-11-22 用户令，
+    判据唯一真值源 itinerary.hotfix_1117._is_landmark）；**给手排序时
+    手排序压过本体保护**（2026-12-13 用户确认：手选 #1 上海中心大厦
+    大于默认本体东方明珠）——本体改按其手排位置入池排队：手排靠前
+    仍最后被删，手排靠后先删；未点名本体与未点名填充同档，由
+    site_rank 只做同档 tie-break。溢出由不可挪卡造成时宁可返回空集
+    交校验器诚实点名，也不拿无序时的本体当容量弃子（it-21181bbed06d
     西安盘丢兵马俑的形态）。"""
     timed = [
         i
@@ -582,6 +591,10 @@ def _plan_capacity_removals(
     if not timed:
         return []
 
+    ordered_names = [
+        str(n or "").strip() for n in (priority_order or []) if str(n or "").strip()
+    ]
+
     def protected(item: VisitItem) -> bool:
         return bool(
             item.pinned
@@ -589,15 +602,14 @@ def _plan_capacity_removals(
             or item.curated
             or getattr(item, "fixed_sessions", None)
             or (item.category or "") in ("food", "hotel", "transport", "transfer")
-            or _is_landmark(item)  # 名录本体：容量让位永不动（兵马俑/故宫级）
+            # 名录本体只在无手排序时绝对保护；给了手排序，手排序压过
+            # 本体保护（2026-12-13 用户确认），本体按手排位置排队。
+            or (not ordered_names and _is_landmark(item))
         )
 
     pool = [i for i in timed if not protected(i) and int(i.duration_minutes or 0) > 0]
     if not pool or max(_end_hhmm_of(i) for i in pool) <= soft:
         return []
-    ordered_names = [
-        str(n or "").strip() for n in (priority_order or []) if str(n or "").strip()
-    ]
     if ordered_names:
         from ...itinerary.request_coverage import _name_matches
 
@@ -607,15 +619,24 @@ def _plan_capacity_removals(
                     return idx
             return None
 
+        wish_set = {
+            str(n or "").strip() for n in (wish_names or []) if str(n or "").strip()
+        }
+        wish_idx = {idx for idx, name in enumerate(ordered_names) if name in wish_set}
+
         def _victim_key(i: VisitItem):
             idx = _manual_index(i)
             if idx is None:
                 # 未点名：非必去填充最先删，未点名必去最后删。
-                tier = 2 if getattr(i, "must", False) else 0
+                tier = 3 if getattr(i, "must", False) else 0
                 idx_key = 0
-            else:
-                # 已点名按行序倒序：行尾（低优先）先删，行首 #1 最后删。
+            elif idx in wish_idx:
+                # 心愿档先清（档内行尾先删）——东方明珠在此档，非必去。
                 tier = 1
+                idx_key = -idx
+            else:
+                # 真必去档：已点名按行序倒序，行首 #1 最后删。
+                tier = 2
                 idx_key = -idx
             return (
                 tier,
@@ -651,7 +672,9 @@ def _plan_capacity_removals(
 
 
 def enforce_travel_gaps(
-    plan: ItineraryPlan, priority_order: list[str] | None = None
+    plan: ItineraryPlan,
+    priority_order: list[str] | None = None,
+    wish_names: list[str] | None = None,
 ) -> list[str]:
     """R87 装配出口铁律 7 收口：与 rules.travel_gap_violations 逐对同口径
     （同一条 travel_gap_needed 腿公式、同样的透明/断链语义），把间隔不足
@@ -685,7 +708,7 @@ def enforce_travel_gaps(
     for day in plan.days:
         # R91：容量删除先算集合、一次删除；随后的单遍顺延是唯一重排。
         capacity_notes: list[str] = []
-        victims = _plan_capacity_removals(day, 21 * 60 + 30, priority_order)
+        victims = _plan_capacity_removals(day, 21 * 60 + 30, priority_order, wish_names)
         if victims:
             for victim in victims:
                 day.items.remove(victim)
@@ -1653,7 +1676,12 @@ def assemble(
         + list(getattr(_req, "wishes", ()) or ())
         if str(getattr(r, "name", "") or "").strip()
     ]
-    gap_notes = enforce_travel_gaps(plan, _priority_order or None)
+    _wish_order = [
+        str(getattr(r, "name", "") or "").strip()
+        for r in list(getattr(_req, "wishes", ()) or ())
+        if str(getattr(r, "name", "") or "").strip()
+    ]
+    gap_notes = enforce_travel_gaps(plan, _priority_order or None, _wish_order or None)
     # 观光日终闸（2026-12-09）：装配右推（push_after_intercity / reseat）与
     # 顺延/餐卡贴缝都发生在它之后，最终出口再补一道 21:00 日终闸——
     # 收口与交付口径共用 solver.enforce_sightseeing_day_end，不留 >21:00
