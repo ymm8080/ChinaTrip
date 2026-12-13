@@ -625,3 +625,376 @@ def rescue_entry_gated_musts(
         if notes and day.items:
             day.items.sort(key=day_time_sorter(day.items))
     return notes
+
+
+# ---------- 2026-12-13 慕田峪落单案（会话 8ce9ed1f）：远郊必去回座 ----------
+#
+# 用户「WHY MUTIANYU IS IN HIGHEST PRIORITY AND TIER, YET NOT ARRANGED?」。
+# 事故链：远郊日（慕田峪班车日）午餐占位卡被物化成离景区最近的城区店
+# （那家小馆·798艺术区店，~50km；见 assembly/meal_fill.py 的就近闸）→
+# 卡上坐标造出「798 → 慕田峪打车 188 分钟」假腿 → heal_leg_gaps 按时刻顺延
+# 修不动（越闭园），转清晚点卡=把名录秩 0 的慕田峪清成无时刻 → 兜底重排
+# 排不回（午餐仍占着 12:00 前的窗）→ demote_untimed_musts 落想去。
+# 结果：第 3 天只剩孤儿班车卡 + 名录秩 10 的老北京胡同游坐在 11:38。
+# 两道收口（判定唯一定义点都在本模块）：
+#   ① 落单餐厅让位——餐馆卡不得让必去让位（heal_leg_gaps 调用）；
+#   ② 远郊必去落单回座——无时刻远郊必去卡 / 落 unplaced 而当天班车卡还在
+#      （孤儿 access-out-*）时，按班次回座、其后卡顺延（读闸调用，存量自愈）。
+
+#: 「落单餐厅」判据：餐卡到冲突站所需腿 ≥ 此分钟数 = 餐厅不在当天动线上
+#: （798 艺术区店 → 慕田峪 188 分钟）。城区正常餐腿（≤20km ≈ 37 分钟）不
+#: 触发，仍走既有「顺延晚点卡」口径。
+STRANDED_MEAL_LEG_MIN = 60
+
+#: 接驳/桥/打车渲染件（与 _is_filler 的渲染件口径同）：不是远郊点本体。
+_RENDER_CARD_PREFIXES = ("leg-bridge-", "access-out-", "access-return-", "taxi-board-")
+
+#: 回座后餐卡的通用占位名（engine meals.py 同名：午餐/晚饭）。
+_PLACEHOLDER_NAMES = {"lunch": ("午餐", "Lunch"), "dinner": ("晚饭", "Dinner")}
+
+
+def _is_auto_restaurant_card(item) -> bool:
+    """系统推荐的真餐馆卡：food 类、带坐标，且不是用户自己的安排。
+
+    用户手钉/手建/心愿（must）/精选宴秀卡都不算——那是用户要的店，
+    它与必去冲突时留给既有时刻顺延口径，绝不被退回占位。"""
+    if not isinstance(item, VisitItem) or (item.category or "") != "food":
+        return False
+    if (
+        item.pinned
+        or getattr(item, "created", False)
+        or getattr(item, "curated", False)
+        or getattr(item, "must", False)
+    ):
+        return False
+    return item.location is not None
+
+
+def stranded_meal_yields(earlier, later) -> bool:
+    """违规对 (earlier, later) 是否属于「落单餐厅挡了必去」。
+
+    成立条件：earlier 是系统推荐的真餐馆卡；later 是必去或名录本体观光件
+    （非餐宿/交通）；且两站所需腿 ≥ STRANDED_MEAL_LEG_MIN。后卡只是普通
+    可选件、或只是城区正常餐腿时返回 False——照旧按时刻顺延。"""
+    if not _is_auto_restaurant_card(earlier):
+        return False
+    if not isinstance(later, VisitItem) or (later.category or "") in (
+        "food",
+        "hotel",
+        "transfer",
+        "transport",
+    ):
+        return False
+    if not (getattr(later, "must", False) or _is_landmark(later)):
+        return False
+    from .rules import travel_gap_needed
+
+    need = travel_gap_needed(earlier, later)
+    return bool(need) and int(need) >= STRANDED_MEAL_LEG_MIN
+
+
+def neutralize_stranded_restaurant(item) -> bool:
+    """落单的真餐馆卡退回无坐标占位餐卡：卡号/槽位保留，实体、坐标与时刻
+    清空（占位卡随后由兜底排程按 flex 餐流重落）。幂等：无坐标卡不触发。"""
+    if not _is_auto_restaurant_card(item):
+        return False
+    iid = str(item.item_id or "")
+    is_lunch = "lunch" in iid or (
+        "dinner" not in iid
+        and item.start_time is not None
+        and item.start_time.hour * 60 + item.start_time.minute < 15 * 60
+    )
+    item.name, item.name_en = _PLACEHOLDER_NAMES["lunch" if is_lunch else "dinner"]
+    item.poi_id = None
+    item.address = None
+    item.address_en = None
+    item.opening_hours = None
+    item.opening_hours_en = None
+    item.location = None
+    item.anchor_location = None
+    item.anchor_from_prev = False
+    item.start_time = None
+    item.end_time = None
+    item.return_hint = None
+    for field in (
+        "distance_to_next_km",
+        "next_walk_minutes",
+        "next_leg_minutes",
+        "next_leg_mode",
+        "next_leg_cost_cny",
+        "next_leg_cost_note",
+        "next_leg_detail",
+    ):
+        setattr(item, field, None)
+    item.next_leg_hotel_missing = False
+    return True
+
+
+def _same_city(a, b) -> bool:
+    return str(a or "").strip().removesuffix("市") == str(b or "").strip().removesuffix(
+        "市"
+    )
+
+
+def _is_stranded_remote_must(item, names: set[str]) -> bool:
+    return (
+        isinstance(item, VisitItem)
+        and not str(getattr(item, "item_id", "") or "").startswith(
+            _RENDER_CARD_PREFIXES
+        )
+        and _is_remote(item)
+        and item.start_time is None
+        and (getattr(item, "must", False) or str(item.name or "").strip() in names)
+    )
+
+
+def _restore_remote_card(cand, visit_id: str, day: DayPlan) -> VisitItem | None:
+    """unplaced 必去 → 远郊点卡，并按库内档案挂接驳链（attach_access 同源：
+    只喂一张卡的单日临时盘，不碰行程里的其它卡）。挂不上班次档案=None
+    （不是班次点，不属于本通道）。"""
+    from ..poi_access import attach_access, city_profiles
+    from .models import ItineraryPlan
+
+    card = VisitItem(
+        item_id=visit_id,
+        name=str(cand.name or ""),
+        poi_id=getattr(cand, "poi_id", None),
+        category=getattr(cand, "category", None) or "attraction",
+        city=getattr(cand, "city", None) or day.base_city,
+        day=day.day,
+        duration_minutes=int(getattr(cand, "duration_minutes", 0) or 0) or None,
+        location=getattr(cand, "location", None),
+        opening_hours=getattr(cand, "opening_hours", None),
+        best_visit_time=getattr(cand, "best_visit_time", None),
+        must=True,
+    )
+    if not card.location:
+        return None  # 无坐标=无从落位（与绑定不到城市的骨架必去同口径）
+    try:
+        attach_access(
+            ItineraryPlan(
+                itinerary_id="remote-must-seat",
+                cities=[card.city],
+                days=[DayPlan(day=day.day, base_city=day.base_city, items=[card])],
+            ),
+            city_profiles(card.city),
+        )
+    except Exception:  # noqa: BLE001 - 档案不可用=按无班次处理
+        return None
+    if not _is_remote(card):
+        return None
+    card.remote = True
+    return card
+
+
+def _visit_fits_hours(card: VisitItem, start: int, end: int) -> bool:
+    """游览段整段落在营业窗内（无营业数据=不拦，口径同铁律 2）。"""
+    from app.services.meal_periods import parse_opening_windows
+
+    windows = parse_opening_windows(getattr(card, "opening_hours", None))
+    if not windows:
+        return True
+    return any(open_m <= start and end <= close_m for open_m, close_m in windows)
+
+
+def _day_is_consistent(day: DayPlan) -> bool:
+    """回座后的当天盘自检：无时间重叠、无零车程贴排（与校验器同口径）。"""
+    from .rules import _check_time_conflicts, travel_gap_violations
+
+    visits = [v for v in day.items if isinstance(v, VisitItem)]
+    return not _check_time_conflicts(day.day, visits) and not travel_gap_violations(
+        day.day, visits
+    )
+
+
+def _drop_unseated_disclosures(plan: "ItineraryPlan", name: str) -> None:
+    """回座后撤掉「该必去没排上」的存量披露：点名降级行 + 超容量建议行
+    （建议行由 _audit_must_coverage 按新名册重算重挂，旧的不留着打架）。"""
+    import re
+
+    advice_re = re.compile(r"^\d+ (?:个必去排不下|must-visits could not be arranged)")
+    stale = (f"「{name}」暂未排上时刻", f"'{name}' could not be timed today")
+    plan.assumptions = [
+        line
+        for line in list(getattr(plan, "assumptions", None) or [])
+        if not (
+            any(s in line for s in stale) or advice_re.match(str(line or "").strip())
+        )
+    ]
+
+
+def reseat_stranded_remote_musts(
+    plan: "ItineraryPlan",
+    *,
+    must_names: list[str] | None = None,
+    avoid_names: list[str] | None = None,
+    lang: str = "zh",
+) -> list[str]:
+    """远郊必去落单 → 当天回座（2026-12-13 慕田峪落单案）。
+
+    触发（每天独立判定，幂等——远郊点已带时刻在场即零动作）：
+      ① 当天有落单的远郊必去卡（无时刻、must 或点名必去）；
+      ② 当天的班车去程卡（access-out-*）还在、它服务的远郊点卡却不在了，
+         而该必去正躺在 unplaced（day_hint=当天）——孤儿班车卡就是签名。
+    动作：必去按班次到站时刻回座（无去程卡时交兜底排程按班次表落位）；
+    班车发车之后的卡让开——系统推荐的落单餐厅退回占位、其余非钉卡清时刻
+    交兜底排程顺延（排不下的留无时刻，由 demote 如实披露：让位的永远是
+    低优先卡，不是名录秩最高的远郊必去）。只动当天盘；自检不过整日回滚。
+    用户点掉的（avoid）不回魂；钉卡与回座窗冲突时不动（铁律 19）。"""
+    from copy import deepcopy
+
+    from .models import ItineraryPlan
+
+    names = {str(n or "").strip() for n in (must_names or [])}
+    avoid = {str(n or "").strip() for n in (avoid_names or [])}
+    notes: list[str] = []
+    for day in plan.days:
+        visits = [i for i in day.items if isinstance(i, VisitItem)]
+        remote = [
+            v
+            for v in visits
+            if not str(v.item_id or "").startswith(_RENDER_CARD_PREFIXES)
+            and _is_remote(v)
+        ]
+        if any(v.start_time is not None for v in remote):
+            continue  # 远郊点在场带时刻：没有落单
+        stranded = [
+            v
+            for v in remote
+            if _is_stranded_remote_must(v, names) and v.name not in avoid
+        ]
+        out_card = next(
+            (
+                i
+                for i in visits
+                if str(i.item_id or "").startswith("access-out-")
+                and i.start_time is not None
+                and i.end_time is not None
+            ),
+            None,
+        )
+        cand = None
+        # 回滚快照须在回座卡插入之前取（2026-12-14）：插入后取的快照含无时刻的
+        # 回座卡，回滚整日会把一张落单卡留在盘上（钉卡挡窗案实录）。
+        snapshot = deepcopy(day.items)
+        if not stranded:
+            if out_card is None:
+                continue
+            visit_id = str(out_card.item_id)[len("access-out-") :]
+            if any(
+                str(getattr(i, "item_id", "") or "") == visit_id
+                for d in plan.days
+                for i in d.items
+            ):
+                continue  # 去程卡有主：不属于孤儿签名
+            cand = next(
+                (
+                    u
+                    for u in plan.unplaced or []
+                    if u.day_hint == day.day
+                    and (u.must or str(u.name or "").strip() in names)
+                    and str(u.name or "").strip() not in avoid
+                    and (not u.city or _same_city(u.city, day.base_city))
+                    and not any(
+                        str(getattr(i, "name", "") or "").strip()
+                        == str(u.name or "").strip()
+                        for d in plan.days
+                        for i in d.items
+                    )
+                ),
+                None,
+            )
+            if cand is None:
+                continue
+            card = _restore_remote_card(cand, visit_id, day)
+            if card is None:
+                continue
+            day.items.insert(day.items.index(out_card) + 1, card)
+            stranded = [card]
+        card = stranded[0]
+        if len(stranded) > 1:
+            continue  # 一天多个远郊必去落单：形态不明，不猜
+        if card.duration_minutes is None:
+            continue
+
+        dur = int(card.duration_minutes)
+        if out_card is not None and card.start_time is None:
+            arrive = out_card.end_time.hour * 60 + out_card.end_time.minute
+            if not _visit_fits_hours(card, arrive, arrive + dur):
+                day.items = snapshot
+                continue  # 到站太晚，游览段出不了营业窗：不造假排期
+            card.start_time = _time(arrive // 60, arrive % 60)
+            card.end_time = _time((arrive + dur) // 60, (arrive + dur) % 60)
+        window_lo = (
+            out_card.start_time.hour * 60 + out_card.start_time.minute
+            if out_card is not None and out_card.start_time is not None
+            else 0
+        )
+        blocked = False
+        for v in list(day.items):
+            if not isinstance(v, VisitItem) or v is card or v is out_card:
+                continue
+            if str(v.item_id or "").startswith(_RENDER_CARD_PREFIXES):
+                if str(v.item_id).startswith(("access-return-", "taxi-board-")):
+                    day.items.remove(v)  # 回城/接驳打车是渲染件：出站副本按新时刻重挂
+                continue
+            if (v.category or "") == "hotel" or v.start_time is None:
+                continue
+            start = v.start_time.hour * 60 + v.start_time.minute
+            end = (
+                v.end_time.hour * 60 + v.end_time.minute
+                if v.end_time is not None
+                else start
+            )
+            if end <= window_lo:
+                continue  # 班车发车之前就结束的卡不动（晨卡/升旗件照旧）
+            if v.pinned:
+                # 钉卡压在回座窗上（铁律 19）：不动，本日回座作废。
+                blocked = card.end_time is None or start < (
+                    card.end_time.hour * 60 + card.end_time.minute
+                )
+                break
+            if (
+                _is_auto_restaurant_card(v)
+                and card.end_time is not None
+                and start < (card.end_time.hour * 60 + card.end_time.minute)
+            ):
+                # 压在班车/游览窗里的系统推荐餐厅：旅行人此刻不在城区，
+                # 坐标只会造出假腿——退回占位。窗外的餐厅只清时刻、由兜底
+                # 排程顺延到回城之后，推荐照留。
+                neutralize_stranded_restaurant(v)
+            v.start_time = None
+            v.end_time = None
+        if blocked:
+            day.items = snapshot
+            continue
+
+        # 只重排当天盘：兜底排程喂「只含本日的临时盘」，同一批卡对象就地
+        # 改时刻，别的天零波及。
+        from app.services.agent.plan import _fallback_sequence_times
+
+        _fallback_sequence_times(
+            ItineraryPlan(
+                itinerary_id=plan.itinerary_id,
+                cities=list(plan.cities or []),
+                days=[day],
+            )
+        )
+        if card.start_time is None or not _day_is_consistent(day):
+            day.items = snapshot
+            continue  # 回座失败（排不开/自检不过）：整日回滚，诚实留给披露
+        if cand is not None:
+            plan.unplaced = [u for u in plan.unplaced or [] if u is not cand]
+        _drop_unseated_disclosures(plan, str(card.name or ""))
+        start = _hm(_mins(card.start_time) or 0)
+        notes.append(
+            _n(
+                lang,
+                f"必去优先：第{day.day}天「{card.name}」已按班次回座 {start}-"
+                f"{_hm(_mins(card.end_time) or 0)}，当天其余安排顺延",
+                f"Day {day.day}: must-visit '{card.name}' reseated on its shuttle "
+                f"day {start}-{_hm(_mins(card.end_time) or 0)}; the day's other "
+                "stops shifted accordingly",
+            )
+        )
+    return notes

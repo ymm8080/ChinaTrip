@@ -39,6 +39,21 @@ def _hours_ok(candidate, start_min: int) -> bool:
     return any(open_m <= start_min < close_m for open_m, close_m in windows)
 
 
+#: 占位餐物化的就近闸半径 km——与引擎绑定餐的硬闸
+#: ``model/c09_c16.MEAL_NEAR_SIGHT_KM``（2.5）同值同义（test_remote_must_seat
+#: 断言两处相等）。本模块不 import 模型层（装配层不依赖 OR-Tools）。
+#:
+#: 2026-12-13 慕田峪案（会话 8ce9ed1f）：外部店此前只按「到前站/后站距离
+#: 取大者最小」选、没有距离闸。远郊日（慕田峪班车日）午餐占位卡排在游览
+#: 之前时，锚点只剩 60km 外的景区本体——「离景区最近的城区店」胜出
+#: （那家小馆·798艺术区店），坐标一挂上卡就成了「798 → 慕田峪打车 188
+#: 分钟」的假腿，下游 heal_leg_gaps 据此把最高优先级的慕田峪清成无时刻。
+#: 用户 2026-11-26 定版「LUNCH SHOULD BE EITHER NEAR LAST SITE OR NEAR NEXT
+#: SITE DEPENDING ON TIMING」：离前后任一站都超过本半径的店不在当天动线
+#: 上，宁留「自由安排」占位（读闸 heal_free_meal_cards 另按最近站 2km 补店）。
+MEAL_FILL_NEAR_KM = 2.5
+
+
 def _sight_location(item) -> GeoPoint | None:
     if (item.category or "") in ("food", "hotel", "transport", "transfer"):
         return None
@@ -144,8 +159,14 @@ def fill_placeholder_meals(
                         )
                     if not distances:
                         continue
+                    far = max(distances)
+                    if far > MEAL_FILL_NEAR_KM:
+                        # 就近闸：离前站或后站任一个太远 = 不在动线上，不物化
+                        # （远郊日午餐锚在 60km 外的景区本体时，任何城区店都
+                        # 在此被挡——旅行人此刻在班车/景区，不在城区）。
+                        continue
                     key = (
-                        max(distances),
+                        far,
                         -float(candidate.quality or 0.0),
                         -int(getattr(candidate, "rating_count", None) or 0),
                         poi_id,

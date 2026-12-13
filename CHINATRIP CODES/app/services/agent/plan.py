@@ -80,6 +80,8 @@ from app.services.itinerary.geo import area_labels, cluster_days
 from app.services.itinerary.hotfix_1117 import (
     LANDMARK_SIGHT_CATS,
     LANDMARK_SITE_RANK,
+    neutralize_stranded_restaurant,
+    stranded_meal_yields,
 )
 from app.services.itinerary.models import (
     INTERCITY_BUFFER_MINUTES,
@@ -13479,6 +13481,25 @@ def _pin_service_windows(plan: ItineraryPlan) -> list[str]:
             depart = target if first is None else max(target, first)
             if last is not None and depart > last:
                 continue  # 当天赶不上末班：交收口换打车直达
+            # 发车须落在时刻表上（2026-12-14 慕田峪案）：「9 点左右」目标档常
+            # 不是真班次——慕田峪班次 07:30/08:30/09:30/10:30，按 9:00 假发车
+            # 钉出的到站会与真班车卡（09:30-11:08）冲撞判废，兜底探针转手把
+            # 必去推晚 30 分钟。卡上带时刻表时向上取不早于目标的下一班。
+            _dep_times: list[int] = []
+            for _raw in getattr(visit, "access_depart_times", None) or []:
+                try:
+                    _h, _, _m = str(_raw).partition(":")
+                    _mm = int(_h) * 60 + int((_m or "0")[:2])
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= _mm < 24 * 60:
+                    _dep_times.append(_mm)
+            if _dep_times:
+                _next_dep = [t for t in _dep_times if t >= depart]
+                if _next_dep:
+                    depart = min(_next_dep)
+                    if last is not None and depart > last:
+                        continue  # 下一班已晚于末班：与赶不上末班同口径
             ride = getattr(visit, "access_ride_minutes", None) or 0
             last_mile = getattr(visit, "access_last_mile_minutes", None) or 0
             start = max(depart + ride + last_mile, lo or 0)
@@ -13536,6 +13557,13 @@ def _clamp_chain_gaps(plan: ItineraryPlan) -> list[str]:
         timed.sort(key=lambda i: _minutes_of(i.start_time))
         for idx in range(1, len(timed)):
             cur = timed[idx]
+            # 前一件就是本件的去程班车卡（access-out-<本件id>）：车程已含在
+            # 卡窗内（到站时刻=班车卡尾），接驳链按 0 算——再叠头部链
+            #（打车+候车+车上≈197 分钟）= 双算车程，能把远郊点推 ~3 小时
+            #（2026-12-14 慕田峪回座案：到站 11:08 被钳到 14:25）。
+            _own_shuttle = str(
+                getattr(timed[idx - 1], "item_id", "") or ""
+            ) == ("access-out-" + str(getattr(cur, "item_id", "") or ""))
             prev_located = None
             for back in range(idx - 1, -1, -1):
                 cand = timed[back]
@@ -13551,11 +13579,13 @@ def _clamp_chain_gaps(plan: ItineraryPlan) -> list[str]:
                 if prev_located is not None
                 else head_chain_minutes(cur, morning_rush=True)
             )
+            if _own_shuttle:
+                chain = 0  # 班车卡尾即到站时刻，接驳链不另叠（见上方说明）
             if chain is None and prev_located is not None:
                 chain = _leg_minutes_estimate(prev_located, cur)
                 if chain is None:
                     chain = TRAVEL_GAP_FLOOR_MIN
-            if not chain:
+            if not chain and not _own_shuttle:
                 continue
             prev_end = (
                 _minutes_of(timed[idx - 1].end_time)
@@ -13578,9 +13608,13 @@ def _clamp_chain_gaps(plan: ItineraryPlan) -> list[str]:
             # 班次服务窗（2026-11-16 用户拍板「超窗就换天/换方式」）：口径与
             # 餐腿相位共用 _window_gap_minutes，避免两处各算一套。
             win_gap, win_note = _window_gap_minutes(timed[idx - 1], cur, prev_end)
-            if win_gap is not None:
+            if win_gap is not None and not _own_shuttle:
                 need = prev_end + win_gap
-            if win_note and not any(cur.name in n and "末班" in n for n in notes):
+            if (
+                win_note
+                and not _own_shuttle
+                and not any(cur.name in n and "末班" in n for n in notes)
+            ):
                 notes.append(L(f"第{day.day}天「{cur.name}」{win_note}", win_note))
             # 日终闸：推到 21:30 之后只会把晚饭/夜卡拖成 22:52，宁可保留
             # 原时刻让校验去点名（不制造更差的时刻表）。
@@ -20987,6 +21021,18 @@ def heal_leg_gaps(plan: ItineraryPlan) -> list[str]:
         later = by_id.get(first.item_ids[-1]) if first.item_ids else None
         if later is None or later.pinned:
             continue  # 晚点是钉（用户安排）或已不在——校验层披露，不硬修
+        # 2026-12-13 慕田峪落单案（会话 8ce9ed1f）：违规对是「落单餐厅 →
+        # 必去」时，让位的是餐厅不是必去。远郊日午餐被物化成 50km 外的城区店
+        # （那家小馆·798艺术区店），其坐标造出「→ 慕田峪打车 188 分钟」假腿；
+        # 旧口径一律从晚点卡清起，把名录秩 0 的慕田峪清成无时刻、落想去，
+        # 而名录秩 10 的老北京胡同游坐进了它的位置。先判定并退回占位餐卡
+        # （判定唯一定义点 hotfix_1117.stranded_meal_yields），再照旧重排。
+        yield_note = ""
+        earlier = by_id.get(first.item_ids[0]) if first.item_ids else None
+        if stranded_meal_yields(earlier, later):
+            _meal_name = str(getattr(earlier, "name", "") or "")
+            neutralize_stranded_restaurant(earlier)
+            yield_note = f"，落单餐厅「{_meal_name}」已退回占位餐卡"
         # 从违规晚点起清非钉条目时刻（餐/酒店保持原位由兜底窗尊重）
         later_min = later.start_time.hour * 60 + later.start_time.minute
         touched = 0
@@ -21004,7 +21050,9 @@ def heal_leg_gaps(plan: ItineraryPlan) -> list[str]:
         if not touched:
             continue  # 没有可动的自由点——交校验披露
         _fallback_sequence_times(plan)
-        notes.append(f"day{day.day} {first.message}——已带腿重排 {touched} 项")
+        notes.append(
+            f"day{day.day} {first.message}——已带腿重排 {touched} 项{yield_note}"
+        )
         # 单轮修复；重排后仍违的对（如钉间冲突）留给校验披露
     return notes
 

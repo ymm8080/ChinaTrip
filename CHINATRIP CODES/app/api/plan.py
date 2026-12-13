@@ -115,6 +115,7 @@ from app.services.itinerary.hotfix_1117 import (
     evict_pre_remote_fillers,
     fold_restaurant_visit_cards,
     rescue_entry_gated_musts,
+    reseat_stranded_remote_musts,
     restore_evicted_fillers,
     retime_remote_day_from_access,
 )
@@ -3623,12 +3624,21 @@ def _audit_must_coverage(session: PlanSession) -> None:
     # 2026-11-23 兵马俑案：别名必去键解析（见 _resolve_must_poi_ids）——
     # 兵马俑已被引擎排为「秦始皇帝陵博物院」卡，纯名匹配恒报「未排上」。
     must_poi_ids = _resolve_must_poi_ids(must_names, getattr(session, "cities", None))
+    # 2026-12-13 慕田峪落单案（会话 8ce9ed1f）：远郊必去落单先按班次回座——
+    # 无时刻的远郊必去卡、或落 unplaced 而当天班车去程卡还在（孤儿签名）
+    # 时，最高优先级的必去不得被落单餐厅/低优先卡挤掉，其后卡顺延。存量
+    # 会话打开即自愈；幂等（远郊点带时刻在场即零动作）。必须排在其余
+    # 让位/清场 pass 之前——后面的闸都按「谁在场带时刻」判。
+    notes: list[str] = reseat_stranded_remote_musts(
+        session.plan,
+        must_names=must_names,
+        avoid_names=list(getattr(session, "avoid_sites", None) or []),
+        lang=lang,
+    )
     # R12-E（2026-11-19 用户令「指定的天坛为什么漏了，没指定的景山
     # 插进去了」）：先营救——被入场闸剥掉的必去顶进让出的填充窗口；
     # 营救不了再走必让位清场。
-    notes: list[str] = list(
-        rescue_entry_gated_musts(session.plan, must_names=must_names, lang=lang)
-    )
+    notes += rescue_entry_gated_musts(session.plan, must_names=must_names, lang=lang)
     # 让位清单（2026-11-22 上海→西安→北京案，用户「兵马俑 PRIORITY 最高，
     # 再怎么删也不会删它」）：让位不是撤完就算——撤不成就得放回，否则 D2
     # 只剩华清宫、下午空 5 小时，兵马俑/秦俑情凭空消失。
