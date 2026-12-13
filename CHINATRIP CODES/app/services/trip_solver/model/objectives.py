@@ -154,106 +154,72 @@ class ObjectiveTier:
 
 
 def must_coverage_weights(request, candidates) -> dict[str, int]:
-    """Priority-preserving must coverage weights (2026-12-05 用户令：容量不够
-    时「keep most prioritized sites」——慕田峪/兵马俑这类头档必去不得被几张
-    低优先点合力挤掉）。
+    """Priority-preserving must coverage weights (2026-12-13 用户令：当日容量
+    不足时，「KEEP SITES IN SEQUENCE OF MANUAL DEFINED SITE (MUST GO, wish
+    list), then HIGH PRIORITY SITE AND REMOVE LOW PRIORITY SITE」——即严格
+    按用户手排清单的顺序保留，永远不靠运气、不按城市随机砍点）。
 
-    删点序（用户拍板层级，全部在 CP-SAT 覆盖层内完成）：
-      ① user inputs —— 只认真人确认的必去（coverage 里 fills 无 rid 不计），
-         即「用户输入的点先于任何自动填充」；
-      ② site priority / tier —— 名录秩 site_rank（UNESCO 本体 < curated/国际
-         精选 < 5A < 其它；串号子项 20 不单独抬档，按普通档处理）；
-      ③ rate —— 库内数据分 quality；
-      ④ rate number —— 点评数 rating_count；
-      ⑤ 片单行序（同档同分同评的最终 tie-break）。
+    删点序（用户 2026-12-13 拍板，全部在 CP-SAT 覆盖层内完成）：
+      ① 必去清单（must_visits）的行序 —— 用户手排第一名最先保；
+      ② 想去清单（wish list）的行序 —— 必去全部之后，才轮到心愿；
+      ③ 同城剩余并列时按上面的行序逐名递减，不再有任何「评分/点评数/
+         名录秩」的二次重排（site_rank 不再改变用户手排顺序）。
     同一城市内沿此序赋**严格超递增权重**（`weight[i] > Σ 更低优先级权重`），
     于是求解器宁可放弃任意数量的后排点，也不会为它们放弃一个更靠前的点。
-    不能退化成「求和权重」——那让 234 分的慕田峪扛不住南锣(138)+798(135)=273
-    的组合，被「两张低优」换走（it-daa30ed6db57 实锤）。
+    不能退化成「求和权重」——那让靠前的点扛不住多张靠后点合力，被「两张
+    低优」换走（it-daa30ed6db57 实锤）。
 
-    2026-12-08 用户令：remote 不是优先级，不在本函数抬权；远郊只通过
-    独占日、早出发、天气等约束生效。「想去」愿望与 fill 永不进 must
-    优先梯（wish 地板 1，fill 不进 coverage）。
+    2026-12-08 用户令仍生效：remote 不是优先级，不在本函数抬权；远郊只通过
+    独占日、早出发、天气等约束生效。fill 永不进 coverage。
 
     城市之间互不比较（各有自己的天窗），故超递增只在城内建梯；跨城不会
     出现北京点与西安点抢档。绑定不到城市的骨架必去（无坐标，本就排不进）
     与「想去」愿望统一给地板权重 1，不参与优先级梯。
     """
-    musts = list(getattr(request, "musts", ()) or [])
-    # rid → (city, site_rank, quality, rating_count)。排序层级（2026-12-08
-    # 用户令「PRIORITY & TIER」）：site_rank=名录秩（UNESCO 本体 0 <
-    # curated/intl 10 < 5A 30 < 其它 40；串号 20 归普通档），quality=库内
-    # 数据分，rating_count=点评数，片单行序仅作最终 tie-break。
-    info_by_rid: dict[str, tuple[str, int, float, int]] = {}
+    # rid → 城市（必去与心愿的候选都可能带 city；骨架候选无 city）。
     city_by_rid: dict[str, str] = {}
     for c in candidates:
-        if not getattr(c, "rid", None) or (
-            getattr(c, "kind", "requested") != "requested"
-        ):
-            continue
-        rid = str(c.rid)
-        if rid not in city_by_rid and getattr(c, "city", None):
-            city_by_rid[rid] = str(c.city)
-        if rid not in info_by_rid:
-            try:
-                q = float(getattr(c, "quality", None) or 0.0)
-            except (TypeError, ValueError):
-                q = 0.0
-            try:
-                rc = int(getattr(c, "rating_count", None) or 0)
-            except (TypeError, ValueError):
-                rc = 0
-            try:
-                sr = int(getattr(c, "site_rank", 40))
-            except (TypeError, ValueError):
-                sr = 40
-            if sr == 20:  # 串号子项不单独抬档，与普通点同档比较质量/点评数
-                sr = 40
-            info_by_rid[rid] = (str(getattr(c, "city", None) or ""), sr, q, rc)
+        rid = getattr(c, "rid", None)
+        if rid and getattr(c, "city", None):
+            city_by_rid.setdefault(str(rid), str(c.city))
+
+    def _rids(items) -> list[str]:
+        return [str(m.rid) for m in (items or ()) if getattr(m, "rid", None)]
+
+    # ① 必去点名序 → ② 心愿清单序；去重保序（编辑链可能重复同 rid）。
+    musts = list(dict.fromkeys(_rids(getattr(request, "musts", ()))))
+    must_set = set(musts)
+    wishes = [
+        rid
+        for rid in dict.fromkeys(_rids(getattr(request, "wishes", ())))
+        if rid not in must_set
+    ]
     by_city: dict[str, list[str]] = {}
-    pos_by_rid: dict[str, int] = {}
-    unknown: list[str] = []
-    for pos, m in enumerate(musts):
-        rid = str(m.rid)
-        pos_by_rid[rid] = pos
+    unknown_musts: list[str] = []
+    for rid in musts + wishes:
         city = city_by_rid.get(rid)
         if city:
             by_city.setdefault(city, []).append(rid)
-        else:
-            unknown.append(rid)
+        elif rid in must_set:
+            unknown_musts.append(rid)
     weights: dict[str, int] = {}
-    groups: list[list[str]] = list(by_city.values()) + [[rid for rid in unknown]]
-    for rids in groups:
+    for rids in list(by_city.values()) + [unknown_musts]:
         if not rids:
             continue
-
-        # 2026-12-05 用户令「user inputs → priority/tier → rate → rate number」：
-        # 城内按库内数据分（名录档+评分）降序，点评数降序，片单行序兜底——
-        # 再沿此序建严格超递增权重。于是「更高档/更受评的点」永远压过任意
-        # 数量更低档的点：不会出现「两张低优先点合力挤掉一张头档必去」。
-        #
-        # 只按名录档、质量、点评数、片单行序排序。remote 不进入此键；
-        # 串号子项已在读取 site_rank 时归一为普通档。
-        def _key(rid: str) -> tuple:
-            _city, sr, q, rc = info_by_rid.get(rid, ("", 40, 0.0, 0))
-            return (sr, -q, -rc, pos_by_rid.get(rid, 0))
-
-        ordered = sorted(rids, key=_key)
-        n = len(ordered)
-        for rank, rid in enumerate(ordered):
+        n = len(rids)
+        for rank, rid in enumerate(rids):
             # 序首=最高优先级（权重最高）；1<< 保证严格超递增。
             weights[rid] = 1 << (n - 1 - rank)
-    # 愿望（wishes）永不进优先梯：它们只是「若能排下更好」，不得与用户
-    # 确认的必去同权或更高（R88 八达岭顶掉慕田峪的根因）。
-    for w in getattr(request, "wishes", ()) or []:
-        weights[str(w.rid)] = 1
+    # 绑定不到城市的心愿：无从比较，给地板 1（不参与任何城市梯）。
+    for rid in wishes:
+        weights.setdefault(rid, 1)
     return weights
 
 
 def _coverage(bundle: "VarBundle", enriched: "EnrichedSnapshot") -> ObjectiveTier:
     request = enriched.snapshot.request
-    # 2026-12-05：删点序=清单位序（行序即优先级），城内超递增——高优先级必去
-    # 不再被多张低优先级点合力挤掉（清单卡「行序即优先级」的兑现）。
+    # 2026-12-13 用户令：删点序=用户手排清单序（必去行序 → 心愿行序），城内
+    # 超递增——靠前的点不再被靠后点合力挤掉，site_rank/评分不插队。
     weights = must_coverage_weights(request, enriched.snapshot.candidates)
     expression = sum(
         bundle.unplaced[rid] * weights.get(rid, 1) for rid in bundle.unplaced

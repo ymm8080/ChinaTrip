@@ -21,8 +21,8 @@
       "en": "same-day family constraint cannot fit {name}'s family"
     },
     "day_capacity_conflict": {
-      "zh": "当日容量不足，{name}排不下",
-      "en": "day capacity exhausted: {name} does not fit"
+      "zh": "{name}与已排行程的当日时段/片区组合冲突，本轮未能排入",
+      "en": "{name} conflicts with the seated day's time/area combination this round"
     },
     "no_seatable_day": {
       "zh": "{name}在现有约束下没有可排的日期",

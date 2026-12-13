@@ -1,10 +1,12 @@
-"""2026-12-05 用户令：容量不够时「keep most prioritized sites」，删点序在
-CP-SAT 覆盖层内按 **user inputs → site tier(名录秩) → rate(数据分) →
-rate number(点评数) → 片单行序** 排（城内严格超递增）。
+"""2026-12-13 用户令：当日容量不足时严格按用户手排清单顺序保留 ——
+「KEEP SITES IN SEQUENCE OF MANUAL DEFINED SITE (MUST GO, wish list), then
+HIGH PRIORITY SITE AND REMOVE LOW PRIORITY SITE」。即必去清单(must_visits)
+行序在前、想去清单(wish list)行序在后，先删最靠后的低优先点；
+site_rank / quality / 点评数 **不再** 二次重排用户手排顺序。
 
-it-daa30ed6db57 实录：慕田峪长城（UNESCO 本体）被南锣+798 两张低档点合力
-挤掉；兵马俑被串号子项/抵达日时辰挤掉。修复后：低档点先被删，头档必去按
-超递增权重永远保留。
+it-ecb072686a07 实录：北京「北京环球度假区」在必去清单第 2 位，却被引擎删掉，
+反而保留了排在其后的颐和园/故宫/天坛等；慕田峪长城(清单第 9 位)被抬到引擎第 2
+位。修复后：清单靠前的必留，靠后的先删。
 """
 
 from __future__ import annotations
@@ -53,10 +55,15 @@ def _cand(
     )
 
 
-def _snap(musts, cands, *, days, cities):
+def _snap(musts, cands, *, days, cities, wishes=()):
     return FactSnapshot(
         schema_version=2,
-        request=TripRequest(days=days, cities=tuple(cities), musts=tuple(musts)),
+        request=TripRequest(
+            days=days,
+            cities=tuple(cities),
+            musts=tuple(musts),
+            wishes=tuple(wishes),
+        ),
         candidates=tuple(cands),
         source="synthetic",
     )
@@ -68,8 +75,8 @@ def _super_increasing(weights, rids_in_order):
         assert weights[rids_in_order[i]] > lower, (rids_in_order[i], weights)
 
 
-def test_weights_super_increasing_per_city():
-    """同城内严格超递增；跨城各建一梯（互不相压）。"""
+def test_weights_follow_manual_order_per_city():
+    """同城严格按清单行序赋权，rank/quality 颠倒也不改变顺序；跨城各建一梯。"""
     musts = [
         _req("r1", "京甲"),
         _req("r2", "京乙"),
@@ -77,41 +84,61 @@ def test_weights_super_increasing_per_city():
         _req("r4", "西安甲"),
         _req("r5", "西安乙"),
     ]
+    # 故意让 rank/quality 与行序相反：行序第一的 r1 档最低、分最差。
     cands = [
-        _cand("c1", "京甲", rid="r1", city="北京", site_rank=0, quality=79),
+        _cand("c1", "京甲", rid="r1", city="北京", site_rank=40, quality=1),
         _cand("c2", "京乙", rid="r2", city="北京", site_rank=10, quality=46),
-        _cand("c3", "京丙", rid="r3", city="北京", site_rank=40, quality=1),
-        _cand("c4", "西安甲", rid="r4", city="西安", site_rank=0, quality=77),
-        _cand("c5", "西安乙", rid="r5", city="西安", site_rank=30, quality=61),
+        _cand("c3", "京丙", rid="r3", city="北京", site_rank=0, quality=80),
+        _cand("c4", "西安甲", rid="r4", city="西安", site_rank=40, quality=1),
+        _cand("c5", "西安乙", rid="r5", city="西安", site_rank=0, quality=80),
     ]
     w = must_coverage_weights(
         _snap(musts, cands, days=2, cities=["北京", "西安"]).request, cands
     )
-    # 北京：名录秩 0 < 10 < 40 → r1 > r2 > r3，且超递增
+    # 北京：行序 r1 > r2 > r3，且严格超递增
     _super_increasing(w, ["r1", "r2", "r3"])
-    # 西安：秩 0 < 30 → r4 > r5
+    # 西安：行序 r4 > r5
     _super_increasing(w, ["r4", "r5"])
     # 跨城各建一梯：西安只有 2 位，最高位=2（不被北京 3 位梯抬高）
     assert w["r4"] == 2 and w["r5"] == 1
 
 
-def test_tier_then_quality_order():
-    """同城同档看数据分，数据分同看点评数。"""
+def test_list_order_beats_quality_and_rating():
+    """同城行序优先：数据分/点评数再高也不能插到清单前面。"""
     musts = [_req("r1", "A"), _req("r2", "B"), _req("r3", "C")]
     cands = [
-        _cand("c1", "A", rid="r1", site_rank=10, quality=46, rc=100),
+        _cand("c1", "A", rid="r1", site_rank=10, quality=1, rc=10),
         _cand("c2", "B", rid="r2", site_rank=10, quality=46, rc=9000),
-        _cand("c3", "C", rid="r3", site_rank=10, quality=48, rc=10),
+        _cand("c3", "C", rid="r3", site_rank=10, quality=80, rc=100000),
     ]
     w = must_coverage_weights(
         _snap(musts, cands, days=1, cities=["北京"]).request, cands
     )
-    # C(quality48) 最高；A/B 同分 → 点评数多者 B 高
-    _super_increasing(w, ["r3", "r2", "r1"])
+    # 行序 A > B > C；C 的高分高评不再置顶
+    _super_increasing(w, ["r1", "r2", "r3"])
+
+
+def test_it_ecb_second_must_survives_ahead_of_later_unesco():
+    """北京清单第 2 位（低档环球度假区）必须压过第 3 位（UNESCO 颐和园）。"""
+    musts = [
+        _req("r1", "老北京胡同游"),
+        _req("r2", "北京环球度假区"),
+        _req("r3", "颐和园"),
+    ]
+    cands = [
+        _cand("c1", "老北京胡同游", rid="r1", site_rank=10, quality=44),
+        _cand("c2", "北京环球度假区", rid="r2", site_rank=40, quality=48),
+        _cand("c3", "颐和园", rid="r3", site_rank=0, quality=77),
+    ]
+    w = must_coverage_weights(
+        _snap(musts, cands, days=1, cities=["北京"]).request, cands
+    )
+    _super_increasing(w, ["r1", "r2", "r3"])
+    assert w["r2"] > w["r3"]
 
 
 def test_twin_city_scenario_dominates_lower_tail():
-    """慕田峪(UNESCO)/兵马俑(UNESCO) 压过其下所有低档点之和（it-daa30ed6db57）。"""
+    """清单靠前的点压过其后所有低优先点之和（it-daa30ed6db57 的同序回归）。"""
     bj = [
         ("故宫博物院", 0, 79, 0),
         ("慕田峪长城", 0, 78, 0),
@@ -162,21 +189,18 @@ def test_twin_city_scenario_dominates_lower_tail():
         _snap(musts, cands, days=6, cities=["北京", "西安"]).request, cands
     )
 
-    # 兵马俑是西安唯一 rank0 → 压过其余全部
+    # 西安清单首位（兵马俑）压过其后全部
     assert w["r13"] > sum(w[f"r{k}"] for k in range(14, 25))
-    # 慕田峪（北京 rank0 第 2）压过排在它之后的全部点
+    # 北京第 2 位（慕田峪）压过排在它之后的全部点
     assert w["r2"] > sum(w[f"r{k}"] for k in range(3, 13))
-    # 同一 rank0 组（故宫/慕田峪/天坛/颐和园）整体压过 rank≥10 组
+    # 北京前排 4 点整体压过其后全部
     assert min(w[f"r{k}"] for k in (1, 2, 3, 4)) > max(
         w[f"r{k}"] for k in (5, 6, 7, 8, 9, 10, 11, 12)
     )
 
 
-def test_high_tier_last_in_list_beats_low_tier_first_under_capacity():
-    """1 天 5 张必去、每日观光 ≤4：按 tier 删最低档，而不是按片单行序。
-
-    首位（行序第一）若是低档点，必被删；末位若是 UNESCO 本体，必保留。
-    """
+def test_head_of_list_survives_under_capacity():
+    """1 天 5 张必去、每日观光 ≤4：删清单末位，而不是删档位最低的首位。"""
     rows = [
         ("r1", "低档首位", 40, 0),
         ("r2", "次低", 40, 1),
@@ -192,13 +216,27 @@ def test_high_tier_last_in_list_beats_low_tier_first_under_capacity():
     assert sol.status in ("OPTIMAL", "FEASIBLE"), sol.status
     unplaced = {u["rid"] for u in sol.unplaced}
     placed = {it.cid for it in sol.items}
-    # 头档末位保留；低档首位让位
-    assert "r5" not in unplaced and "cr5" in placed, sol.unplaced
-    assert "r1" in unplaced, sol.unplaced
+    # 清单首位保留；清单末位（哪怕档位最高）先让位
+    assert "r1" not in unplaced and "cr1" in placed, sol.unplaced
+    assert "r5" in unplaced, sol.unplaced
 
 
-def test_remote_does_not_change_priority_and_wish_stays_at_floor():
-    """remote 不是优先级：同名录档仍按 quality 排序，wish 保持地板 1。"""
+def test_musts_precede_wishes_in_city_ladder():
+    """必去清单永远排在想去清单之前（必去全部之后才轮到心愿）。"""
+    musts = [_req("m1", "必去点")]
+    wishes = [RequestedItem(rid="w1", name="心愿点", kind="wish")]
+    cands = [
+        _cand("cm", "必去点", rid="m1", site_rank=40, quality=1),
+        _cand("cw", "心愿点", rid="w1", site_rank=0, quality=80),
+    ]
+    w = must_coverage_weights(
+        _snap(musts, cands, days=1, cities=["北京"], wishes=wishes).request, cands
+    )
+    _super_increasing(w, ["m1", "w1"])
+
+
+def test_remote_does_not_change_priority_and_unbound_wish_stays_at_floor():
+    """remote 不是优先级：仍按清单行序；绑定不到城市的心愿保持地板 1。"""
     musts = [_req("r1", "慕田峪长城"), _req("r2", "故宫博物院")]
     cands = [
         CandidateItem(
@@ -236,15 +274,15 @@ def test_remote_does_not_change_priority_and_wish_stays_at_floor():
         wishes=(RequestedItem(rid="hw1", name="八达岭长城", kind="wish"),),
     )
     w = must_coverage_weights(request, cands)
-    # 想去 wish（八达岭）未进梯 → 地板 1，且不能顶替用户 must
+    # 想去 wish（八达岭）无候选 → 地板 1，且不能顶替用户 must
     assert w["hw1"] == 1
-    # 两点同为 rank0：故宫 quality=79 高于远郊慕田峪的 78，remote 不得置顶。
-    _super_increasing(w, ["r2", "r1"])
-    assert w["r2"] > w["r1"]
+    # 行序 r1 > r2；故宫 quality=79 再高也不能插到慕田峪前面
+    _super_increasing(w, ["r1", "r2"])
+    assert w["r1"] > w["r2"]
 
 
 def test_remote_must_uses_normal_priority_in_own_city_ladder():
-    """远郊只影响独立日/早出发；覆盖权重仍按各城自己的优先级梯计算。"""
+    """远郊只影响独立日/早出发；覆盖权重仍按各城清单序建梯。"""
     musts = [
         _req("r1", "慕田峪长城"),
         _req("r4", "北京尾"),
@@ -272,15 +310,14 @@ def test_remote_must_uses_normal_priority_in_own_city_ladder():
         _snap(musts, cands, days=4, cities=["北京", "上海"]).request, cands
     )
     # 北京本城 3 位 → 最高位 = 2^2 = 4；上海本城 2 位 → 最高位 = 2^1 = 2。
-    # 旧全局抬权会让 r1 超过全部（同级膨胀），本城口径必须收回各自的梯子。
     assert w["r1"] == 4 and w["r2"] == 2
-    # 北京：rank0 自然居首（4），严格高于其下两点之和（1+1）；上海：2 高于 1。
+    # 北京：首位高于其下两点之和（1+1）；上海：2 高于 1。
     assert w["r1"] > w["r4"] + w["r5"]
     assert w["r2"] > w["r3"]
 
 
-def test_serial_component_rank_20_is_normal_tier():
-    """串号子项 rank20 与普通 rank40 同档，由 quality 决定保留顺序。"""
+def test_list_order_ignores_serial_component_rank():
+    """串号子项 rank20 不再抬档：清单在前的串号子项就该排在普通高分点之前。"""
     musts = [_req("serial", "串号子项"), _req("plain", "普通高分点")]
     cands = [
         _cand("cs", "串号子项", rid="serial", site_rank=20, quality=10),
@@ -289,4 +326,5 @@ def test_serial_component_rank_20_is_normal_tier():
     w = must_coverage_weights(
         _snap(musts, cands, days=1, cities=["北京"]).request, cands
     )
-    assert w["plain"] > w["serial"]
+    # 行序 serial 在前 → 权重更高，quality 80 不翻盘
+    assert w["serial"] > w["plain"]

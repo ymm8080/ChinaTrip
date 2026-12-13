@@ -209,6 +209,7 @@ def demote_untimed_musts(
     # Collect new unplaced items (those not already in plan.unplaced by name/poi)
     new_unplaced: list[UnplacedCandidate] = []
     extra_unplaced: list[UnplacedCandidate] = []
+    demoted_ids: list[str | None] = []
     for day in plan.days:
         for item in list(day.items):
             if not isinstance(item, VisitItem):
@@ -222,6 +223,7 @@ def demote_untimed_musts(
             known_poi = {u.poi_id for u in (plan.unplaced or []) if u.poi_id}
             known_names = {_norm(u.name) for u in (plan.unplaced or [])}
             day.items.remove(item)
+            demoted_ids.append(getattr(item, "item_id", None))
             if item.poi_id and item.poi_id in known_poi:
                 continue
             if _norm(item.name) in known_names:
@@ -253,6 +255,15 @@ def demote_untimed_musts(
     all_new = new_unplaced + extra_unplaced
     if all_new:
         plan.unplaced = list(plan.unplaced or []) + all_new
+    # 降级即删站点：接驳/打车渲染卡随宿主一起走，并兜底清孤儿卡，
+    # 不把 access-out-<id> 这类派生件留在盘面（it-ecb072686a07 的
+    # Day3 空壳：站点降级后 access-out-v7 仍挂在 09:30–11:08）。
+    if demoted_ids:
+        from .pipeline import _drop_dependent_render_cards, drop_orphan_render_cards
+
+        for owner_id in demoted_ids:
+            _drop_dependent_render_cards(plan, owner_id)
+        drop_orphan_render_cards(plan)
     # Generate notes for newly added unplaced items (preserve original note style)
     for candidate in new_unplaced:
         if lang != "en":
@@ -261,7 +272,8 @@ def demote_untimed_musts(
             )
         else:
             notes.append(
-                f"Must-visit '{candidate.name}' could not be timed today; moved to wishlist — specify another day or shorter stay"
+                f"Must-visit '{candidate.name}' could not be timed today; "
+                "moved to wishlist — specify another day or shorter stay"
             )
     return notes
 
