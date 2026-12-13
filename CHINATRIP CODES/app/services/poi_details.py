@@ -11,9 +11,12 @@ planning keeps working; the next job run against the DB repopulates it.
 from __future__ import annotations
 
 import bisect
+import contextvars
+import copy
 import logging
 import re
 import time
+from contextvars import Token
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from uuid import uuid4
@@ -296,6 +299,59 @@ _MEM_ROW_SLOTS = (
 )
 
 
+#: 请求内只读备忘（R96，2026-12-13 规划延迟实测）：一次 sites/confirm 里
+#: `_resolve_must_poi_ids` 被出站审计调 3–4 次，每次 236 个库会话（~2.4s）；
+#: `top_pois_in_city` 一次请求查 6 遍（每次整城行 + 分档）。备忘让同一
+#: HTTP 请求内同一键的 POI 读只落一次库：
+#: - 由 TraceIdMiddleware 在请求入口播种；asyncio.to_thread 的上下文副本
+#:   共享同一个 dict（引擎缝在 worker 线程里读）；
+#: - 请求外（后台任务、脚本、测试）没有备忘，行为与之前逐次查库一致；
+#: - store 的任何写入先清空备忘（同请求先写后读仍读到新值）；
+#: - 显式 force_refresh 的状态闸不走备忘（下线复查必须读最新库）。
+_REQUEST_MEMO: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "poi_request_read_memo", default=None
+)
+_MEMO_MISS = object()
+
+
+def begin_request_read_memo() -> Token:
+    """请求入口播种只读备忘；返回 token 供请求出口复位。"""
+    return _REQUEST_MEMO.set({})
+
+
+def end_request_read_memo(token: Token) -> None:
+    _REQUEST_MEMO.reset(token)
+
+
+def request_read_memo_active() -> bool:
+    return _REQUEST_MEMO.get() is not None
+
+
+def _memo_get(key: tuple) -> object:
+    memo = _REQUEST_MEMO.get()
+    if memo is None:
+        return _MEMO_MISS
+    return memo.get(key, _MEMO_MISS)
+
+
+def _memo_put(key: tuple, value: object) -> None:
+    memo = _REQUEST_MEMO.get()
+    if memo is not None:
+        memo[key] = copy.deepcopy(value)
+
+
+def _memo_clear() -> None:
+    memo = _REQUEST_MEMO.get()
+    if memo is not None:
+        memo.clear()
+
+
+#: 名录行（unesco/5A）名单的进程内 TTL 缓存。`candidate_by_name` 每次调用
+#: 都重查整张名单（只读时并档用），实测 123 次/请求；名单只在回填作业里
+#: 变，60s 内的陈旧只影响同名多行的择优档号。store 写入时一并失效。
+_HERITAGE_CACHE_SECONDS = 60.0
+
+
 class _MemRow:
     """Memory fallback row with the same attribute surface as the ORM Poi."""
 
@@ -386,6 +442,8 @@ class PoiDetailStore:
         self._db_down_until = 0.0  # time.monotonic() deadline
         self._nonactive_pids_cache: set[str] | None = None
         self._nonactive_pids_at = 0.0
+        self._heritage_cache: list[tuple[str, int]] | None = None
+        self._heritage_at = 0.0
 
     def _db_available(self) -> bool:
         return self._factory is not None and (time.monotonic() >= self._db_down_until)
@@ -816,6 +874,19 @@ class PoiDetailStore:
         return hits[:limit]
 
     def candidate_by_name(self, city: str | None, name: str) -> dict | None:
+        """精确同名完整候选（见 _candidate_by_name_uncached）。
+
+        R96：请求内只读备忘——同一请求里同 (city, name) 只查一次库；备忘
+        里存深拷贝，命中也回深拷贝，调用方改返回值不会串到下一次。"""
+        key = ("candidate_by_name", city, name)
+        hit = _memo_get(key)
+        if hit is not _MEMO_MISS:
+            return copy.deepcopy(hit)
+        row = self._candidate_by_name_uncached(city, name)
+        _memo_put(key, row)
+        return row
+
+    def _candidate_by_name_uncached(self, city: str | None, name: str) -> dict | None:
         """精确同名完整候选（2026-11-01 行程卡「换景点」）：name_zh 精确
         相等取行（city 三态收窄），同名多源行按 有坐标>tier>口碑 择一；
         返回 top_pois_in_city 同形状（含时段/时长/露天/预约字段），无
@@ -847,20 +918,26 @@ class PoiDetailStore:
         if not rows_out:
             # force_refresh：不用 300s 缓存——status 闸已确认本名下线，
             # 内存 _memory 不能借旧 active 快照复活已下线行。
-            nonactive = self._nonactive_pids(force_refresh=True)
-            for pid, v in self._memory.items():
-                if pid in nonactive:
-                    continue
-                if (v.get("name") or "").strip() != n:
-                    continue
-                if city_names and (v.get("city") or "").removesuffix("市") != c:
-                    continue
-                loc = v.get("location")
-                rows_out.append(
-                    _memory_candidate_row(
-                        pid, v, f"POINT({loc[0]} {loc[1]})" if loc else None
+            # R96：下线集只用来过滤命中的内存行——先按名/城挑出命中行，有
+            # 命中才查。生产 _memory 为空，此前每次库未命中都白查一遍全库
+            # 下线集（31ms × 240 次/请求）。过滤语义与行序不变。
+            mem_hits = [
+                (pid, v)
+                for pid, v in self._memory.items()
+                if (v.get("name") or "").strip() == n
+                and not (city_names and (v.get("city") or "").removesuffix("市") != c)
+            ]
+            if mem_hits:
+                nonactive = self._nonactive_pids(force_refresh=True)
+                for pid, v in mem_hits:
+                    if pid in nonactive:
+                        continue
+                    loc = v.get("location")
+                    rows_out.append(
+                        _memory_candidate_row(
+                            pid, v, f"POINT({loc[0]} {loc[1]})" if loc else None
+                        )
                     )
-                )
         # R57 别名等值绑定（2026-11-29 用户「成都场大熊猫基地没排进」案）：
         # 简报读点/落地给的是口语短名（大熊猫基地），正名是全称（成都大熊
         # 猫繁育研究基地），图商检索一挂整条丢弃。别名与正名同权参与精确
@@ -885,20 +962,24 @@ class PoiDetailStore:
                 )
                 rows_out = []
         if not rows_out:
-            nonactive = self._nonactive_pids(force_refresh=True)
-            for pid, v in self._memory.items():
-                if pid in nonactive:
-                    continue
-                if n not in (v.get("name_aliases") or []):
-                    continue
-                if city_names and (v.get("city") or "").removesuffix("市") != c:
-                    continue
-                loc = v.get("location")
-                rows_out.append(
-                    _memory_candidate_row(
-                        pid, v, f"POINT({loc[0]} {loc[1]})" if loc else None
+            # R96：同上——别名命中的内存行先挑出来，有命中才查下线集。
+            mem_hits = [
+                (pid, v)
+                for pid, v in self._memory.items()
+                if n in (v.get("name_aliases") or [])
+                and not (city_names and (v.get("city") or "").removesuffix("市") != c)
+            ]
+            if mem_hits:
+                nonactive = self._nonactive_pids(force_refresh=True)
+                for pid, v in mem_hits:
+                    if pid in nonactive:
+                        continue
+                    loc = v.get("location")
+                    rows_out.append(
+                        _memory_candidate_row(
+                            pid, v, f"POINT({loc[0]} {loc[1]})" if loc else None
+                        )
                     )
-                )
         if not rows_out:
             return None
         heritage = self._heritage_names()
@@ -1522,7 +1603,14 @@ class PoiDetailStore:
         return cls._row_is_food(c) and not cls._row_has_rec_tag(tags)
 
     def _heritage_names(self) -> list[tuple[str, int]]:
-        """全库 unesco/5A 名单行 (name_zh, tier)——读时并档用，不限城。"""
+        """全库 unesco/5A 名单行 (name_zh, tier)——读时并档用，不限城。
+
+        R96：60s TTL 进程内缓存（见 _HERITAGE_CACHE_SECONDS）——此前每次
+        调用都重查整张名单。查询失败不缓存，照旧回落 _memory。"""
+        now = time.monotonic()
+        cached = self._heritage_cache
+        if cached is not None and now - self._heritage_at < _HERITAGE_CACHE_SECONDS:
+            return list(cached)
         out: list[tuple[str, int]] = []
         if self._db_available():
             try:
@@ -1534,7 +1622,11 @@ class PoiDetailStore:
                     )
                     # 档号随 2026-11-13 名录序：国际站=0、unesco=1、
                     # 5a=2（小值优先）——heritage 名单只收 unesco/5a。
-                    return [(name, 1 if src == "unesco" else 2) for name, src in rows]
+                    self._heritage_cache = [
+                        (name, 1 if src == "unesco" else 2) for name, src in rows
+                    ]
+                    self._heritage_at = now
+                    return list(self._heritage_cache)
             except Exception:
                 self._note_db_failure()
                 logger.warning("poi_details: heritage list query failed", exc_info=True)
@@ -1631,6 +1723,21 @@ class PoiDetailStore:
         return names
 
     def top_pois_in_city(
+        self, city: str, limit: int = 30, *, exclude_food: bool = True
+    ) -> list[dict]:
+        """引擎候选主池（见 _top_pois_in_city_uncached）。
+
+        R96：请求内只读备忘——同一请求同 (city, limit, exclude_food) 只
+        查一次库、只分一次档（此前一次规划查 6 遍）；深拷贝进出。"""
+        key = ("top_pois_in_city", city, limit, exclude_food)
+        hit = _memo_get(key)
+        if hit is not _MEMO_MISS:
+            return copy.deepcopy(hit)
+        rows = self._top_pois_in_city_uncached(city, limit, exclude_food=exclude_food)
+        _memo_put(key, rows)
+        return rows
+
+    def _top_pois_in_city_uncached(
         self, city: str, limit: int = 30, *, exclude_food: bool = True
     ) -> list[dict]:
         """引擎候选主池（DESIGN 8.1.1，2026-10-24）：同城确定性排序取 top N。
@@ -2040,6 +2147,9 @@ class PoiDetailStore:
         review_tags/ticket_price 只填空（已有值不覆盖——wikimedia 照片、
         ctrip 时长优先于 amap 兜底值）。
         """
+        # R96：写入前清请求内只读备忘与名录缓存——同一请求先写后读读到新值。
+        _memo_clear()
+        self._heritage_cache = None
         # 列宽 varchar(500)（高德多季节营业时间串可超长，2026-10-23 实测
         # 114/200 行因 StringDataRightTruncation 丢写），入库前截断
         address = address[:500] if address else address
@@ -2190,6 +2300,7 @@ class PoiDetailStore:
         多查一次而已）。
         """
         now = datetime.now(timezone.utc)
+        _memo_clear()  # R96：营业时间变了，请求内备忘的候选行作废
         mem = self._memory.get(source_poi_id)
         if mem is not None:
             mem["hours_updated_at"] = now

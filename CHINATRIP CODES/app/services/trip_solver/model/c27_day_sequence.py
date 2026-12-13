@@ -14,6 +14,10 @@ if TYPE_CHECKING:  # pragma: no cover
 
 _EXACT_PATH_LIMIT = 8
 
+#: R96：双方当日不可能同时在场的配对——(order, both) 代入 presence=0 后的
+#: 唯一解是常数 0；`_before` 读到 0，`_enforce_before` 整条跳过。
+_NEVER_TOGETHER = (0, 0)
+
 
 def _cost(path, distances) -> float:
     return sum(distances[a][b] for a, b in zip(path, path[1:]))
@@ -79,6 +83,11 @@ def _order_pair(bundle: VarBundle, a, b, day: int):
     key = (a.cid, b.cid, day)
     if key in bundle.travel_order:
         return bundle.travel_order[key], bundle.travel_both[key]
+    if not (bundle.can_attend(a.cid, day) and bundle.can_attend(b.cid, day)):
+        # R96：至少一方当日必不在场（C-17 日窗/C-01 闭馆日/钉位/slack）→
+        # both⇒双方在场、order≤在场 两式代入后 both=order=0：不建变量、
+        # 不进模型。
+        return _NEVER_TOGETHER
     model = bundle.model
     pa = bundle.presence[(a.cid, day)]
     pb = bundle.presence[(b.cid, day)]
@@ -106,6 +115,8 @@ def _before(relations, a, b):
 
 
 def _enforce_before(bundle: VarBundle, relations, a, b, day: int, lit) -> None:
+    if not (bundle.can_attend(a.cid, day) and bundle.can_attend(b.cid, day)):
+        return  # R96：双方当日不可能同场，order 钉位恒空
     key = (a.cid, b.cid)
     if key in relations:
         order, _both = relations[key]
@@ -152,17 +163,34 @@ def add_c27_day_sequence(bundle: VarBundle, enriched: "EnrichedSnapshot") -> Non
         pos = {}
         for cand in sites:
             var = model.NewIntVar(0, count - 1, "c27_pos_%s_%d" % (cand.cid, day))
-            model.Add(
-                var
-                == sum(
-                    _before(relations, other, cand)
-                    for other in sites
-                    if other.cid != cand.cid
+            if not bundle.can_attend(cand.cid, day):
+                # R96：cand 当日必不在场 → 它参与的每一对 both/order 恒 0，
+                # 原求和式的唯一解就是 0：直接钉死，不挂 N 项等式。
+                model.Add(var == 0)
+            else:
+                # R96：当日必不在场的 other 在原式里同样恒贡献 0，不进求和。
+                model.Add(
+                    var
+                    == sum(
+                        _before(relations, other, cand)
+                        for other in sites
+                        if other.cid != cand.cid and bundle.can_attend(other.cid, day)
+                    )
                 )
-            )
             pos[cand.cid] = var
 
         for key, group in clusters.items():
+            path = paths.get(key)
+            if not any(bundle.can_attend(c.cid, day) for c in group):
+                # R96：本簇当日无成员可能在场 → first/last 的 min/max 全由
+                # 缺席占位（count / -count）决定，after/before 两支对任何
+                # 外部点都不可满足（原式唯一解 after=before=0，且不反过来
+                # 约束 first/last）。有几何路径的方向变量照建——目标层项数
+                # 不变；无路径的簇原式也不建方向变量。
+                if path:
+                    forward = model.NewBoolVar("c27_forward_%d_%s" % (day, key))
+                    bundle.geo_direction_terms.append(1 - forward)
+                continue
             first = model.NewIntVar(0, count, "c27_first_%d_%s" % (day, key))
             last = model.NewIntVar(-count, count - 1, "c27_last_%d_%s" % (day, key))
             model.AddMinEquality(
@@ -180,7 +208,14 @@ def add_c27_day_sequence(bundle: VarBundle, enriched: "EnrichedSnapshot") -> Non
                 ],
             )
             members = {c.cid for c in group}
-            for outside in (c for c in sites if c.cid not in members):
+            # R96：当日必不在场的外部点 pos 恒 0——after 恒不可满足（0>first
+            # 永假），before 只是 last>0 的指示位，两者都不反过来约束
+            # first/last：整组不进模型。
+            for outside in (
+                c
+                for c in sites
+                if c.cid not in members and bundle.can_attend(c.cid, day)
+            ):
                 after = model.NewBoolVar("c27_after_%d_%s_%s" % (day, key, outside.cid))
                 before = model.NewBoolVar(
                     "c27_before_%d_%s_%s" % (day, key, outside.cid)
@@ -191,7 +226,6 @@ def add_c27_day_sequence(bundle: VarBundle, enriched: "EnrichedSnapshot") -> Non
                 model.Add(pos[outside.cid] >= last).OnlyEnforceIf(before.Not())
                 model.Add(after + before <= 1)
 
-            path = paths.get(key)
             if not path:
                 continue
             forward = model.NewBoolVar("c27_forward_%d_%s" % (day, key))

@@ -61,6 +61,20 @@ class VarBundle:
     cluster_dates_frozen: bool = False
     # R91b：多成员地理簇数（C-26 统计），供覆盖层按簇规模放大搜索预算。
     multi_geo_clusters: int = 0
+    # R96：建模期即可判定的「必不在场」槽位 cid → {day}。登记的是模型里
+    # 无条件落 presence == 0 的槽位（C-17 日窗、C-01 闭馆日、slack 的
+    # drop_fill、C-04 钉位）。逐日析取族（C-03/C-07/C-27）据此跳过这些
+    # 槽位：原式代入 presence=0 后恒真，不进模型，presolve 也不必逐条清。
+    absent_days: dict[str, set[int]] = field(default_factory=dict)
+
+    def mark_absent(self, cid: str, day: int) -> None:
+        """R96：登记 (候选, 日) 槽位必不在场——须与 model.Add(presence==0)
+        成对登记（登记即代表模型里有该等式）。"""
+        self.absent_days.setdefault(cid, set()).add(day)
+
+    def can_attend(self, cid: str, day: int) -> bool:
+        """R96：该 (候选, 日) 槽位的 presence 是否仍可能为 1。"""
+        return day not in self.absent_days.get(cid, ())
 
 
 def define_variables(enriched: "EnrichedSnapshot") -> VarBundle:

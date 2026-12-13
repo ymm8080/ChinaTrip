@@ -105,6 +105,7 @@ def add_c01_windows(bundle: VarBundle, enriched: "EnrichedSnapshot") -> None:
             day_dt = day_date(snapshot.request.start_date, day)
             if day_dt is not None and day_dt.weekday() in closed:
                 model.Add(lit == 0)  # 闭馆日不可排（C-01）
+                bundle.mark_absent(cand.cid, day)  # R96：登记给析取族跳槽
                 continue
             lo = DAY_START_MINUTES
             hi = 23 * 60 if cand.best_visit_time == "show" else DAY_END_MINUTES
@@ -217,7 +218,14 @@ def add_c03_travel(bundle: VarBundle, enriched: "EnrichedSnapshot") -> None:
                     need = _taxi_gap_minutes(km)
                     ab = max(ab, need)
                     ba = max(ba, need)
+            a_absent = bundle.absent_days.get(a.cid)
+            b_absent = bundle.absent_days.get(b.cid)
             for day in bundle.days:
+                if (a_absent and day in a_absent) or (b_absent and day in b_absent):
+                    # R96：至少一方当日必不在场 → both/order 恒 0、两条时序
+                    # 析取的 enforcement 恒假，整组恒真——不进模型（travel
+                    # 项恒 0，同样不挂）。
+                    continue
                 pa = bundle.presence[(a.cid, day)]
                 pb = bundle.presence[(b.cid, day)]
                 if pa is pb:
@@ -256,6 +264,7 @@ def add_c04_pins(bundle: VarBundle, enriched: "EnrichedSnapshot") -> None:
                     bundle.model.Add(bundle.start[(cid, day)] == pin.start_min)
                 else:
                     bundle.model.Add(lit == 0)
+                    bundle.mark_absent(cid, day)  # R96：登记给其后的析取族
     if request.day1_start:
         hh, mm = request.day1_start.split(":")
         floor = int(hh) * 60 + int(mm)
@@ -279,6 +288,15 @@ def build_model(
 
     flags = slack or SlackFlags()
     bundle = define_variables(enriched)
+    # R96：C-17 日窗的灭活槽位先登记（presence==0 等式仍由 add_c17_city_days
+    # 在原位落），其后的逐日析取族（C-03/C-07/C-27）据此不为恒空槽位建
+    # 约束——73 候选×9 天的多城行程里，这三族占模型 73%，其中窗外槽位上的
+    # 部分代入 presence=0 后恒真；不建则 build/presolve 都不必逐条处理。
+    from .c17_city_days import city_window_absent_days
+
+    for _cid, _dead_days in city_window_absent_days(bundle.days, enriched).items():
+        for _day in _dead_days:
+            bundle.mark_absent(_cid, _day)
     if flags.drop_fill:
         # F-25 rung 1: fills forced absent (vars stay for lookups).
         for cand in enriched.snapshot.candidates:
@@ -286,6 +304,7 @@ def build_model(
                 continue
             for day in bundle.days:
                 bundle.model.Add(bundle.presence[(cand.cid, day)] == 0)
+                bundle.mark_absent(cand.cid, day)
     add_c01_windows(bundle, enriched)
     add_c02_caps(bundle, enriched)
     add_c03_travel(bundle, enriched)
