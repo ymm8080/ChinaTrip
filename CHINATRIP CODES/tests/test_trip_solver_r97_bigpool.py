@@ -34,6 +34,7 @@ from app.services.trip_solver.model.solve import (
     BIG_POOL_COVERAGE_DET_CAP,
     BIG_POOL_COVERAGE_WALL_FLOOR_S,
     BIG_POOL_SLOTS,
+    SOLVE_WALL_SAFETY_S,
     big_pool_coverage_det,
     big_pool_slots,
     solve_snapshot,
@@ -254,3 +255,35 @@ def test_reported_snapshot_seats_handpicks_and_proves_coverage(
     for name in _FOCUS:
         assert name not in missing
         assert name not in (recovered.plan.unarranged_musts or [])
+
+
+def test_production_default_path_has_no_total_wall_budget():
+    """2026-12-13 用户令：生产默认路径不设总预算（原 5.5+tier2≈6.8s 墙帽已取消）。
+
+    池>20 且未显式传 tier_det/tier2_det 时，墙钟预算抬到安全兜底
+    SOLVE_WALL_SAFETY_S，搜索量仍由各层 dtime 定档；披露明说「不设总求解预算」。
+    """
+    sol = solve_snapshot(enrich(_snapshot(31, 5)), budget_s=3.0, use_ladder=False)
+    assert sol.status in ("OPTIMAL", "FEASIBLE"), sol.status
+    assert sol.budget_used_ms >= int(SOLVE_WALL_SAFETY_S * 1000), sol.budget_used_ms
+    assert any("不设总求解预算" in d for d in (sol.disclosures or [])), sol.disclosures
+
+
+def test_explicit_tier_budget_keeps_old_formula():
+    """显式定标路径（chunked 分块等）尊重调用方预算口径，不吃安全兜底。
+
+    分块的墙帽是其确定性契约的一部分（chunked.py 拒绝墙截断块）；旧公式
+    max(budget, 5.5+tier2-0.5) 对显式调用方保持不变。
+    """
+    sol = solve_snapshot(
+        enrich(_snapshot(31, 5)),
+        budget_s=6.0,
+        use_ladder=False,
+        tier_det=0.5,
+        tier2_det=0.5,
+    )
+    assert sol.status in ("OPTIMAL", "FEASIBLE"), sol.status
+    assert sol.budget_used_ms == 6000, sol.budget_used_ms
+    assert any("按 Q3 披露放宽至" in d for d in (sol.disclosures or [])), (
+        sol.disclosures
+    )

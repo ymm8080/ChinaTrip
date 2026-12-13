@@ -32,6 +32,12 @@ if TYPE_CHECKING:  # pragma: no cover
 
 SOLVER_SEED = 7
 DEFAULT_BUDGET_SECONDS = 3.0
+#: 2026-12-13 用户令：生产不设总求解预算（原池>20 时 5.5+tier2 的 ~6.8s
+#: 墙钟帽把覆盖层饿死在 presolve 里，见 R97），先保质量——各层搜索量由
+#: dtime 定档，墙钟仅作灾难兜底。120s 与「生成 ≤2 分钟」用户令同量级；
+#: 耗时优化另开 SESSION 再做。仅作用于未显式传 tier_det/tier2_det 的
+#: 生产默认路径；显式预算（chunked 分块/编辑/升级）照旧尊重。
+SOLVE_WALL_SAFETY_S = 120.0
 # Deterministic work cap per lexicographic tier. Wall-clock slices below are
 # only a safety envelope; deterministic time decides how much search every
 # run performs, so machine load cannot change the emitted plan.
@@ -757,11 +763,24 @@ def solve_snapshot(
             0.5 * max(1.0, min(4.0, len(enriched.snapshot.candidates) / 20.0)),
         )
     if solve_kwargs.get("tier2_det") is not None:
-        budget_s = max(budget_s, 5.5 + (solve_kwargs["tier2_det"] - 0.5))
-        extra = [
-            "行程规模较大，求解时间预算按 Q3 披露放宽至 %.1fs（绝不回退顺序排列）"
-            % budget_s
-        ]
+        if tier_det is None and tier2_det is None:
+            # 生产默认路径（2026-12-13 用户令）：不设总预算，先保质量——
+            # 墙钟只作灾难兜底（SOLVE_WALL_SAFETY_S），搜索量仍由各层
+            # dtime 定档；budget_s=0 的耗尽语义（UNKNOWN）保持不变。
+            if budget_s > 0:
+                budget_s = max(budget_s, SOLVE_WALL_SAFETY_S)
+            extra = [
+                "行程规模较大：不设总求解预算（质量优先），墙钟安全上限 %.0fs"
+                "（绝不回退顺序排列）" % budget_s
+            ]
+        else:
+            # 调用方显式定标（如 chunked 分块）：尊重其预算口径，只按旧
+            # 公式微提（分块墙帽是其确定性契约的一部分，见 chunked.py）。
+            budget_s = max(budget_s, 5.5 + (solve_kwargs["tier2_det"] - 0.5))
+            extra = [
+                "行程规模较大，求解时间预算按 Q3 披露放宽至 %.1fs（绝不回退顺序排列）"
+                % budget_s
+            ]
     # 预算核算覆盖 build_model（g11 建模 ~1s 不含在 solve 内会翻预算）
     remaining_after_build = (
         max(0.15, budget_s - (_time.perf_counter() - started)) if budget_s > 0 else 0.0
