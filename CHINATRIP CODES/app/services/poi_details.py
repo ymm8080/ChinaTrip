@@ -167,6 +167,36 @@ def order_source_tags(tags: list[str]) -> list[str]:
     return sorted(tags, key=source_tag_key)
 
 
+@lru_cache(maxsize=64)
+def _heritage_ref_index(
+    heritage: tuple[tuple[str, int], ...],
+) -> tuple[
+    dict[str, tuple[tuple[int, str, int], ...]],
+    dict[str, tuple[tuple[int, str, int], ...]],
+]:
+    """名录参考名按首字/末字分桶（R97b，纯加速，判定语义逐位不变）。
+
+    `hit_tier` 原先逐行扫整张名录：一次规划 6 个城市池 × 每池 ~234 行 ×
+    302 条名录 ≈ 42 万次 `_name_overlap`（实测 0.78 s/请求，全在 CPU）。
+    `_name_overlap` 只认「全等 / 首接 / 尾接」，三者都要求首字相同或末字
+    相同，故按首字、末字建桶即可把候选压到个位数；桶内按原始下标升序，
+    取第一个命中 → 与逐条扫描返回的档号完全一致（名录序 = 下标序）。
+    """
+    by_first: dict[str, list[tuple[int, str, int]]] = {}
+    by_last: dict[str, list[tuple[int, str, int]]] = {}
+    for pos, (ref, tier) in enumerate(heritage):
+        s = (ref or "").strip()
+        if not s:
+            continue
+        entry = (pos, s, tier)
+        by_first.setdefault(s[0], []).append(entry)
+        by_last.setdefault(s[-1], []).append(entry)
+    return (
+        {k: tuple(v) for k, v in by_first.items()},
+        {k: tuple(v) for k, v in by_last.items()},
+    )
+
+
 def hit_tier(h: dict, heritage: list[tuple[str, int]]) -> int:
     """单行层级判定（读侧通用，2026-10-28 从 top_pois_in_city 提出共用）：
     名录序 catalog_rank（2026-11-13 拍板：国际站 > unesco > 5A，取代
@@ -181,8 +211,15 @@ def hit_tier(h: dict, heritage: list[tuple[str, int]]) -> int:
     source = str(h.get("source") or "").strip().lower()
     if "3a" in tags or source == "3a":
         return 9
-    name = h.get("name") or ""
-    for ref, tier in heritage:
+    name = str(h.get("name") or "").strip()
+    if len(name) < 3 or not heritage:
+        return 10  # `_name_overlap` 本身要求双侧 ≥3 字
+    by_first, by_last = _heritage_ref_index(tuple(heritage))
+    # 首字桶 ∪ 末字桶（同一 ref 两侧都在时集合去重）；再按下标升序复原
+    # 「名录序第一个命中」的语义。
+    for _pos, ref, tier in sorted(
+        {*by_first.get(name[0], ()), *by_last.get(name[-1], ())}
+    ):
         if _name_overlap(name, ref):
             return tier
     return 10

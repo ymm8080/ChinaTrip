@@ -15292,21 +15292,19 @@ def _leg_minutes_estimate(a: VisitItem, b: VisitItem) -> int | None:
     pa = getattr(a, "location", None) or getattr(a, "anchor_location", None)
     pb = getattr(b, "location", None) or getattr(b, "anchor_location", None)
     if pa is None or pb is None:
-        # 引擎主动回填：走 Amap text_search 补坐标，写入底库后重算
-        from sqlalchemy import create_engine
-        from sqlalchemy.orm import sessionmaker
-
+        # 引擎主动回填：走 Amap text_search 补坐标，写入底库后重算。
+        # R97b：旧实现每次调用都 `create_engine(...)` 新建一个引擎/连接池
+        # （实测一次 confirm 13 次调用 ≈ 0.54 s，全是建池 + 重复查 B 点三
+        # 遍），改用 app.db 的进程级池化 factory，SQL 与写入语义不变。
         from app.config import get_settings
+        from app.db import get_session_factory
+        from app.models import Poi
         from app.services.amap_client import AmapClient
 
         settings = get_settings()
         # 建立会话并尝试搜索
-        engine = create_engine(settings.database_url)
-        SessionLocal = sessionmaker(bind=engine)
-        db = SessionLocal()
+        db = get_session_factory()()
         try:
-            from app.models import Poi
-
             # 先尝试从底库按名称+城市检索 POI
             row = (
                 db.query(Poi)
@@ -15316,16 +15314,12 @@ def _leg_minutes_estimate(a: VisitItem, b: VisitItem) -> int | None:
             if row and row.location:
                 # 库里已有坐标，直接用
                 pa = row.location
-                pb = (
+                brow = (
                     db.query(Poi)
                     .filter(Poi.name_zh == b.name, Poi.city == getattr(b, "city", None))
                     .first()
-                    .location
-                    if db.query(Poi)
-                    .filter(Poi.name_zh == b.name, Poi.city == getattr(b, "city", None))
-                    .first()
-                    else None
                 )
+                pb = brow.location if brow else None
             if pa is None or pb is None:
                 # 仍无坐标：走 Amap text_search
                 if isinstance(a, VisitItem) and a.name:
