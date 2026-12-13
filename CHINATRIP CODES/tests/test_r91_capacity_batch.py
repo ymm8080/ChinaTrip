@@ -90,7 +90,10 @@ def test_must_removed_by_capacity_is_user_visible():
     names = [i.name for dd in plan.days for i in dd.items]
     assert "必去丙" not in names
     assert "必去丙" in plan.unarranged_musts
-    assert any(u.name == "必去丙" and u.reason == "capacity" for u in plan.unplaced)
+    assert any(
+        u.name == "必去丙" and u.reason != "capacity" and "冲突" in u.reason
+        for u in plan.unplaced
+    )
     assert any("容量超出" in n and "必去丙" in n for n in notes)
 
 
@@ -142,7 +145,10 @@ def test_capacity_removal_drops_the_must_before_the_landmark():
     names = [i.name for dd in plan.days for i in dd.items]
     assert "秦始皇帝陵博物院" in names
     assert "必去景点" not in names
-    assert any(u.name == "必去景点" and u.reason == "capacity" for u in plan.unplaced)
+    assert any(
+        u.name == "必去景点" and u.reason != "capacity" and "冲突" in u.reason
+        for u in plan.unplaced
+    )
 
 
 def test_materialize_carries_site_rank_so_the_landmark_is_recognised():
@@ -188,3 +194,75 @@ def test_materialize_carries_site_rank_so_the_landmark_is_recognised():
     assert isinstance(card, VisitItem)
     assert card.tier is None
     assert card.site_rank == 0
+
+
+def test_manual_order_overrides_site_rank_for_capacity_victims():
+    """2026-12-13 用户令：装配容量让位也不许按 site_rank 插队。
+
+    手排 [甲,乙,丙]，site_rank 故意反序（甲 50 最该被旧口径先删）。
+    溢出只需删一张晚卡 → 必须删行尾的丙，甲乙保留。
+    """
+    a = _site("v1", "甲", start=time(9, 0), end=time(13, 0), rank=50, must=True)
+    b = _site("v2", "乙", start=time(13, 0), end=time(17, 0), rank=40, must=True)
+    c = _site("v3", "丙", start=time(17, 0), end=time(22, 30), rank=30, must=True)
+    day = _plan([a, b, c]).days[0]
+
+    victims = _plan_capacity_removals(day, 21 * 60 + 30, ["甲", "乙", "丙"])
+
+    assert [v.item_id for v in victims] == ["v3"]
+
+    plan = _plan([a, b, c])
+    enforce_travel_gaps(plan, ["甲", "乙", "丙"])
+    names = [i.name for dd in plan.days for i in dd.items]
+    assert "甲" in names and "乙" in names and "丙" not in names
+    assert any(u.name == "丙" and "冲突" in u.reason for u in plan.unplaced)
+
+
+def test_unlisted_filler_yields_before_listed_wish():
+    """未点名填充排第一档：先于已点名心愿被删，哪怕心愿 site_rank 更差。"""
+    a = _site("v-a", "必去甲", start=time(9, 0), end=time(13, 0), rank=20, must=True)
+    w = _site("v-w", "心愿乙", start=time(13, 0), end=time(18, 0), rank=50, must=False)
+    f = _site("v-f", "填充丙", start=time(18, 0), end=time(22, 30), rank=20, must=False)
+    day = _plan([a, w, f]).days[0]
+
+    victims = _plan_capacity_removals(day, 21 * 60 + 30, ["必去甲", "心愿乙"])
+
+    assert [v.item_id for v in victims] == ["v-f"]
+
+
+def test_unlisted_must_yields_after_listed_wish():
+    """未点名但卡面 must 的点排最后一档：已点名心愿先删它后删。"""
+    w = _site("v-w", "心愿甲", start=time(9, 0), end=time(13, 0), rank=50, must=False)
+    um = _site(
+        "v-um", "必去乙", start=time(13, 0), end=time(22, 30), rank=50, must=True
+    )
+    day = _plan([w, um]).days[0]
+
+    victims = _plan_capacity_removals(day, 21 * 60 + 30, ["心愿甲"])
+
+    assert [v.item_id for v in victims] == ["v-w", "v-um"]
+
+
+def test_manual_order_still_spares_the_landmark():
+    """手排序不破名录本体保护：本体排在行尾也不进容量牺牲池。"""
+    must = _site(
+        "v-must",
+        "必去甲",
+        start=time(18, 0),
+        end=time(22, 0),
+        rank=40,
+        must=True,
+    )
+    bing = _site(
+        "v-bing",
+        "秦始皇帝陵博物院",
+        start=time(14, 0),
+        end=time(18, 0),
+        rank=0,
+    )
+    day = _plan([bing, must]).days[0]
+
+    victims = _plan_capacity_removals(day, 21 * 60 + 30, ["必去甲", "秦始皇帝陵博物院"])
+
+    assert [v.item_id for v in victims] == ["v-must"]
+    assert "v-bing" not in [v.item_id for v in victims]

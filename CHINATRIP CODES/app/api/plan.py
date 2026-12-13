@@ -1418,7 +1418,9 @@ async def get_plan_session(
     # 同一读闸内按铁律 7 顺延后续卡（钉卡挪不动则整日回滚，交校验器
     # 诚实点名），与装配出口同一函数，幂等（生产会话 ts-20261203225021
     # 探针实证：reseat 单跑治 2×rule4 造 2×rule7，组合后 0 errors）。
-    for note in enforce_travel_gaps(session.plan):
+    for note in enforce_travel_gaps(
+        session.plan, manual_priority_names(session) or None
+    ):
         logger.warning("plan/session %s travel-gap enforce: %s", session_id, note)
         if note not in (session.plan.assumptions or []):
             session.plan.assumptions.append(note)
@@ -3608,6 +3610,26 @@ def _resolve_must_poi_ids(
     return out
 
 
+def manual_priority_names(session) -> list[str]:
+    """用户手排清单序（2026-12-13 拍板）：``confirmed_sites`` 是生成前
+    清单确认轮整份勾选名单的行序（必去+心愿同列），为权威序；其后补
+    ``must_visits`` 里未在列的点名必去（对话后加的）。去重保序。装配
+    容量闸/读闸删点一律按此序倒序删（行尾先删），不得按 site_rank 插队
+    把 #1 点名挤掉（上海中心大厦在 #1 被 #31 东方明珠挤出案）。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for src in (
+        getattr(session, "confirmed_sites", None) or [],
+        getattr(session, "must_visits", None) or [],
+    ):
+        for name in src:
+            key = str(name or "").strip()
+            if key and key not in seen:
+                seen.add(key)
+                out.append(key)
+    return out
+
+
 def _audit_must_coverage(session: PlanSession) -> None:
     """必去覆盖审计（2026-11-17 豫园/外滩静默丢失案）：出站闸最后一道。
 
@@ -3782,7 +3804,9 @@ def _r87_close_out(session) -> list[str]:
     # heal_leg_gaps 的 legacy 兜底（清空重排会从当天晨间重铺，0 分钟贴排
     # 若先交给它，M50 会被重排到 08:30）。enforce 修净后 heal 幂等空转；
     # enforce 修不动（钉卡冲突/整日回滚）时 heal 才补位。
-    for note in enforce_travel_gaps(session.plan):
+    for note in enforce_travel_gaps(
+        session.plan, manual_priority_names(session) or None
+    ):
         logger.warning(
             "plan/session %s travel-gap enforce (turn delivery): %s",
             session.session_id,

@@ -190,13 +190,16 @@ def demote_untimed_musts(
 ) -> list[str]:
     """B-01（2026-11-17 颐和园案）：必去的无时刻灰卡不是合法终态。
 
-    出站闸里把这类卡降级成 unplaced（reason=must_unseated，day_hint=原天）
-    并补披露——必去要么带时刻在场、要么可见地落在想去+披露，绝不挂灰卡。
+    出站闸里把这类卡降级成 unplaced（reason 为渲染后的当日冲突文案，
+    day_hint=原天）并补披露——必去要么带时刻在场、要么可见地落在想去+
+    披露，绝不挂灰卡。内部码不得当文案端出（2026-12-13 实录）。
     幂等：降级后灰卡不存在，二次运行为空。
     用户手钉卡（pinned、非 must；铁律 19）不降级——那是用户自己的安排，
     出站口径保留在行程里（test_untimed_response_strip）。
     R-3：``must_order``（点名必去原始顺序）给定时，本轮新增的 unplaced
     按点名序排（未点名的排后，保持出现序）；不改动既有 unplaced 条目。"""
+    from app.services.trip_solver.model.certificate import render_reason
+
     notes: list[str] = []
     len(plan.unplaced or [])
     # ---- must_order  ordering support (R-3) ----
@@ -238,7 +241,9 @@ def demote_untimed_musts(
                 location=item.location,
                 city=item.city,
                 day_hint=item.day,
-                reason="must_unseated",
+                reason=render_reason(
+                    "day_capacity_conflict", lang, name=str(item.name or "")
+                ),
                 # R59b：必去来源+闭馆文案随身（填充跳过必去件）。
                 must=True,
                 opening_hours=getattr(item, "opening_hours", None),

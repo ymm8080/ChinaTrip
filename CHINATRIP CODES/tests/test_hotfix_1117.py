@@ -239,7 +239,8 @@ def test_b01_untimed_must_demoted_to_unplaced_with_disclosure():
     names_in_days = [i.name for d in plan.days for i in d.items]
     assert "颐和园" not in names_in_days  # grey card gone
     assert any(
-        u.name == "颐和园" and u.reason == "must_unseated" for u in plan.unplaced
+        u.name == "颐和园" and u.reason != "must_unseated" and "冲突" in u.reason
+        for u in plan.unplaced
     )
     assert any("颐和园" in n for n in notes)
     # 三分律：全部必去 已排/想去/披露，无静默丢失
