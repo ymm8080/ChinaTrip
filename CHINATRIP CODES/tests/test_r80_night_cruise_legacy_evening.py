@@ -120,8 +120,9 @@ def test_source_gate_shared_window_consumers():
         .decode("utf-8")
     )
     assert plan_src.count("def _best_visit_window(") == 1
-    # def 行 + rivet/④/probe 三处调用 = 4
-    assert plan_src.count("_best_visit_window(") == 4
+    # def 行 + rivet/④/probe 三处调用 + geo 模拟器（2026-12-13 Day8
+    # 软锚整段重排落时模拟同源消费）= 5
+    assert plan_src.count("_best_visit_window(") == 5
     assert "    is_night_cruise_item," in plan_src
     solver_src = (
         io.open(root / "app" / "services" / "itinerary" / "solver.py", "rb")
