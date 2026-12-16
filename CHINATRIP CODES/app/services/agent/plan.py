@@ -24285,6 +24285,35 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             )
         ]
 
+    @staticmethod
+    def _order_musts_by_confirmed(musts, confirmed_sites, absorbed_wish_names):
+        """必去行序恢复确认序（it-b9f4df987f5c，2026-12-16）：
+
+        心愿吸收行只记来源（absorbed_wish_names），不该以心愿单建行序
+        （created_at 倒序）决定删点先后——用户在清单上确认的行序才是
+        优先级（开轮回复明示「行序即优先级」）。同一必去集合内重排：
+        非吸收行（点名/手工点选/既有必去）保原序在前；吸收行按
+        confirmed_sites 行序，未确认的吸收行随后保原序。集合不变。
+        无确认序或无吸收行时原样返回（start 缝等无确认场景零漂移）。
+        """
+        ordered = list(dict.fromkeys(musts or []))
+        absorbed = {str(n) for n in (absorbed_wish_names or []) if str(n or "").strip()}
+        conf_idx = {
+            str(n): i
+            for i, n in enumerate(confirmed_sites or [])
+            if str(n or "").strip()
+        }
+        if not ordered or not absorbed or not conf_idx:
+            return ordered
+
+        def _key(pair):
+            idx, name = pair
+            if str(name) not in absorbed:
+                return (0, idx, idx)
+            return (1, conf_idx.get(str(name), 10**9), idx)
+
+        return [name for _idx, name in sorted(enumerate(ordered), key=_key)]
+
     async def _absorb_wishlist(
         self, session: PlanSession
     ) -> tuple[list[str], list[str]]:
@@ -24470,6 +24499,15 @@ class PlanningAgent(ConversationMixin, StartNluMixin, RoundsMixin):
             if city:
                 session.site_cities.setdefault(name, city)
             absorbed.append(name)
+        # it-b9f4df987f5c：吸收尾插不得覆盖确认序——清单轮确认过的点
+        # （confirmed_sites 行序=用户看到的优先级）被心愿建行序挤到尾部
+        # 后，CP-SAT 按行序删点会先删慕田峪长城这类确认靠前的远郊必去。
+        if session.must_visits:
+            session.must_visits = self._order_musts_by_confirmed(
+                session.must_visits,
+                getattr(session, "confirmed_sites", None),
+                getattr(session, "absorbed_wish_names", None),
+            )
         return absorbed, skipped_notes
 
     def _apply_brief_sequence(

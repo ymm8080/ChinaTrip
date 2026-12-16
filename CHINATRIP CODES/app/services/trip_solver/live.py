@@ -2861,6 +2861,20 @@ def _session_snapshot(
         if _name and _name not in musts:
             musts.append(_name)
 
+    # it-b9f4df987f5c：快照必去行序的最后一道闸——存量会话的
+    # must_visits 若带着吸收尾插序（修复前生成/保存的盘），重解时按
+    # 确认序恢复吸收行次序，非吸收行（点名/手工/钉卡）保原序在前。
+    try:
+        from app.services.agent.plan import PlanningAgent as _PlanningAgent
+
+        musts = _PlanningAgent._order_musts_by_confirmed(
+            musts,
+            getattr(session, "confirmed_sites", None),
+            getattr(session, "absorbed_wish_names", None),
+        )
+    except Exception:
+        logger.warning("trip_solver: must order by confirmed failed", exc_info=True)
+
     service_rows: list = []
 
     try:

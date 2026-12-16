@@ -58,6 +58,52 @@ def test_named_and_manual_stay_ahead_of_confirmed_order():
     assert calls[0][0] == ["田子坊", "城隍庙", "上海博物馆", "外滩", "豫园"]
 
 
+def test_order_helper_confirmed_wins_over_absorb_order():
+    """吸收行内部按确认序排，非吸收行保原序在前；无确认序时零漂移。"""
+    from app.services.agent.plan import PlanningAgent
+
+    order = PlanningAgent._order_musts_by_confirmed
+    musts = ["手填点", "外滩", "豫园", "上海博物馆", "未确认心愿"]
+    absorbed = ["外滩", "豫园", "上海博物馆", "未确认心愿"]
+    confirmed = ["上海博物馆", "外滩", "豫园"]
+    assert order(musts, confirmed, absorbed) == [
+        "手填点",
+        "上海博物馆",
+        "外滩",
+        "豫园",
+        "未确认心愿",
+    ]
+    # 无确认序（start 缝）/ 无吸收标记：原序不变
+    assert order(musts, [], absorbed) == musts
+    assert order(musts, confirmed, []) == musts
+
+
+def test_absorb_wishlist_restores_confirmed_order():
+    """it-b9f4df987f5c 主通道：_generate_v0 的吸收尾插（心愿建行倒序）
+    不得把确认序靠前的吸收行压到尾部——集合不变、只重排。"""
+    import asyncio as _asyncio
+
+    from test_plan_agent import _wishlist_agent
+
+    # 建行序：上海博物馆 → 豫园 → 外滩；list_groups 心愿倒序 = 外滩/豫园/上海博物馆
+    agent = _wishlist_agent(
+        [("上海博物馆", "上海"), ("豫园", "上海"), ("外滩", "上海")]
+    )
+    from app.services.agent.plan import PlanSession
+
+    session = PlanSession(
+        session_id="s-absorb-order",
+        device_id="d1",
+        cities=["上海"],
+        days=2,
+        must_visits=["田子坊"],
+        confirmed_sites=["上海博物馆", "外滩", "豫园"],
+    )
+    _asyncio.run(agent._absorb_wishlist(session))
+    # 非吸收行（田子坊）保头；吸收行按确认序 上海博物馆 > 外滩 > 豫园
+    assert session.must_visits == ["田子坊", "上海博物馆", "外滩", "豫园"]
+
+
 def test_preselected_non_wish_stays_out_of_musts():
     """集合不变：非心愿的默认预选确认点仍只进 confirmed_sites（想去档），
     不因确认序重排被升进必去行序。"""
