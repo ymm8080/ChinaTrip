@@ -1281,9 +1281,30 @@ class RoundsMixin:
                 ]
             )
         )
-        session.must_visits = list(
-            dict.fromkeys([*(session.must_visits or []), *affirmed])
+        # it-b9f4df987f5c（2026-12-16）：必去行序不得被心愿吸收序覆盖——
+        # 旧口径 must_visits=[既有..., opt_in, added, wish_names]，心愿行在
+        # 清单轮又被 _absorb_wishlist 尾插，心愿与确认重合的点（如慕田峪
+        # 长城：用户确认序北京第 4 位）被心愿单建行序（created_at 倒序）
+        # 挤到北京第 9 位、覆盖权重只剩 32，CP-SAT OPTIMAL 也合法把它删掉
+        # （让位给行序靠后的南锣/钟鼓楼/798 合计 31 也放不下整天远郊班）。
+        # 用户在清单上看到的行序即优先级（开轮回复明示）：同一必去集合内
+        # 按 点名 > 手工点选 > 确认序(picked) > 心愿序 > 既有序 重排——
+        # 集合不变（不升预选、不降心愿），只恢复确认序的删点先后。
+        _must_set = list(dict.fromkeys([*(session.must_visits or []), *affirmed]))
+        _order_keys = list(
+            dict.fromkeys(
+                [
+                    *(n for n in (opt_in or []) if str(n or "").strip()),
+                    *(s for s in (added or []) if s not in (opt_in or [])),
+                    *(str(p or "").strip() for p in (picked or [])),
+                    *wish_names,
+                    *(session.must_visits or []),
+                ]
+            )
         )
+        session.must_visits = [n for n in _order_keys if n in set(_must_set)] + [
+            n for n in _must_set if n not in set(_order_keys)
+        ]
         session.confirmed_sites = list(dict.fromkeys(picked))
         session.pending_sites = []
         session.pending_site_alts = {}
