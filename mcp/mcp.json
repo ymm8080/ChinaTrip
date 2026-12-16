@@ -4,6 +4,13 @@
       "type": "http",
       "url": "https://docs.terra.tripadvisor.com/mcp"
     },
+    "variflight-aviation": {
+      "type": "http",
+      "url": "https://ai.variflight.com/servers/aviation/mcp",
+      "headers": {
+        "X-API-Key": "YOUR_VARIFLIGHT_API_KEY"
+      }
+    },
     "amap-maps": {
       "command": "C:\\Users\\91454\\AppData\\Local\\Programs\\AutoClaw2\\resources\\vendor\\node\\node.exe",
       "args": [

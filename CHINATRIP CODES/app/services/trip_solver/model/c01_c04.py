@@ -105,6 +105,7 @@ def add_c01_windows(bundle: VarBundle, enriched: "EnrichedSnapshot") -> None:
             day_dt = day_date(snapshot.request.start_date, day)
             if day_dt is not None and day_dt.weekday() in closed:
                 model.Add(lit == 0)  # 闭馆日不可排（C-01）
+                bundle.mark_absent(cand.cid, day)  # R96：登记给析取族跳槽
                 continue
             lo = DAY_START_MINUTES
             hi = 23 * 60 if cand.best_visit_time == "show" else DAY_END_MINUTES
@@ -185,10 +186,19 @@ def add_c03_travel(bundle: VarBundle, enriched: "EnrichedSnapshot") -> None:
                 continue  # C-08 接驳区间替代通用矩阵析取（P1-C2）
             a_host = getattr(a, "same_venue", None)
             b_host = getattr(b, "same_venue", None)
-            if (a_host and a_host in (b.cid, b.poi_id)) or (
-                b_host and b_host in (a.cid, a.poi_id)
+            same_venue_pair = bool(
+                (a_host and a_host in (b.cid, b.poi_id))
+                or (b_host and b_host in (a.cid, a.poi_id))
+            )
+            if same_venue_pair and (
+                (a.category or "") == "food" or (b.category or "") == "food"
             ):
-                continue  # C-09 同址嵌套，不做旅行析取
+                # C-09 宴秀嵌进街区窗：没有独立走行/顺序约束。
+                continue
+            if a.city and b.city and a.city != b.city:
+                # R3d: 跨城对同日共现已被 C-07 全禁，逐日析取冗余；
+                # 剪掉 O(n²×days) 的顺序布尔（g11 6070 变量主成本）
+                continue
             km = (
                 haversine_km(a.lon, a.lat, b.lon, b.lat)
                 if a.lon is not None
@@ -197,27 +207,33 @@ def add_c03_travel(bundle: VarBundle, enriched: "EnrichedSnapshot") -> None:
                 and b.lat is not None
                 else None
             )
-            if km is not None and km <= SAME_VENUE_KM:
-                # 同址免隔腿但仍禁重叠（audit rule 1：非餐卡不可
-                # 同刻）——零车程析取而非跳过（iter3 修正）
+            if same_venue_pair or (km is not None and km <= SAME_VENUE_KM):
+                # 同址（含演出↔同景区宿主 ≤SHOW_VENUE_KM）：零车程，但仍
+                # 禁重叠——演出与景点各占各的时段（audit rule 1）。
                 ab, ba = 0, 0
-            if a.city and b.city and a.city != b.city:
-                # R3d: 跨城对同日共现已被 C-07 全禁，逐日析取冗余；
-                # 剪掉 O(n²×days) 的顺序布尔（g11 6070 变量主成本）
-                continue
-            ab = lookup(enriched.matrix, keys[a.cid], keys[b.cid])
-            ba = lookup(enriched.matrix, keys[b.cid], keys[a.cid])
-            if km is not None:
-                need = _taxi_gap_minutes(km)
-                ab = max(ab, need)
-                ba = max(ba, need)
+            else:
+                ab = lookup(enriched.matrix, keys[a.cid], keys[b.cid])
+                ba = lookup(enriched.matrix, keys[b.cid], keys[a.cid])
+                if km is not None:
+                    need = _taxi_gap_minutes(km)
+                    ab = max(ab, need)
+                    ba = max(ba, need)
+            a_absent = bundle.absent_days.get(a.cid)
+            b_absent = bundle.absent_days.get(b.cid)
             for day in bundle.days:
+                if (a_absent and day in a_absent) or (b_absent and day in b_absent):
+                    # R96：至少一方当日必不在场 → both/order 恒 0、两条时序
+                    # 析取的 enforcement 恒假，整组恒真——不进模型（travel
+                    # 项恒 0，同样不挂）。
+                    continue
                 pa = bundle.presence[(a.cid, day)]
                 pb = bundle.presence[(b.cid, day)]
                 if pa is pb:
                     continue
                 order = bundle.model.NewBoolVar("o_%s_%s_%d" % (a.cid, b.cid, day))
                 both = bundle.model.NewBoolVar("both_%s_%s_%d" % (a.cid, b.cid, day))
+                bundle.travel_order[(a.cid, b.cid, day)] = order
+                bundle.travel_both[(a.cid, b.cid, day)] = both
                 bundle.model.AddBoolAnd([pa, pb]).OnlyEnforceIf(both)
                 bundle.model.AddBoolOr([pa.Not(), pb.Not()]).OnlyEnforceIf(both.Not())
                 bundle.model.Add(order <= pa)
@@ -248,6 +264,7 @@ def add_c04_pins(bundle: VarBundle, enriched: "EnrichedSnapshot") -> None:
                     bundle.model.Add(bundle.start[(cid, day)] == pin.start_min)
                 else:
                     bundle.model.Add(lit == 0)
+                    bundle.mark_absent(cid, day)  # R96：登记给其后的析取族
     if request.day1_start:
         hh, mm = request.day1_start.split(":")
         floor = int(hh) * 60 + int(mm)
@@ -271,6 +288,15 @@ def build_model(
 
     flags = slack or SlackFlags()
     bundle = define_variables(enriched)
+    # R96：C-17 日窗的灭活槽位先登记（presence==0 等式仍由 add_c17_city_days
+    # 在原位落），其后的逐日析取族（C-03/C-07/C-27）据此不为恒空槽位建
+    # 约束——73 候选×9 天的多城行程里，这三族占模型 73%，其中窗外槽位上的
+    # 部分代入 presence=0 后恒真；不建则 build/presolve 都不必逐条处理。
+    from .c17_city_days import city_window_absent_days
+
+    for _cid, _dead_days in city_window_absent_days(bundle.days, enriched).items():
+        for _day in _dead_days:
+            bundle.mark_absent(_cid, _day)
     if flags.drop_fill:
         # F-25 rung 1: fills forced absent (vars stay for lookups).
         for cand in enriched.snapshot.candidates:
@@ -278,6 +304,7 @@ def build_model(
                 continue
             for day in bundle.days:
                 bundle.model.Add(bundle.presence[(cand.cid, day)] == 0)
+                bundle.mark_absent(cand.cid, day)
     add_c01_windows(bundle, enriched)
     add_c02_caps(bundle, enriched)
     add_c03_travel(bundle, enriched)
@@ -295,7 +322,7 @@ def build_model(
         add_c11_shows,
         add_c12_afternoon_single_big,
         add_c12_family_day,
-        add_c12c_morning_single,
+        # R100：add_c12c_morning_single 已停用（见 c09_c16 docstring），不再导入。
         add_c13_hotels,
         add_c14_coverage_before_fill,
         add_c15_remote_departure,
@@ -307,7 +334,9 @@ def build_model(
     add_c11_shows(bundle, enriched)
     add_c12_family_day(bundle, enriched)
     add_c12_afternoon_single_big(bundle, enriched)
-    add_c12c_morning_single(bundle, enriched)
+    # R100（2026-12-13 用户令 SET C-12C INACTIVE）：上午单点硬闸停用——
+    # 每日可有多个观光点在 12:00 前开场，晨间排序由 R98 priority_order
+    # 层（最高优先级在前）管辖。函数体保留在 c09_c16 备复活。
     add_c13_hotels(bundle, enriched)
     add_c14_coverage_before_fill(bundle, enriched)
     add_c15_remote_departure(bundle, enriched)
@@ -319,4 +348,14 @@ def build_model(
     from .c25_must_days import add_c25_day_blocks
 
     add_c25_day_blocks(bundle, enriched)
+    # C-26（2026-12-08 用户拍板）：同 geo_cluster = 同一天，硬约束。
+    # 放在所有选天/归日约束之后——它只约束「已排入」的同簇点，不改变
+    # 覆盖层；末级 slack 可带披露放松（整城一簇且天数不足时兜底）。
+    from .c26_geo_cluster_day import add_c26_geo_cluster_day
+
+    add_c26_geo_cluster_day(bundle, enriched, relax=flags.relax_geo_cluster)
+
+    from .c27_day_sequence import add_c27_day_sequence
+
+    add_c27_day_sequence(bundle, enriched)
     return bundle

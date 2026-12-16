@@ -135,8 +135,8 @@ def test_heal_skips_arrival_back_at_origin():
 def test_move_transfer_across_days_seq_renumbered_time_kept():
     agent = _agent()
     session = _stub_session()
-    _report, summary, _notes = agent.move_item(
-        session, "t89", new_day=3, after_item_id=None
+    _report, summary, _notes = asyncio.run(
+        agent.move_item(session, "t89", new_day=3, after_item_id=None)
     )
     assert any("移到" in str(x) for x in summary.change_summary)
     xfer = _xfer_of(session)
@@ -157,7 +157,7 @@ def test_move_transfer_across_days_seq_renumbered_time_kept():
 def test_move_transfer_within_day_after_visit():
     agent = _agent()
     session = _stub_session()
-    agent.move_item(session, "t89", new_day=2, after_item_id="v2")
+    asyncio.run(agent.move_item(session, "t89", new_day=2, after_item_id="v2"))
     d2 = session.plan.days[1]
     ids = [i.item_id for i in d2.items]
     assert ids[-1] == "t89"  # v2 之后插入 → 列表尾
@@ -167,7 +167,7 @@ def test_move_transfer_validation_errors():
     agent = _agent()
     session = _stub_session()
     try:
-        agent.move_item(session, "t89", new_day=9, after_item_id=None)
+        asyncio.run(agent.move_item(session, "t89", new_day=9, after_item_id=None))
         raise AssertionError("expected ValueError day_not_found")
     except ValueError as exc:
         assert str(exc) == "day_not_found"
@@ -181,28 +181,37 @@ def test_move_transfer_to_previous_day_with_render_only_anchor():
     （2026-12-04 二拍：腿按落点退到 12:30 后，上午的卡本来就不用动）。"""
     agent = _agent()
     session = _stub_session()
-    _report, summary, notes = agent.move_item(
-        session, "t89", new_day=1, after_item_id="leg-bridge-v1-v2"
+    _report, summary, notes = asyncio.run(
+        agent.move_item(session, "t89", new_day=1, after_item_id="leg-bridge-v1-v2")
     )
     assert any("移到" in str(x) for x in summary.change_summary)
     d1 = session.plan.days[0]
     assert any(i.item_id == "t89" for i in d1.items)
     assert next(i for i in d1.items if i.item_id == "t89").day == 1
-    # 当天景点「点 v1」留在第 1 天且保留原时刻（腿已退到它之后）
-    kept = next((i for i in d1.items if i.item_id == "v1"), None)
-    assert kept is not None, "拖腿不该吞掉当天景点"
-    assert kept.start_time == time(9, 0)
     leg = next(i for i in d1.items if i.item_id == "t89")
-    assert kept.end_time <= leg.start_time
+    # 手动挪动：出发时刻按时刻表固定（mock MU1001 09:00），不再按邻卡退格
+    assert leg.start_time == time(9, 0)
+    assert leg.end_time == time(12, 0)
+    # 2026-12-10 R92 语义更新：腿钉在 09:00 后，上海当天上午容量为 0
+    # （离城缓冲 90 分钟、日始 08:30），全天基准城又被重算为成都——
+    # 「点 v1」再硬留在第 1 天只会拿到一张假时刻的混城卡（旧行为）。
+    # 归位闸把它移出去想去并披露：不吞掉 = 留痕 + 披露，不是静默消失。
+    kept = next((i for i in d1.items if i.item_id == "v1"), None)
+    assert kept is None, "09:00 起飞的当天上午无容量，上海卡不该焊在成都天"
+    assert any(u.name == "点 v1" for u in session.plan.unplaced)
+    assert any("点 v1" in str(n) for n in notes)
 
 
 def test_move_transfer_drop_at_day_end_lands_evening():
     """2026-12-04 用户实报「拖到前一天晚上失败」：落点在当天最末＝那天玩完
     再走。旧行为腿保留 09:00，被 fallback 按时刻顶回日首（落点被无视），
-    前一天下午的卡还会被离城闸清时刻。现在腿退到末卡收尾+90 分钟出发，
-    夜卡顺到腿后，次日醒来城改成到达城。"""
+    前一天下午的卡还会被离城闸清时刻。2026-12-07 手动挪动口径：出发时刻
+    按时刻表固定（无班次号时取傍晚窗 12:00-21:00 最优班次 → mock MU1002
+    17:00）；拖到日末仍按表固定，夜卡顺到腿后，次日醒来城改成到达城。"""
     agent = _agent()
     session = _stub_session()
+    xfer = _xfer_of(session)
+    xfer.flight_no = None  # 无班次号 → 拖到日末按时刻表取傍晚最优班次
     d1 = session.plan.days[0]
     d1.items = [
         _visit("v1", 1, "上海", "am"),
@@ -226,16 +235,18 @@ def test_move_transfer_drop_at_day_end_lands_evening():
             duration_minutes=120,
         ),
     ]
-    _report, summary, notes = agent.move_item(
-        session, "t89", new_day=1, after_item_id="hotel-night-d1"
+    _report, summary, notes = asyncio.run(
+        agent.move_item(session, "t89", new_day=1, after_item_id="hotel-night-d1")
     )
     d1 = session.plan.days[0]
     ids = [i.item_id for i in d1.items]
     leg = next(i for i in d1.items if i.item_id == "t89")
-    # 腿落在夜卡之前、末卡之后（19:30 = 18:00 + 90 衔接缓冲）
+    # 腿落在夜卡之前、末卡之后
     assert ids.index("t89") < ids.index("hotel-night-d1")
-    assert leg.start_time == time(19, 30)
-    assert leg.end_time == time(22, 30)
+    # 手动挪动：出发时刻按时刻表固定（傍晚窗 12:00-21:00 内 mock 最早=17:00
+    # MU1002），不再按邻卡退格
+    assert leg.start_time == time(17, 0)
+    assert leg.end_time == time(20, 0)
     # 上午/下午的卡原时刻不动，夜卡顺到腿后
     v1 = next(i for i in d1.items if i.item_id == "v1")
     assert v1.start_time == time(9, 0)
@@ -243,7 +254,7 @@ def test_move_transfer_drop_at_day_end_lands_evening():
     assert night.start_time >= leg.end_time
     # 次日醒来城=到达城（旧盘面会留在出发城 → 「基准城跳变却无跨城交通」）
     assert session.plan.days[1].base_city == "成都"
-    assert any("19:30" in str(x) for x in summary.change_summary)
+    assert any("17:00" in str(x) for x in summary.change_summary)
     assert any("成都" in str(n) for n in notes)
 
 
@@ -251,7 +262,7 @@ def test_move_transfer_drop_at_day_head_keeps_morning():
     """落在日首＝上午出发：腿自带时刻权威，不被落点重排。"""
     agent = _agent()
     session = _stub_session()
-    agent.move_item(session, "t89", new_day=1, after_item_id=None)
+    asyncio.run(agent.move_item(session, "t89", new_day=1, after_item_id=None))
     leg = next(
         i for d in session.plan.days for i in d.items if isinstance(i, TransferItem)
     )
@@ -265,7 +276,7 @@ def test_move_transfer_later_restores_departure_city():
     按到达城算（与生成端 D3 北京→成都 base=成都 同口径）。"""
     agent = _agent()
     session = _stub_session()
-    agent.move_item(session, "t89", new_day=4, after_item_id=None)
+    asyncio.run(agent.move_item(session, "t89", new_day=4, after_item_id=None))
     assert session.plan.days[1].base_city == "上海"
     assert session.plan.days[2].base_city == "上海"  # 第3天已没有腿
     assert session.plan.days[3].base_city == "成都"  # 腿在第4天
@@ -289,7 +300,7 @@ def test_move_transfer_accepts_other_leg_as_anchor():
             duration_minutes=180,
         )
     )
-    agent.move_item(session, "t91", new_day=2, after_item_id="t89")
+    asyncio.run(agent.move_item(session, "t91", new_day=2, after_item_id="t89"))
     ids = [i.item_id for i in session.plan.days[1].items]
     assert ids.index("t91") > ids.index("t89")
 
@@ -325,12 +336,14 @@ def test_move_transfer_to_prev_evening_reseats_meals_and_night():
             duration_minutes=120,
         ),
     ]
-    agent.move_item(session, "t89", new_day=1, after_item_id="hotel-night-d1")
+    asyncio.run(
+        agent.move_item(session, "t89", new_day=1, after_item_id="hotel-night-d1")
+    )
     # 读路径在出站前会补午/晚饭卡（heal_arrival_light → _ensure_meal_cards）
     heal_arrival_light(session.plan)
     d1 = session.plan.days[0]
     leg = next(i for i in d1.items if isinstance(i, TransferItem))
-    assert leg.start_time == time(17, 0)  # 15:30 + 90 衔接缓冲
+    assert leg.start_time == time(9, 0)  # 手动挪动按时刻表固定（mock MU1001 09:00）
     lunch = next((i for i in d1.items if i.item_id.startswith("food-lunch-ph-")), None)
     dinner = next(
         (i for i in d1.items if i.item_id.startswith("food-dinner-ph-")), None

@@ -497,7 +497,10 @@ def test_12306_source_follows_c_url_redirect_hint():
     assert calls[0] == "query" and "queryG" in calls
 
 
-def test_remote_service_falls_back_to_mock_when_all_paths_403():
+def test_remote_service_all_paths_403_returns_empty_not_mock():
+    """2026-12-07 契约：全源失败不再降级 Mock 假班次（用户拍板：宁可空，
+    不可编），返回 [] 且 last_source="none"，由上层弹提示/改换交通方式。"""
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.startswith("/otn/leftTicket/query"):
             return httpx.Response(403, text="forbidden")
@@ -505,16 +508,18 @@ def test_remote_service_falls_back_to_mock_when_all_paths_403():
 
     service = _mock_12306_service(handler)
     options = asyncio.run(service.search("北京", "上海", DATE))
-    assert [o.train_no for o in options] == ["G1", "G3", "G5"]
+    assert options == []
+    assert service.last_source == "none"
 
 
-def test_remote_service_falls_back_to_mock_on_timeout():
+def test_remote_service_timeout_returns_empty_not_mock():
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectTimeout("network blackhole")
 
     service = _mock_12306_service(handler)
     options = asyncio.run(service.search("北京", "上海", DATE))
-    assert [o.train_no for o in options] == ["G1", "G3", "G5"]
+    assert options == []
+    assert service.last_source == "none"
 
 
 def test_12306_source_blocked_all_paths_raises_not_silent_empty():
@@ -540,7 +545,7 @@ def test_12306_source_blocked_all_paths_raises_not_silent_empty():
 
 def test_remote_service_counts_blocked_source_toward_breaker():
     """全组合皆败 -> fetch 抛错 -> 连败计数累加，3 次熔断开口；熔断后
-    下一查直接跳源走 mock（不再吃满超时）。服务级终局班次不变（mock）。"""
+    下一查直接跳源（不再吃满超时）。服务级终局是空结果（无 mock 假班次）。"""
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.startswith("/otn/leftTicket/query"):
@@ -554,7 +559,8 @@ def test_remote_service_counts_blocked_source_toward_breaker():
     service = _mock_12306_service(handler)
     for _ in range(3):
         options = asyncio.run(service.search("北京", "上海", DATE))
-        assert [o.train_no for o in options] == ["G1", "G3", "G5"]
+        assert options == []
+        assert service.last_source == "none"
     assert service._open_until.get("12306", 0) > 0  # 熔断已开口
 
 
@@ -572,9 +578,9 @@ def test_12306_source_healthy_empty_stays_empty():
     assert options == []
 
 
-def test_remote_service_falls_back_to_mock_on_empty_or_unanchorable():
-    # 全组合空 result / 行内锚不到所查站名 -> 源返回空 -> 降级 mock，
-    # 绝不凭错位下标硬凑时刻。
+def test_remote_service_empty_or_unanchorable_returns_empty():
+    # 全组合空 result / 行内锚不到所查站名 -> 源返回空 -> 服务返回 []，
+    # 绝不凭错位下标硬凑时刻，也不拿 mock 假班次顶替。
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.startswith("/otn/leftTicket/query"):
             params = request.url.params
@@ -600,7 +606,8 @@ def test_remote_service_falls_back_to_mock_on_empty_or_unanchorable():
 
     service = _mock_12306_service(handler)
     options = asyncio.run(service.search("北京", "上海", DATE))
-    assert [o.train_no for o in options] == ["G1", "G3", "G5"]
+    assert options == []
+    assert service.last_source == "none"
 
 
 def test_12306_source_empty_date_uses_today_plus_three():
@@ -787,7 +794,7 @@ def test_remote_chain_source_breaker_opens_after_streak():
     asyncio.run(service.search("北京", "上海", "2026-11-03"))
     assert flaky.calls == 3  # 熔断中：不再被 fetch
     assert empty.calls == 4  # 链照常走到下一源
-    assert service.last_source == "mock"  # 全空 -> mock 兜底
+    assert service.last_source == "none"  # 全空 -> 无班次（不再 mock 兜底）
 
 
 def test_remote_chain_healthy_source_resets_streak():

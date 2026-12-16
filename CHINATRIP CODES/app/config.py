@@ -109,6 +109,9 @@ class Settings(BaseSettings):
     train_remote_enabled: bool = True  # False => 纯 mock，零网络
     train_query_timeout_seconds: float = 5.0
     travel_train_source_order: list[str] = ["ctrip", "meituan", "12306"]
+    # from×to 候选站组合查询预算：6=原采样截断（2026-11 拍板），>6=全量车次拉
+    # （2026-12-07 全量默认城市刷新）。值越大越难触发反爬，拉满时逐组合重试。
+    train_max_query_combos: int = 6
     # 火车班次日批次缓存（app/services/train_cache.py）：独立 SQLite 落库
     # （app/db.py 的 PG 本机不存在，业务 store 均为内存实现）；换 PG 时改
     # DSN（postgresql+psycopg://...），ORM 同一套 metadata 可迁移。
@@ -127,12 +130,15 @@ class Settings(BaseSettings):
     # 不变）；开=生成缝同步跑有界实测回填，缓存同时暖好（读侧命中零
     # 重复外呼）。配额沿用 plan.py 既有常量，不新造口径。
     plan_measured_legs_at_generation_enabled: bool = False
-    # 航班时刻（2026-10-28 骨架）：VariFlight 个人开发者 key，注册后填入；
-    # 空（默认）→ MockFlightService 确定性占位，零网络零行为变化。API 契约
-    # 在 key 注册后按 open.variflight.com 文档校正（app/services/
-    # flights_variflight.py，解析/缓存/降级已就位，届时只改 _fetch 一处）。
+    # 航班时刻（2026-12-07 用户拍板：全国快照 + 换季刷新）。主路径是本地
+    # 种子库 app/services/data/flight_seed.json（零网络零费用，3 月最后一个
+    # 周日 / 10 月最后一个周日各刷一次，见 scripts/refresh_flight_seed.py）。
+    # flight_api_key 留空即纯读快照；配 key 才走实时查询（VariFlight 按次
+    # 计费 ≈¥0.5/次，实时失败自动回落快照）。
     flight_api_key: str = ""
     flight_api_timeout_seconds: float = 5.0
+    # 快照路径覆盖（测试/多环境用）；空 = app/services/data/flight_seed.json
+    flight_seed_path: str = ""
     # 规划会话+行程记录的写穿透落盘（app/services/state_persist.py），
     # 重启 uvicorn 不再清空进行中会话与已存行程。
     state_db_url: str = "sqlite:///data/h5_state.db"

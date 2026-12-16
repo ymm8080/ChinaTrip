@@ -33,17 +33,28 @@ def test_open_amap_nav_to_wiring():
 
 
 def test_from_query_and_safety_wiring():
+    """起点=当前位置（R58 用户令）在「同页打开」（v187）口径下的接线。
+
+    原断言钉的是「开新窗 + 异步定位后 win.location.replace 改址」那一版实现；
+    v187 用户令改成同页打开（「后退」可回策划页），页面一跳走就等不到异步
+    geolocation，于是改为同步取导航页已定位到的真坐标拼 from=。守门随之改判：
+    ① 只有真定位已知才拼 from=（绝不拿兜底坐标冒充当前位置）；
+    ② 起点名字走 i18n（zh 内联 fallback / en 词条）；
+    ③ 同页打开：函数体内只 location.href，不开新窗、不做改址/opener 兜底。
+    """
     html = _html()
-    # from= 拼装 + 改址走 location.replace（点击手势内已同步开窗，异步改址不被拦截器杀）
-    assert 'win.location.replace(base + "&from=" + q)' in html
+    # from= 拼装：真定位（NAV.meReal / NAV.geolocOk）才带
+    assert '"&from=" + me.lon + "," + me.lat + ","' in html
+    assert "NAV.meReal && NAV.me && isFinite(NAV.me.lon)" in html
+    assert "NAV.geolocOk && NAV.myPos && isFinite(NAV.myPos.lon)" in html
     # 起点=当前位置的名字走 i18n（zh 内联 fallback / en 词条）
     assert 'I18N.tf("card.nav.fromMe", "我的位置")' in html
-    # 断 opener（等价 noopener 安全语义，同时保留窗口引用供改址）
-    assert "win.opener = null;" in html
-    # 定位不可用/被拒：保留不带 from 的原窗（finish("") 分支不 replace）
-    assert "if (!q) return;" in html
-    # geolocation timeout 之外的兜底超时闸
-    assert 'timer = setTimeout(() => finish(""), 4000);' in html
+    # 同页打开（用户「后退」回策划页）：函数体内只跳 location.href，不开新窗
+    fn = html[
+        html.index("function openAmapNavTo(") : html.index("function callTaxiTo(")
+    ]
+    assert "location.href = me" in fn
+    assert "window.open(" not in fn
 
 
 def test_i18n_en_word():

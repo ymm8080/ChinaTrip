@@ -8,6 +8,10 @@ from fastapi.testclient import TestClient
 # httpx.MockTransport 离线覆盖。
 os.environ.setdefault("TRAIN_REMOTE_ENABLED", "false")
 
+# 2026-12-05: 生产库指纹闸在 app lifespan / 抓取作业里 fail-fast；
+# 离线/CI 无生产库时关掉，避免所有用例启动即失败（生产路径不受影响）。
+os.environ.setdefault("DB_GUARD_DISABLE", "1")
+
 # handoff PG 写穿钩子在测试进程默认关闭：单测不得写真库账本
 # （写穿行为由 tests/test_backfill.py 用注入钩子/假 session 直接覆盖）。
 from app.api.backfill import get_handoff_store  # noqa: E402

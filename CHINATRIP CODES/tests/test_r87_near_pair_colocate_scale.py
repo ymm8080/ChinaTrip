@@ -13,6 +13,7 @@
 兜底。聚簇奖励在任何行程规模下都在场。
 """
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -80,7 +81,8 @@ def test_r5_blanket_disable_removed():
     """源码门：按候选总数整体关停聚簇的 R5 守卫已撤除。"""
     src = Path(obj_mod.__file__).read_text(encoding="utf-8")
     assert "if len(cands) > 20:" not in src
-    assert "cands = []" not in src
+    # 整词匹配独立变量赋值（R100 的 _morning_cands = [] 含子串但不是 R5 关停）
+    assert not re.search(r"(?<![\w])cands\s*=\s*\[\]", src)
 
 
 def _visit(cid, name, rid, lon, lat, dur, hours, bvt=None, kind="requested"):

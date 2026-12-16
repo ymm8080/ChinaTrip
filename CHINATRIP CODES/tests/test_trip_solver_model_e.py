@@ -123,7 +123,10 @@ def test_relax_flags_change_the_model():
         build_model(enriched, SlackFlags(drop_fill=True)).model.Proto().constraints
     )
     assert relaxed < baseline  # C-06/C-16 groups skipped
-    assert dropped > baseline  # fill-absence constraints added
+    # R96（2026-12-13）：drop_fill 先落 fill 全灭活等式（+n 条），其后的逐日
+    # 析取族据 absent_days 跳过这些死槽位（−更多），净值可正可负——只守
+    # 「模型确实变了」，不再假设净增。
+    assert dropped != baseline  # fill-absence constraints added
 
 
 def test_slack_disclosures_render_every_rung():

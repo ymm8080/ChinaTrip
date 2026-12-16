@@ -353,6 +353,12 @@ def add_c07_city_coherence(bundle: VarBundle, enriched: "EnrichedSnapshot") -> N
             if not getattr(b, "city", None) or a.city == b.city:
                 continue
             for day in bundle.days:
+                if not (
+                    bundle.can_attend(a.cid, day) and bundle.can_attend(b.cid, day)
+                ):
+                    # R96：至少一方当日必不在场（C-17 日窗/C-01 闭馆日）→
+                    # pa+pb≤1 恒真，不进模型。
+                    continue
                 bundle.model.Add(
                     bundle.presence[(a.cid, day)] + bundle.presence[(b.cid, day)] <= 1
                 )

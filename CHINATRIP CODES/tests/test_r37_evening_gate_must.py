@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-"""R37 (2026-11-24): must-visits are not demoted by the evening-gate evictor.
+"""R37→R91 (2026-12-05): gated must-visits no longer keep evening slots.
 
-R35's rule (musts outrank the daytime entry band) previously lived only
-in ``enforce_entry_gate``; ``_evict_evening_gate_breachers`` (2026-11-17)
-still evicted every breacher to unplaced. Live probe (慕田峪 D1 + 八达岭
-D2 + 国家体育场（鸟巢）): the solver placed 鸟巢 16:35 in the R36
-after-return escape slot on the 八达岭 day, then this gate demoted it
-(「晚闸 16:00 后不再入场」) — the last mile of the R33/R35 whack-a-mole.
-Musts now stay (with disclosure); non-musts keep getting evicted.
+R37 (2026-11-24) extended R35's "must-visits outrank the daytime entry band"
+rule to the evictor. R91 reverses it for gated sights: the user reported
+景山公园 scheduled at 19:00 in ``it-fc76fdeb4b1c`` even though its
+best_visit_time is not evening. The evictor now strips their times (keeping
+them in the plan) so the rescue channel can reseat them in a daytime window;
+night-attribute musts are still exempt upstream via ``generic_entry_cap``.
+Non-must breachers keep getting evicted to unplaced.
 """
 
 from datetime import time
@@ -46,8 +46,10 @@ def _plan(items):
     )
 
 
-def test_must_kept_with_disclosure_evening_gate():
-    # 鸟巢 live 形状：90min 大点、封闭窗、16:35 开场（返程后逃逸位）
+def test_gated_must_is_stripped_not_kept_at_night():
+    # 鸟巢 live shape: 90min, closed window, 16:35 start. R91: the daytime
+    # gate wins over must priority; the card stays in the plan but untimed
+    # so the rescue channel can reseat it inside a legal daytime window.
     plan = _plan(
         [
             _v(
@@ -64,10 +66,10 @@ def test_must_kept_with_disclosure_evening_gate():
     notes = _evict_evening_gate_breachers(plan)
     item = plan.days[0].items[0]
     assert item.name == "鸟巢(国家体育场)"
-    assert item.start_time == time(16, 35)
+    assert item.start_time is None and item.end_time is None
     assert not plan.unplaced
     assert notes and "鸟巢(国家体育场)" in notes[0]
-    assert "保留晚间时刻" in notes[0]
+    assert "白天入场闸" in notes[0]
 
 
 def test_non_must_still_evicted_evening_gate():

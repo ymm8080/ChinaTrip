@@ -8444,12 +8444,16 @@
   "2428737": {
    "name_zh": "TRB Hutong",
    "name_en": "",
-   "reviews": 2203
+   "reviews": 2203,
+   "address": "北京市海淀区嵩祝寺路",
+   "address_en": "Songzhu Temple Road, Haidian District, Beijing"
   },
   "1141528": {
    "name_zh": "福楼(东三环店)",
    "name_en": "",
-   "reviews": 543
+   "reviews": 543,
+   "address": "北京市东三环中路",
+   "address_en": "Dongsanhuang Middle Road, Beijing"
   },
   "2226994": {
    "name_zh": "迪卡博意大利餐厅",
@@ -8459,7 +8463,9 @@
   "2264025": {
    "name_zh": "海底捞火锅 王府井店",
    "name_en": "",
-   "reviews": 642
+   "reviews": 642,
+   "address": "北京市东城区王府井大街",
+   "address_en": "Wangfujing Da Street, Dongcheng District, Beijing"
   },
   "2102894": {
    "name_zh": "小云南",
@@ -8469,32 +8475,44 @@
   "1078852": {
    "name_zh": "海天阁中餐厅 (北京嘉里大酒店)",
    "name_en": "",
-   "reviews": 388
+   "reviews": 388,
+   "address": "北京市西城区长椿街1号北京嘉里大酒店",
+   "address_en": "Kerry Hotel, No. 1 Changchun Street, Xicheng District, Beijing"
   },
   "1047791": {
    "name_zh": "鼎泰丰(渔阳店）",
    "name_en": "",
-   "reviews": 582
+   "reviews": 582,
+   "address": "北京市大兴区渔阳镇",
+   "address_en": "Yuyang Town, Daxing District, Beijing"
   },
   "2084337": {
    "name_zh": "北京蓝色人鱼餐厅",
    "name_en": "",
-   "reviews": 264
+   "reviews": 264,
+   "address": "北京市海淀区中关村大街",
+   "address_en": "Zhongguancun D Street, Haidian District, Beijing"
   },
   "13504873": {
    "name_zh": "北京宝格丽酒吧",
    "name_en": "",
-   "reviews": 246
+   "reviews": 246,
+   "address": "北京市朝阳区酒井户南路2号北京宝格丽酒店",
+   "address_en": "Capri Beijing Hotel, No. 2 Jiuweitiao South Road, Chaoyang District, Beijing"
   },
   "7915409": {
    "name_zh": "Food Studio (Renaissance Beijing Wangfujing Hotel)",
    "name_en": "",
-   "reviews": 314
+   "reviews": 314,
+   "address": "北京市东城区王府井大街77号中信泰康广场丽思卡尔顿酒店",
+   "address_en": "Renaissance Beijing Wangfujing Hotel, No. 77 Wangfujing Da Street, Dongcheng District, Beijing"
   },
   "10667639": {
    "name_zh": "北京金茂万丽酒店大堂吧",
    "name_en": "",
-   "reviews": 274
+   "reviews": 274,
+   "address": "北京市西城区金融街大街6号中国金融大厦金茂万丽酒店",
+   "address_en": "Jin Mao W Hotel, No. 6 Jinrong St, Xicheng District, Beijing"
   },
   "24013989": {
    "name_zh": "ROOT 85 By FLO ( Mediterranean & Bistro)",
@@ -10794,7 +10812,9 @@
   "25260528": {
    "name_zh": "Fork by TRB",
    "name_en": "",
-   "reviews": 5
+   "reviews": 5,
+   "address": "北京市朝阳区三里屯路",
+   "address_en": "Sanlitun Road, Chaoyang District, Beijing"
   },
   "3741958": {
    "name_zh": "Let’s burger plus餐厅",
@@ -13244,7 +13264,9 @@
   "26681873": {
    "name_zh": "Iberico by TRB (Liangmahe)",
    "name_en": "",
-   "reviews": 2
+   "reviews": 2,
+   "address": "北京市朝李庄路",
+   "address_en": "Liangmahe Road, Beijing"
   },
   "4448723": {
    "name_zh": "华天马凯餐厅",

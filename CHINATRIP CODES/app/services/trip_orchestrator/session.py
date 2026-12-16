@@ -98,10 +98,19 @@ class PlanSession(BaseModel):
     brief_notes: list[str] = Field(default_factory=list)
     pending_link_url: str = ""
     must_visits: list[str] = Field(default_factory=list)
+    # 生成前清单确认轮用户勾选的整份名单（2026-12-11）：不进 must_visits
+    # 硬必去档，但作为普通心愿候选全量进规划集（CP-SAT requested wish 档），
+    # 跨重排/编辑存活；未勾选的预选点仍记 avoid_sites。
+    confirmed_sites: list[str] = Field(default_factory=list)
     # 手建卡通道（2026-11-08 拍板「CREATED 低于心愿、高于其它TAG」）：行程
     # 中心 source=manual 的心愿行不进 must_visits 强钉——入池置顶+让位档
     # 0，物理不可排时仍可出局（有心愿绝对安全在上）。
     created_sites: list[str] = Field(default_factory=list)
+    # 心愿单来源标记（2026-12-04 用户令「对话框和点名卡手填 > 心愿单」）：
+    # _absorb_wishlist 把心愿行并进 must_visits 时同步记名。清单确认轮据此
+    # 把这些点归到「❤️ 心愿单」档，而不是当对话框点名排到顶排——取值优先
+    # 级：手填/对话点名 > 心愿单 > 已排 > 备选。
+    absorbed_wish_names: list[str] = Field(default_factory=list)
     site_kinds: dict[str, str] = Field(default_factory=dict)  # name -> sight|food
     site_cities: dict[str, str] = Field(default_factory=dict)  # name -> city
     pending_restos: list[PendingResto] = Field(default_factory=list)
@@ -124,6 +133,9 @@ class PlanSession(BaseModel):
     # train/flight=用户在 H5 起始页指定，作用于全程城际段（去程/途经/返程）；
     # 规划后单段仍可 /transfers/{item_id}/mode 改乘细调
     intercity_mode: Literal["auto", "train", "flight"] = "auto"
+    # 段间班次号（2026-12-07）：[起始→中间1, 中间1→中间2, 中间2→结束]；
+    # 引擎出图后由 user_leg_numbers 按距离查表落位到对应城际腿。
+    leg_numbers: list[str] = Field(default_factory=list)
     # 载入来源行程（2026-11-13「重新规划却回到上次行程」修复）：✏️ 修改/
     # 页首自动打开出来的会话记下来源行程号——用户在这个会话里说出**另一趟
     # 完整行程**时后端重开会话生成新行程，旧行程一个字段都不动。
@@ -147,6 +159,9 @@ class PlanSession(BaseModel):
     # 天气/地理重排」）：keep=site_days 天钉喂引擎（C-25）与 legacy（forced_days）；
     # replan=两边都不吃 site_days；None=旧口径（legacy 吃、引擎不吃）。
     sequence_choice: str | None = None
+    # 2026-12-05 用户手排锁：move/retime 落标后不再被交付前地理自愈重排
+    # （_user_order_locked 读此字段；模型缺省 False = 旧会话零行为变化）。
+    order_locked: bool = False
     # R25d both：同一贴文另存一份「引擎自排版」行程的会话号（用户一键查看/对比）
     alt_session_id: str | None = None
     # R28：双趋切换——引擎版会话标 alt_role="engine"，
@@ -171,6 +186,11 @@ class PlanSession(BaseModel):
     confirm_sites: bool = False
     sites_confirmed: bool = False
     pending_site_alts: dict[str, list[str]] = Field(default_factory=dict)
+    # 生成前清单确认轮标记（2026-12-04 用户令「引擎别让各城候选卡等 3 分钟」）：
+    # open_site_list_preconfirm 开的秒级候选轮——首版行程还没排，确认时按
+    # 「定必去 + 排除未勾预选 → 跑完整生成」收口（_confirm_preplan），
+    # 与行程已排好的 plan 版清单轮（_confirm_plan_sites 原路径）区分开。
+    site_list_preconfirm: bool = False
     # 会话修订号（2026-11-23 R20③ 异步重排基线竞态）：每次 PlanSessionStore.save
     # 单调 +1。慢车道重排入队时把它作 baseline_rev 记进 payload，执行时/落盘前
     # 重读会话比对——用户在此期间的手排操作会让 rev 前进，据此丢弃过期重排，

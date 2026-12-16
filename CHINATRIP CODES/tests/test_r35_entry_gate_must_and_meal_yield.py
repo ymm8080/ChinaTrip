@@ -13,8 +13,10 @@ Fixes:
 - ``_make_room_for_meal`` refuses any yielding chain that would push a card
   past ``generic_entry_cap`` + flex tolerance (R33 after-remote-return musts
   exempt — that slot is engine-sanctioned). The meal card relocates instead.
-- ``enforce_entry_gate`` keeps every must-visit (R35 widening of R33);
-  non-must cards are still cleared.
+- R91 (2026-12-05, ``it-fc76fdeb4b1c``): the outbound gate no longer keeps
+  gated must-visits at night. 景山公园 at 17:11/19:00 (bvt=any) is stripped to
+  untimed and reseated into a daytime slot by ``rescue_entry_gated_musts``;
+  night-attribute musts stay exempt via ``generic_entry_cap``.
 """
 
 from datetime import time
@@ -104,21 +106,41 @@ def test_meal_yield_allows_r33_after_return_must():
     assert nest.start_time >= time(18, 40)
 
 
-def test_gate_keeps_must_end_to_end_no_demotion():
-    # Full outbound chain shape: a cap-breaching must keeps its time through
-    # the gate, and the coverage audit does not demote it.
-    jingshan = _site("景山公园", time(17, 11), time(19, 11), item_id="v9")
+def test_gate_stops_non_evening_must_and_rescue_reseats():
+    # R91: the outbound gate strips a gated must (景山 19:00, bvt=any) instead
+    # of letting it sit past the daytime band; the rescue channel then reseats
+    # it inside a legal daytime window by giving way to an unrequested filler.
+    from app.services.itinerary.hotfix_1117 import rescue_entry_gated_musts
+
+    jingshan = _site("景山公园", time(19, 0), time(21, 0), item_id="v9")
+    filler = _site("补点", time(13, 0), time(15, 0), item_id="f9", must=False)
     plan = ItineraryPlan(
         itinerary_id="t35",
         cities=["北京"],
-        days=[_day(jingshan)],
+        days=[_day(filler, jingshan)],
     )
     notes = enforce_entry_gate(plan)
-    assert jingshan.start_time == time(17, 11)
-    assert notes and "景山公园" in notes[0]
+    assert jingshan.start_time is None
+    assert notes and "景山公园" in notes[0] and "白天入场闸" in notes[0]
+    rescue_notes = rescue_entry_gated_musts(plan, must_names=["景山公园"], lang="zh")
+    assert rescue_notes
+    assert jingshan.start_time is not None
+    assert jingshan.start_time <= time(16, 30)
+    assert plan.unplaced == []
+
+
+def test_gate_demotes_honestly_when_no_daytime_slot():
+    # No filler to give way → the must does not stay at 19:00; it lands in
+    # unplaced with a reason instead of a fake evening slot.
+    jingshan = _site("景山公园", time(19, 0), time(21, 0), item_id="v9")
+    plan = ItineraryPlan(
+        itinerary_id="t35c",
+        cities=["北京"],
+        days=[_day(jingshan)],
+    )
+    enforce_entry_gate(plan)
     demote_untimed_musts(plan, lang="zh")
-    assert plan.days[0].items[0].start_time == time(17, 11)
-    assert not plan.unplaced
+    assert plan.unplaced and plan.unplaced[0].name == "景山公园"
 
 
 def test_gate_still_clears_non_must():

@@ -71,7 +71,8 @@ PEN_RAIN_UNMARKED = 5  # 未标注室内外点落雨日（2026-11-05 拍板「�
 # 也不反向硬推——罚值低于 partial，避免把未标注的潜在室内点错杀出雨日
 PEN_BUDGET_OVERFLOW_CAP = 30
 PEN_DAY_BALANCE_CAP = 15
-PEN_MORNING_CROWD = 12  # 上午超点：每多一个晨点（2026-11-03 拍板）
+# 上午超点软罚（2026-11-03 拍板）；R100：只停 C-12c 硬闸，软罚保留
+PEN_MORNING_CROWD = 12
 PEN_NO_ENTERTAINMENT = 40  # 零娱乐/程（2026-11-03 拍板，软偏好）
 PEN_EARLY_SHOW = 12  # 演出早场：<15:00 开演的多场次演出（2026-11-03 拍板
 # 「演出优先傍晚/晚场」，与 solver SHOW_LATE_SESSION_MINUTES 同口径）

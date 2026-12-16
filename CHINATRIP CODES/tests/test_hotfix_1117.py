@@ -12,6 +12,7 @@ from datetime import time
 from app.services.itinerary.hotfix_1117 import (
     evict_fillers_when_must_unseated,
     evict_pre_remote_fillers,
+    rescue_entry_gated_musts,
     retime_remote_day_from_access,
 )
 from app.services.itinerary.legs import resolve_meal_anchors
@@ -46,6 +47,7 @@ def _v(
     anchor_from_prev=False,
     anchor_loc=None,
     address=None,
+    site_rank=None,
     access_mode=None,
     boarding=None,
     service=None,
@@ -82,6 +84,7 @@ def _v(
         if anchor_loc
         else None,
         address=address,
+        site_rank=site_rank,
     )
 
 
@@ -239,7 +242,8 @@ def test_b01_untimed_must_demoted_to_unplaced_with_disclosure():
     names_in_days = [i.name for d in plan.days for i in d.items]
     assert "颐和园" not in names_in_days  # grey card gone
     assert any(
-        u.name == "颐和园" and u.reason == "must_unseated" for u in plan.unplaced
+        u.name == "颐和园" and u.reason != "must_unseated" and "冲突" in u.reason
+        for u in plan.unplaced
     )
     assert any("颐和园" in n for n in notes)
     # 三分律：全部必去 已排/想去/披露，无静默丢失
@@ -459,3 +463,174 @@ def test_read_gate_reannotates_stale_legs_after_hotfix():
     _audit_must_coverage(session)
     assert tiananmen.next_leg_mode == "access"
     assert (tiananmen.next_leg_detail or {}) == before
+
+
+def test_true_must_go_excludes_absorbed_wishes():
+    """名单来源（2026-12-13 用户纠正）：只有手动输入/手动链接进必去；
+    被吸收的心愿行（东方明珠式默认推荐）不是必去。手排序=真必去行序
+    → 吸收行行序 → 确认余项——confirmed 生成序不作权威（上海中心
+    大厦在原会话 confirmed 第 36、真必去序第 1）。"""
+    from types import SimpleNamespace
+
+    from app.api.plan import (
+        manual_priority_names,
+        manual_wish_names,
+        true_must_go_names,
+    )
+
+    session = SimpleNamespace(
+        must_visits=["上海中心大厦", "田子坊", "东方明珠广播电视塔", "外滩"],
+        absorbed_wish_names=["东方明珠广播电视塔", "外滩"],
+        confirmed_sites=["外滩", "东方明珠广播电视塔", "上海中心大厦"],
+    )
+
+    assert true_must_go_names(session) == ["上海中心大厦", "田子坊"]
+    assert manual_priority_names(session) == [
+        "上海中心大厦",
+        "田子坊",
+        "东方明珠广播电视塔",
+        "外滩",
+    ]
+    assert manual_wish_names(session) == ["东方明珠广播电视塔", "外滩"]
+
+
+def _rescue_plan(victim, blocker):
+    return ItineraryPlan(
+        itinerary_id="it-rescue-tier",
+        cities=["上海"],
+        days=[
+            DayPlan(
+                day=1,
+                base_city="上海",
+                items=[
+                    blocker,
+                    victim,
+                    _v(
+                        "meal-dinner-1",
+                        "晚饭",
+                        cat="food",
+                        start=time(19, 0),
+                        end=time(20, 30),
+                        dur=90,
+                    ),
+                ],
+            )
+        ],
+    )
+
+
+def test_rescue_wish_bookmark_yields_to_manual_first_pick():
+    """事故形态：上海中心大厦（手动 #1、真必去）被入场闸剥成无时刻，
+    挡窗的是东方明珠（默认本体、吸收心愿、非必去）——东方让位、
+    落想去且不进「必去未排」名单。"""
+    victim = _v(
+        "v-center",
+        "上海中心大厦",
+        cat="viewpoint",
+        start=None,
+        end=None,
+        dur=165,
+        must=True,
+    )
+    blocker = _v(
+        "v-pearl",
+        "东方明珠广播电视塔",
+        cat="attraction",
+        start=time(15, 0),
+        end=time(17, 45),
+        dur=165,
+        must=True,
+        site_rank=10,
+    )
+    plan = _rescue_plan(victim, blocker)
+
+    notes = rescue_entry_gated_musts(
+        plan,
+        must_names=["上海中心大厦", "东方明珠广播电视塔"],
+        priority_order=["上海中心大厦", "东方明珠广播电视塔"],
+        must_go_names=["上海中心大厦"],
+    )
+
+    names = [i.name for i in plan.days[0].items]
+    assert "上海中心大厦" in names and "东方明珠广播电视塔" not in names
+    seated = next(i for i in plan.days[0].items if i.name == "上海中心大厦")
+    assert seated.start_time == time(15, 0)
+    assert notes
+    pearl_rows = [u for u in plan.unplaced if u.name == "东方明珠广播电视塔"]
+    assert pearl_rows and pearl_rows[0].must is False
+    assert "冲突" in pearl_rows[0].reason
+    assert "东方明珠广播电视塔" not in plan.unarranged_musts
+
+
+def test_rescue_true_must_clears_wish_even_when_wish_is_first():
+    """先清心愿：真必去被剥时挡窗的心愿卡让位，哪怕心愿在确认序更靠前。"""
+    victim = _v(
+        "v-universal",
+        "北京环球度假区",
+        cat="theme_park",
+        start=None,
+        end=None,
+        dur=120,
+        must=True,
+    )
+    blocker = _v(
+        "v-center",
+        "上海中心大厦",
+        cat="viewpoint",
+        start=time(10, 0),
+        end=time(12, 0),
+        dur=120,
+        must=True,
+    )
+    plan = _rescue_plan(victim, blocker)
+
+    rescue_entry_gated_musts(
+        plan,
+        must_names=["北京环球度假区"],
+        priority_order=["上海中心大厦", "北京环球度假区"],
+        must_go_names=["北京环球度假区"],
+    )
+
+    names = [i.name for i in plan.days[0].items]
+    assert "北京环球度假区" in names and "上海中心大厦" not in names
+    seated = next(i for i in plan.days[0].items if i.name == "北京环球度假区")
+    assert seated.start_time == time(10, 0)
+
+
+def test_rescue_wish_cannot_evict_true_must():
+    """反向闸：心愿被剥时，真必去卡绝不让位（哪怕本体、哪怕时刻正好）。"""
+    victim = _v(
+        "v-pearl",
+        "东方明珠广播电视塔",
+        cat="attraction",
+        start=None,
+        end=None,
+        dur=165,
+        must=True,
+        site_rank=10,
+    )
+    blocker = _v(
+        "v-center",
+        "上海中心大厦",
+        cat="viewpoint",
+        start=time(15, 0),
+        end=time(17, 45),
+        dur=165,
+        must=True,
+    )
+    plan = _rescue_plan(victim, blocker)
+
+    notes = rescue_entry_gated_musts(
+        plan,
+        must_names=["上海中心大厦", "东方明珠广播电视塔"],
+        priority_order=["上海中心大厦", "东方明珠广播电视塔"],
+        must_go_names=["上海中心大厦"],
+    )
+
+    names = [i.name for i in plan.days[0].items]
+    assert "东方明珠广播电视塔" in names and "上海中心大厦" in names
+    assert (
+        next(i for i in plan.days[0].items if i.name == "东方明珠广播电视塔").start_time
+        is None
+    )
+    assert notes == []

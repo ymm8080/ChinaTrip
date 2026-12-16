@@ -798,3 +798,77 @@ def test_named_meal_card_without_poi_id_is_not_placeholder():
     assert not is_lunch_placeholder(named_no_poi)
     assert not is_dinner_placeholder(named_no_poi)
     assert is_lunch_placeholder(ph_no_poi)
+
+
+# --- R-餐窗守门（2026-12-05 it-9c877062459e 午餐 9:30 案）-------------------
+def _placeholder(iid: str, name: str, s: time, e: time, dur: int) -> VisitItem:
+    return VisitItem(
+        item_id=iid,
+        name=name,
+        category="food",
+        city="北京",
+        day=1,
+        start_time=s,
+        end_time=e,
+        duration_minutes=dur,
+        soft_pin=True,
+    )
+
+
+def _pinned_sight(s: time, e: time) -> VisitItem:
+    def m(t: time) -> int:
+        return t.hour * 60 + t.minute
+
+    return VisitItem(
+        item_id="v1",
+        name="钉住景点",
+        category="sight",
+        city="北京",
+        day=1,
+        start_time=s,
+        end_time=e,
+        duration_minutes=m(e) - m(s),
+        pinned=True,
+    )
+
+
+def _retimed(items: list[VisitItem]) -> list[VisitItem]:
+    plan = _plan(items)
+    _retime_meal_placeholders(plan, ensure_cards=False)
+    return plan.days[0].items
+
+
+def test_lunch_placeholder_outside_window_retimed_even_when_default_blocked():
+    """午餐占位漂到 9:30（早于午窗 11:30）且默认档被钉住景点占住时，
+    旧口径以「不撞阻挡窗」原样放行 → 9:30 交付。修复后必须重排进午窗。"""
+    items = _retimed(
+        [
+            _placeholder("meal-lunch-1", "午餐", time(9, 30), time(10, 30), 60),
+            _pinned_sight(time(12, 0), time(12, 30)),
+        ]
+    )
+    lunch = next(i for i in items if i.item_id == "meal-lunch-1")
+    start = lunch.start_time.hour * 60 + lunch.start_time.minute
+    assert 11 * 60 + 30 <= start <= 12 * 60 + 30, start
+
+
+def test_dinner_placeholder_outside_window_retimed_even_when_default_blocked():
+    """晚饭占位漂到 16:15（早于晚窗 18:00）且默认档被占：必须重排进晚窗。"""
+    items = _retimed(
+        [
+            _placeholder("meal-dinner-1", "晚饭", time(16, 15), time(17, 45), 90),
+            _pinned_sight(time(19, 0), time(19, 30)),
+        ]
+    )
+    dinner = next(i for i in items if i.item_id == "meal-dinner-1")
+    start = dinner.start_time.hour * 60 + dinner.start_time.minute
+    assert 18 * 60 <= start <= 19 * 60 + 30, start
+
+
+def test_meal_placeholder_inside_window_kept():
+    """窗内合法时刻（午 12:00）不受守门影响，原样保留。"""
+    items = _retimed(
+        [_placeholder("meal-lunch-1", "午餐", time(12, 0), time(13, 0), 60)]
+    )
+    lunch = items[0]
+    assert lunch.start_time == time(12, 0)

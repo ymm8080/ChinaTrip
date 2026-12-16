@@ -530,9 +530,8 @@ def test_food_must_binds_meal_slot_any():
     assert bound[0].meal_slot == "any"  # R8-S2b 真餐厅 any-槽
 
 
-def test_replan_preserves_pinned_cards_exact_slot(monkeypatch):
-    """R8b 钉位保全（铁律 19 全保位）：钉卡按 C-04 钉死日+时刻——
-    重排后同日同时刻原地不动。"""
+def test_replan_preserves_pinned_card_but_not_its_slot(monkeypatch):
+    """PIN=不删除且保留标记；日期与时刻允许 CP-SAT 重解。"""
     from datetime import time as _time
 
     from app.services.agent.plan import PlanSession
@@ -576,9 +575,7 @@ def test_replan_preserves_pinned_cards_exact_slot(monkeypatch):
         if getattr(it, "name", "") == "外滩"
     ]
     assert placed, "pinned card must stay present"
-    assert placed[0].day == 1
-    assert placed[0].start_time.hour == 10
-    assert placed[0].start_time.minute == 0
+    assert placed[0].pinned is True  # 标记保留，但不检查原日/原时刻
 
 
 def test_degenerate_plan_falls_back_to_legacy(monkeypatch):

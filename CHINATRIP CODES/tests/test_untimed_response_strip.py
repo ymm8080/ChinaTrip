@@ -183,7 +183,7 @@ def test_plan_turn_body_exit_strips(monkeypatch):
     的统一响应组装）下发的 plan 不含无时刻非钉卡（转 unplaced 待亮
     chip）；pinned 保留。"""
     monkeypatch.setattr("app.api.plan._plan_with_alternatives", lambda p: p)
-    monkeypatch.setattr("app.api.plan.current_violations", lambda s: [])
+    monkeypatch.setattr("app.api.plan.delivered_violations", lambda p: [])
     session = SimpleNamespace(
         # 2026-11-13 换局起 _plan_turn_body 回 session_id（前端换指针用）
         session_id="s-strip",

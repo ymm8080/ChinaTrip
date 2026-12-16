@@ -224,6 +224,36 @@ def test_pinned_never_moves():
     assert sse in plan.days[2].items
 
 
+def test_must_site_moves_but_pinned_site_does_not():
+    """2026-12-08 用户拍板「只有手工 PIN 的 site 禁止移动必去点，
+    其它都可以移动」：must=True（必去标记）不是钉——孤悬异簇日的必去
+    件要归位到同簇那天；只有 pinned=True（铁律 19 用户手钉）留原地。
+
+    判例 it-376f6fa5fa0f 上海 12 点全 must=True 且 pinned=False，
+    旧版 _movable() 把 must 一起挡掉，一簇一天无从落地。"""
+    from app.services.agent.plan import _reunite_tight_kin
+
+    zl = _visit("西安钟楼", 40, _ZL, day=1)
+    dyt = _visit("大雁塔大唐芙蓉园景区", 180, _DYT, day=2)
+    gl_must = _visit("西安鼓楼", 40, _GL, day=3)
+    gl_must.must = True  # 必去，但非用户手钉
+    sse_pinned = _visit(
+        "长安十二时辰主题街区", 120, _SSE, day=3, category="citywalk", pinned=True
+    )
+    plan = ItineraryPlan(
+        itinerary_id="it-must-movable",
+        cities=["西安"],
+        days=[
+            DayPlan(day=1, base_city="西安", items=[zl]),
+            DayPlan(day=2, base_city="西安", items=[dyt]),
+            DayPlan(day=3, base_city="西安", items=[gl_must, sse_pinned]),
+        ],
+    )
+    _reunite_tight_kin(plan)
+    assert gl_must.day == zl.day == 1  # must 件归回城心簇
+    assert sse_pinned.day == 3  # pinned 件纹丝不动
+
+
 def test_full_host_receives_no_one():
     """容量护栏：宿主日可数件已达 4 帽（4/日帽）——第五员留在本日，
     不为归位硬塞满员日。"""

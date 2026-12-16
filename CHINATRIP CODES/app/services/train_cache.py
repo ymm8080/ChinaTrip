@@ -22,6 +22,7 @@
 
 import asyncio
 import logging
+import time as _time
 from collections.abc import Callable
 from datetime import date as _date
 from datetime import datetime, time, timedelta, timezone
@@ -42,7 +43,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 
 from app.models import Base
 from app.services.trains import (
-    _MOCK_COVERED_PAIRS,
+    _DEFAULT_PLAN_CITIES,
     MockTrainService,
     TrainOption,
     TrainService,
@@ -149,7 +150,12 @@ class CachedTrainService(TrainService):
         self._miss_until: dict[tuple[str, str, str], datetime] = {}
 
     async def search(
-        self, from_city: str, to_city: str, date: str
+        self,
+        from_city: str,
+        to_city: str,
+        date: str,
+        *,
+        force_refresh: bool = False,
     ) -> list[TrainOption]:
         qdate = _resolve_query_date(date)
         if from_city == to_city:
@@ -157,10 +163,14 @@ class CachedTrainService(TrainService):
         now = self._clock()
         key = (from_city, to_city, qdate)
         miss_until = self._miss_until.get(key)
-        if miss_until is not None and now < miss_until:
+        if not force_refresh and miss_until is not None and now < miss_until:
             return []  # 空结果负缓存命中：TTL 内零网络零库读
         stale = self._latest_batch(from_city, to_city, qdate)
-        if stale and now - stale[0].fetched_at <= timedelta(hours=self._ttl_hours):
+        if (
+            not force_refresh
+            and stale
+            and now - stale[0].fetched_at <= timedelta(hours=self._ttl_hours)
+        ):
             return [_record_to_option(record) for record in stale]
         try:
             # 传 qdate 而非原始 date：inner（含 12306 源）拿到确定日期，
@@ -290,13 +300,24 @@ def create_cached_train_service(settings) -> CachedTrainService:
     )
 
 
+# 日批刷新作业的容错节奏（2026-12-07 2AM 加固）：单对最多 3 轮，退避
+# 8s/16s；对与对之间 3s 降速；整批跑完对失败对再冷却 90s 重扫一遍。
+# 参数只服务 app/jobs/refresh_trains。
+_REFRESH_ATTEMPTS = 3
+_REFRESH_BACKOFF_SECONDS = 8.0
+_REFRESH_PAIR_PACING_SECONDS = 3.0
+_REFRESH_SWEEP_COOLDOWN_SECONDS = 90.0
+
+
 def _default_refresh_pairs(
     session_factory: Callable[[], Session],
 ) -> list[tuple[str, str]]:
-    """默认刷新范围：库内已有 distinct pair ∪ mock 覆盖的核心 pair。
+    """默认刷新范围：项目默认城市（trains._DEFAULT_PLAN_CITIES，下拉 PLAN_CITIES
+    的 40 座）之间全部有向城对（去同城）∪ 库内已有 distinct pair。
 
-    核心对直接读 trains._MOCK_COVERED_PAIRS（单一事实源，勿复制粘贴清单）；
-    并入库内 pair 保证用户新查过的城市对次日也被刷新。
+    2026-12-07 全量口径：不再只刷 mock 核心 8 对/库内 pair，而是默认城市全
+    组合——即每日 2AM 日批从官方 12306 把「所有车次」拉进库（覆盖下拉里的全部
+    可出行城市对）。
     """
     with session_factory() as session:
         stored = session.execute(
@@ -304,8 +325,51 @@ def _default_refresh_pairs(
                 TrainScheduleRecord.from_city, TrainScheduleRecord.to_city
             ).distinct()
         ).all()
-    pairs = {tuple(row) for row in stored} | set(_MOCK_COVERED_PAIRS)
+    pairs = {tuple(row) for row in stored}
+    cities = list(_DEFAULT_PLAN_CITIES)
+    for i, from_city in enumerate(cities):
+        for to_city in cities[i + 1 :]:
+            pairs.add((from_city, to_city))
+            pairs.add((to_city, from_city))
     return sorted(pairs)
+
+
+def _refresh_pair(
+    service: CachedTrainService,
+    inner: TrainService,
+    from_city: str,
+    to_city: str,
+    date: str | None,
+    qdate: str,
+    *,
+    attempts: int,
+) -> tuple[list[TrainOption], str]:
+    """单城市对重试抓取；返回 (班次, 最后一次错误描述)。"""
+    options: list[TrainOption] = []
+    last_error = ""
+    for attempt in range(attempts):
+        if attempt:
+            _time.sleep(_REFRESH_BACKOFF_SECONDS * attempt)
+        # 每轮清源级熔断：前几对的 1h 熔断不应连坐后面的重试。
+        reset = getattr(inner, "reset_breaker", None)
+        if callable(reset):
+            reset()
+        # 上一轮失败留下的空结果负缓存（6h）会让重试秒回 []，先清掉。
+        service._miss_until.pop((from_city, to_city, qdate), None)
+        try:
+            options = asyncio.run(
+                service.search(from_city, to_city, date or "", force_refresh=True)
+            )
+        except Exception as exc:  # 单对失败不拖垮整批作业
+            last_error = str(exc)
+            options = []
+            continue
+        source = getattr(inner, "last_source", None)
+        if options and source != "mock":
+            return options, ""  # 真源命中（12306）或库内已缓存批次
+        last_error = last_error or f"no trains returned (last_source={source})"
+        options = []
+    return [], last_error or "no trains returned"
 
 
 def refresh_train_cache(
@@ -320,27 +384,76 @@ def refresh_train_cache(
     每日刷新必落新批次。返回 JSON 可序列化汇总：refreshed=无错 pair 数、
     pairs=本次覆盖的 pair、rows_written=各 pair 返回班次行数合计（TTL 内
     幂等重跑=读回同批，行数不变、不重复落库）、errors={pair: 报错}。
+
+    2026-12-07 加固（2AM 日批）：
+    - force_refresh：日批不读 TTL 缓存，每天必打一次官方 12306；
+    - 逐对重试（指数退避）+ 每轮清源级熔断与空结果负缓存：12306 反爬
+      偶发封锁时，前几对的 1h 熔断/6h 负缓存不再连坐整批；
+    - 城市对之间停一拍，跑完对失败对冷却 90s 再重扫一遍；
+    - mock 降级结果不算刷新成功（来源必须是 12306），避免「假刷新」。
     """
     session_factory = sessionmaker(bind=get_train_cache_engine(settings))
     if pairs is None:
         pairs = _default_refresh_pairs(session_factory)
+    inner = _select_inner(settings)
     service = CachedTrainService(
         session_factory=session_factory,
-        inner=_select_inner(settings),
+        inner=inner,
         ttl_hours=settings.train_cache_ttl_hours,
     )
+    qdate = _resolve_query_date(date or "")
     refreshed = 0
     rows_written = 0
     errors: dict[str, str] = {}
-    for from_city, to_city in pairs:
-        label = f"{from_city}->{to_city}"
-        try:
-            options = asyncio.run(service.search(from_city, to_city, date or ""))
-        except Exception as exc:  # 单对失败不拖垮整批作业
-            errors[label] = str(exc)
-            continue
-        refreshed += 1
-        rows_written += len(options)
+    failed: list[tuple[str, str]] = []
+    for index, (from_city, to_city) in enumerate(pairs):
+        options, last_error = _refresh_pair(
+            service,
+            inner,
+            from_city,
+            to_city,
+            date,
+            qdate,
+            attempts=_REFRESH_ATTEMPTS,
+        )
+        if options:
+            refreshed += 1
+            rows_written += len(options)
+        else:
+            errors[f"{from_city}->{to_city}"] = last_error
+            failed.append((from_city, to_city))
+        # 城市对之间停一拍，给 12306 反爬降速。
+        if index + 1 < len(pairs):
+            _time.sleep(_REFRESH_PAIR_PACING_SECONDS)
+
+    # 冷却后对失败城市对再扫一遍：反爬封锁多为短时窗口。
+    if failed:
+        logger.info(
+            "refresh_trains: %d pair(s) failed, cooldown %.0fs then retry sweep",
+            len(failed),
+            _REFRESH_SWEEP_COOLDOWN_SECONDS,
+        )
+        _time.sleep(_REFRESH_SWEEP_COOLDOWN_SECONDS)
+        for index, (from_city, to_city) in enumerate(failed):
+            options, last_error = _refresh_pair(
+                service,
+                inner,
+                from_city,
+                to_city,
+                date,
+                qdate,
+                attempts=_REFRESH_ATTEMPTS,
+            )
+            label = f"{from_city}->{to_city}"
+            if options:
+                errors.pop(label, None)
+                refreshed += 1
+                rows_written += len(options)
+            else:
+                errors[label] = last_error
+            if index + 1 < len(failed):
+                _time.sleep(_REFRESH_PAIR_PACING_SECONDS)
+
     return {
         "refreshed": refreshed,
         "pairs": [list(pair) for pair in pairs],

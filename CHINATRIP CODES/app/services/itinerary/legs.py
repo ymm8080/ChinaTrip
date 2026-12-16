@@ -32,6 +32,7 @@ from app.services.itinerary.models import (
     VisitItem,
 )
 from app.services.itinerary.rules import (
+    HOTEL_MISSING_LEG_MINUTES,
     MORNING_RUSH_EXTRA_MINUTES,
     SAME_VENUE_KM,
     SCHEDULED_ACCESS_MODES,
@@ -191,6 +192,16 @@ def resolve_meal_anchors(plan: ItineraryPlan) -> ItineraryPlan:
             # 2026-11-17 慕田峪案：午饭排在远郊观光卡前时，锚一律取后站
             # （远郊点）——即使前面有市区落脚点（老舍茶馆），否则午饭
             # 地址/接驳档案被锚到城里，卡面与腿时刻脱节。
+            # 2026-11-17 慕田峪案：午饭排在远郊观光卡前时，锚一律取后站
+            # （远郊点）——即使前面有市区落脚点（老舍茶馆），否则午饭
+            # 地址/接驳档案被锚到城里，卡面与腿时刻脱节。
+            # 2026-12-05 回归：e629d200 曾在这里追加「and prev_loc is None」做
+            # 「锚点判定收紧」，但那一收紧把 remote_next 这一支也一并否掉——
+            # 前面有市内落脚点（老舍茶馆）时午饭不再锚到慕田峪，正是慕田峪案
+            # 要修的形态（test_legs_lunch_anchor_prefers_remote_next_stop /
+            # test_legs_pre_remote_lunch_transparent_outbound_shuttle_restored /
+            # test_read_gate_reannotates_stale_legs_after_hotfix 三例转红）。
+            # 「前站有落脚点就不改锚」已由 remote_next 判据表达，故删除该守卫。
             _mode_n, _t_n, _svc_n, _w_n, _l_n = (
                 _access_profile(next_loc)
                 if next_loc is not None
@@ -205,7 +216,7 @@ def resolve_meal_anchors(plan: ItineraryPlan) -> ItineraryPlan:
             )
             if (
                 str(item.item_id or "").startswith("food-lunch-ph")
-                and (anchor is None and prev_loc is None or remote_next)
+                and (anchor is None or remote_next)
                 and next_loc is not None
                 and item.start_time is not None
                 and next_loc.start_time is not None
@@ -603,6 +614,18 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
         # 2026-11-16 用户拍板「网页正确显示时间和成本预估」：腿的时间用后端
         # 统一口径（含景区专线接驳链），成本按城市价目表估；前端只展示。
         city = a.city or b.city or ""
+
+        # Same-venue exemption (2026-11-14 用户拍板 ‘街区+同址宴‘）：
+        # 两可计项目坐标均存在且直线距离≤SAME_VENUE_KM（0.5km），免接驳链，
+        # 按直线距离 walk 模式，不记行（如长安十二时辰主题街区↔唐宴约0.1km）。
+        if a.location is not None and b.location is not None:
+            if km <= SAME_VENUE_KM:
+                a.next_leg_mode = "walk"
+                a.next_leg_minutes = max(1, round(km * TRAVEL_MIN_PER_KM))
+                a.next_leg_cost_cny = 0
+                # distance_to_next_km already set above at line 600
+                continue
+
         br = access_breakdown(a, b)
         if br is not None:
             a.next_leg_mode = "access"
@@ -646,6 +669,7 @@ def annotate_legs(plan: ItineraryPlan, *, only_missing: bool = False) -> Itinera
     _lift_return_over_placeholders(plan)
     _attach_leg_returns(plan)
     _attach_engine_outbound_legs(plan)  # R13m: 引擎去程卡班次显示链
+    _attach_hotel_gap_legs(plan)  # 酒店未验证：出发/回酒店腿改上限口径（2026-12-04）
     _gate_item_links(plan)
     _scrub_board_day_taxi_fields(plan)
     return plan
@@ -1225,6 +1249,19 @@ def _return_card_name(detail: dict) -> tuple[str, str]:
     return (L("🚌 回城（打车回市区）", "🚌 Return to city (taxi)"), "")
 
 
+def _return_hint_source(detail: dict) -> dict:
+    """R93（2026-12-04 圆明园重复腿案）：hint 文案的口径源。纯打车回程
+    （无 service_name）时 detail 的 taxi_minutes/next_stop 就是回程打车
+    本身（next_stop=「市区」）——hint 再拼「打车约N分 → 市区」等于同一段
+    说两遍（与回城卡页脚腿行三处同屏）。班车回程（service_name 在）的
+    taxi_minutes 是「落点 → 下一站」真尾段，保留。"""
+    if not (detail.get("service_name") or "").strip():
+        return {
+            k: v for k, v in detail.items() if k not in ("taxi_minutes", "next_stop")
+        }
+    return detail
+
+
 def _return_hint_text(detail: dict) -> str:
     depart = detail.get("depart_time") or ""
     arrive = detail.get("arrive_time") or ""
@@ -1379,9 +1416,19 @@ def attach_return_cards(plan: ItineraryPlan) -> ItineraryPlan:
         # 卡，下一站无来路，时间线上「回城 → 下一站」的交通段整段不可见
         # （day3 慕田峪案）。卡上腿字段与 H5 导航/CALL TAXI 共用；响应副
         # 本渲染件，幂等重建、不入库。
+        # R93（2026-12-04 用户实报「回城打车 REPEAT THREE TIMES，还把同一段
+        # 重复计入交通时长」）：尾段腿只对班车回程成立——纯打车回程（无
+        # service_name）的 taxi_minutes 就是回程本身（next_stop=「市区」），
+        # 再挂卡上腿字段=卡面 14:10-14:40 这段车程又在页脚重复一行「距下一
+        # 站 13.5 km · 打车约30分」，且时长被算两遍。卡本身就是这段腿。
         _tail_min = detail.get("taxi_minutes")
         _tail_km = float(detail.get("taxi_km") or 0.0)
-        if isinstance(_tail_min, int) and _tail_min > 0 and detail.get("next_stop"):
+        if (
+            isinstance(_tail_min, int)
+            and _tail_min > 0
+            and detail.get("next_stop")
+            and (detail.get("service_name") or "").strip()
+        ):
             card.distance_to_next_km = round(_tail_km, 2)
             card.next_walk_minutes = max(
                 1, round(_tail_km * 1000.0 * DETOUR_FACTOR / WALK_METERS_PER_MINUTE)
@@ -1390,7 +1437,10 @@ def attach_return_cards(plan: ItineraryPlan) -> ItineraryPlan:
             card.next_leg_mode = "taxi"
             card.next_leg_minutes = _tail_min
             card.next_leg_cost_cny = detail.get("taxi_cost")
-        hint = _return_hint_text(detail)
+        # R93：hint 从同步后的 card_detail 出文案——钳时刻/让位顺延后 hint
+        # 与卡面时刻一致（此前用原始 detail，1520 会话实报 hint「回城
+        # 14:49 · 约 16:01」与卡面 15:35-16:47 同屏冲突）。
+        hint = _return_hint_text(_return_hint_source(card_detail))
         # 明细留在景区卡上（下一轮装配还要用它重算回城卡，幂等）；
         # 摘要行清掉，前端按 return_hint 跳过这整段块（不重复显示）。
         site.return_hint = hint or None
@@ -1425,27 +1475,94 @@ def reconcile_return_projection(plan: ItineraryPlan) -> None:
     用它（同 attach_return_cards 只清展示行不动明细的契约）。
     """
     for day in plan.days:
-        if not any(
-            str(getattr(i, "item_id", "") or "").startswith(RETURN_CARD_PREFIX)
-            for i in day.items
-        ):
+        cards: dict[str, VisitItem] = {}
+        for i in day.items:
+            iid = str(getattr(i, "item_id", "") or "")
+            if iid.startswith(RETURN_CARD_PREFIX):
+                cards[iid[len(RETURN_CARD_PREFIX) :]] = i
+        if not cards:
             continue
-        for item in day.items:
-            if str(getattr(item, "item_id", "") or "").startswith(RETURN_CARD_PREFIX):
-                continue
-            if not isinstance(item, VisitItem):
-                continue
-            detail = getattr(item, "next_leg_detail", None)
-            if not isinstance(detail, dict) or detail.get("direction") != "return":
-                continue
+        by_id = {
+            str(getattr(i, "item_id", "") or ""): i
+            for i in day.items
+            if isinstance(i, VisitItem)
+        }
+
+        def _clear_visible(item: VisitItem) -> None:
+            """清展示腿行（明细保留，投影重建/班次重排还要用）。"""
             item.distance_to_next_km = None
             item.next_walk_minutes = None
             item.next_leg_mode = None
             item.next_leg_minutes = None
             item.next_leg_cost_cny = None
             item.next_leg_cost_note = None
+            # R96：上限腿标记也清——前端 hasKm 认它（公里未知也出腿行），
+            # 不清则清完公里字段页脚照样渲染。
+            item.next_leg_hotel_missing = False
+
+        for item in day.items:
+            iid = str(getattr(item, "item_id", "") or "")
+            if iid.startswith(RETURN_CARD_PREFIX):
+                continue
+            if not isinstance(item, VisitItem):
+                continue
+            detail = getattr(item, "next_leg_detail", None)
+            card = cards.get(iid)
+            # R96（2026-12-05 it-35388ff7afd7 Day3 用户实报「DUPLICATE
+            # TRANSPORTATION LEG STILL EXIST」）：宿主判据=当天有认领它的
+            # 回城卡（access-return-<item_id>），不再只认 detail.direction。
+            # 出站填充管线的全量 annotate 会把宿主腿从「回城链」重算成
+            # 「回酒店」（酒店未验证 → 上限定 60 分钟 + next_leg_hotel_missing，
+            # direction 丢失），旧判据漏判 → 宿主页脚「回酒店最多约 1 小时」
+            # 与回城卡「打车 11.6 km · 约 28 分钟」同屏两段。
+            if card is None and not (
+                isinstance(detail, dict) and detail.get("direction") == "return"
+            ):
+                continue
+            _clear_visible(item)
             if not getattr(item, "return_hint", None):
-                item.return_hint = _return_hint_text(detail) or None
+                # R93：hint 时刻以当天实际回城卡为准（单一样式单一来源），
+                # 明细里的 depart/arrive 可能落后于卡面钳值；纯打车回程不拼
+                # 尾段（同 _return_hint_source 契约）。宿主 detail 已被
+                # annotate 改写成回酒店腿时，回城文案从卡上明细出（R96）。
+                hint_src = detail if isinstance(detail, dict) else {}
+                if card is not None and isinstance(card.next_leg_detail, dict):
+                    hint_src = card.next_leg_detail
+                hint_src = _return_hint_source(hint_src)
+                if card is not None and card.start_time:
+                    hint_src = dict(hint_src)
+                    hint_src["depart_time"] = card.start_time.strftime("%H:%M")
+                    hint_src["arrive_time"] = (
+                        card.end_time.strftime("%H:%M") if card.end_time else None
+                    )
+                item.return_hint = _return_hint_text(hint_src) or None
+        # R96b（2026-12-05 it-665d00e2bea1 Day6 二次实报：20:35「回酒店最多
+        # 约 1 小时」+ 21:05「回城（打车回市区）」同屏）：宿主窗口里嵌套的
+        # 占位餐（晚饭 19:05-20:35 ⊂ 长安十二时辰 18:05-21:05）也会挂
+        # 「去酒店」腿（next_leg_detail.to_hotel=True；酒店未验证 → 上限 60
+        # 分），与回城卡重复。嵌套件本身不承担回程——回城卡就是这段路。
+        # 只认宿主时间窗内的嵌套件：回城后另去景点（Day1 南锣鼓巷）里的
+        # 晚餐才是真·最后一段车程，不动。
+        for owner_id in cards:
+            owner = by_id.get(owner_id)
+            if owner is None:
+                continue
+            o_start = _clock_minutes(owner.start_time)
+            o_end = _clock_minutes(owner.end_time)
+            if o_start is None or o_end is None:
+                continue
+            for item in day.items:
+                if not isinstance(item, VisitItem) or item is owner:
+                    continue
+                detail = getattr(item, "next_leg_detail", None)
+                if not (isinstance(detail, dict) and detail.get("to_hotel") is True):
+                    continue
+                s = _clock_minutes(item.start_time)
+                e = _clock_minutes(item.end_time)
+                if s is None or e is None:
+                    continue
+                if s >= o_start and e <= o_end:
+                    _clear_visible(item)
 
 
 def _attach_engine_outbound_legs(plan: ItineraryPlan) -> None:
@@ -1665,6 +1782,139 @@ def attach_outbound_taxi_cards(plan: ItineraryPlan) -> ItineraryPlan:
             item.next_leg_detail = stripped
             item.next_leg_cost_cny = access_fare_estimate(site.access_mode)
     return plan
+
+
+#: 酒店信息缺失的腿上限分钟（2026-12-04 用户令「first transportation leg
+#: from hotel in the morning is not able to calculate due to missing hotel
+#: information ... show as <maximum 1 hour estimation due to missing hotel
+#: information>, then have that transportation leg click into 高德 in the
+#: same way as others」；同令「last transportation leg back to hotel is the
+#: same」）：酒店卡没验证（无真坐标）时，晨卡出发腿与末站回酒店腿两端缺
+#: 一端，距离/车程/费用全失真——按「最多约 1 小时」上限口径出腿，不报
+#: 假公里数假费用；前端统一腿行照常渲染、点击照常进高德（起点=我的位置，
+#: 不依赖酒店坐标）。酒店验证后有真坐标，annotate 每轮全量重算即恢复
+#: 真实测算。
+#: （常量本体在 rules.HOTEL_MISSING_LEG_MINUTES，排期与展示同口径；
+#: 此处再导出保持 legs.HOTEL_MISSING_LEG_MINUTES 读法。）
+
+
+def _hotel_gap_leg_fields(item: VisitItem, *, to_hotel: bool) -> None:
+    """把一条腿改写成「酒店信息缺失·最多约 1 小时」上限口径。"""
+    item.next_leg_mode = "taxi"
+    item.distance_to_next_km = None  # 酒店未知：公里数失真，宁缺毋假
+    item.next_walk_minutes = None
+    item.leg_source = "estimate"
+    item.next_leg_minutes = HOTEL_MISSING_LEG_MINUTES
+    item.next_leg_cost_cny = None
+    item.next_leg_cost_note = L(
+        "酒店信息缺失，按最多约 1 小时估算",
+        "hotel not set — capped at ~1 hour",
+    )
+    # detail 不写 direction=return：出站 attach_return_cards 按该标投影
+    # 「回城」卡——酒店缺失没有真实落点，不投影成卡，只出统一腿行。
+    item.next_leg_detail = {
+        "mode": "taxi",
+        "hotel_missing": True,
+        "to_hotel": to_hotel,
+    }
+    item.next_leg_hotel_missing = True
+
+
+def _attach_hotel_gap_legs(plan: ItineraryPlan) -> None:
+    """晨卡出发 / 末站回酒店：酒店没验证时的上限腿（2026-12-04 用户令）。
+
+    酒店卡有真坐标 → 常规腿链照旧（真距离真车程）；酒店卡没坐标 → 这两条
+    腿的两端缺一端，此前要么完全不出（回酒店腿整段消失）、要么按城市锚点
+    报一个失真的「精确」车程——统一改挂「最多约 1 小时」上限腿。放在
+    _attach_leg_returns / _attach_engine_outbound_legs 之后跑：真实回城链
+    与班次接驳链是档案数据，优先保留，本函数只补缺口。
+    """
+    for day in plan.days:
+        # ① 晨卡出发腿：hotel-morning 无真坐标且腿不是接驳链（班次链=真档案
+        # 数据不动）→ 上限腿。跨城/换乘日晨卡的下一站是机场/车站（换乘卡
+        # 负责），只认同城的带坐标下一站。
+        for item in day.items:
+            if not isinstance(item, VisitItem) or not _is_morning_hotel(item):
+                continue
+            if item.location is not None or item.next_leg_mode == "access":
+                break  # 酒店已验证或已挂班次链：真实测算在场，不动
+            nxt_ok = False
+            for cand in day.items:
+                if (
+                    cand is item
+                    or not isinstance(cand, VisitItem)
+                    or cand.start_time is None
+                ):
+                    continue
+                if getattr(cand, "category", "") == "transfer":
+                    continue  # 桥卡/去程卡是渲染件，不是落脚点
+                if cand.city != item.city or _point(cand) is None:
+                    continue
+                nxt_ok = True
+                break
+            if nxt_ok:
+                _hotel_gap_leg_fields(item, to_hotel=False)
+            break  # 每天最多一张晨卡
+        # ② 回酒店腿：夜卡无真坐标（或夜卡缺坐标）→ 当天最后一张停靠卡挂上限腿。
+        night = None
+        for item in day.items:
+            if isinstance(item, VisitItem) and str(item.item_id or "").startswith(
+                "hotel-night"
+            ):
+                night = item
+                break
+        if night is None or night.location is not None:
+            continue  # 无夜卡（离境日等）没有「回酒店」；酒店已验证=真测算照旧
+        last: VisitItem | None = None
+        for item in day.items:
+            if not isinstance(item, VisitItem) or item.start_time is None:
+                continue
+            if _is_morning_hotel(item) or str(item.item_id or "").startswith(
+                "hotel-night"
+            ):
+                continue
+            if getattr(item, "category", "") == "transfer":
+                continue  # 桥卡/回城卡/去程卡是渲染件，不是停靠点
+            # 没坐标的占位餐卡也作锚点：回酒店腿的终点本来就是未知酒店，
+            # 前端上限分支不用坐标（高德路线页自填终点），不能因为它算不出
+            # 坐标就让这最后一段整段消失（2026-12-04 D7 上海午饭后无腿案）。
+            last = item
+        if last is None:
+            continue
+        # 末站在另一座城（D7 上海落地日：午饭还在西安、随后换乘卡飞上海）：
+        # 「回酒店」是落地后的那段，由换乘卡负责，不能挂在西安的午饭卡上。
+        if (
+            night.city
+            and getattr(last, "city", None)
+            and str(last.city) != str(night.city)
+        ):
+            continue
+        if _has_return_chain(last) or last.next_leg_mode == "access":
+            continue  # 真回城链/班次链在场：那是档案数据，不覆盖
+        if last.distance_to_next_km is not None:
+            continue  # 已有到真实下一站（带坐标卡）的腿：那条腿负责
+        # 回城链若就起自「最后一站」同一地点（人还站在那儿，如全天在慕田峪、
+        # 晚饭锚在景区），这最后一段已由链负责，不叠上限腿（test_leg_fares
+        # 回归口径）。链起自别处、且中间已有回城卡（远郊回城后又在城里吃
+        # 晚饭，D1 北京真实形状）→ 回酒店这最后一段仍缺，照挂上限腿。
+        idx_last = day.items.index(last)
+        chain_idx = None
+        for j in range(idx_last - 1, -1, -1):
+            prev_item = day.items[j]
+            if isinstance(prev_item, VisitItem) and _has_return_chain(prev_item):
+                chain_idx = j
+                break
+        if chain_idx is not None:
+            chain_item = day.items[chain_idx]
+            # 链挂在回城渲染卡上（或链与末站之间已有回城卡）=回城已经走完，
+            # 人回到城里，回酒店这最后一段仍缺 → 照挂上限腿。
+            returned = getattr(chain_item, "category", "") == "transfer" or any(
+                isinstance(x, VisitItem) and getattr(x, "category", "") == "transfer"
+                for x in day.items[chain_idx + 1 : idx_last]
+            )
+            if not returned:
+                continue
+        _hotel_gap_leg_fields(last, to_hotel=True)
 
 
 def _gate_item_links(plan: ItineraryPlan) -> None:
@@ -2024,4 +2274,5 @@ def _clear_leg(item: VisitItem) -> None:
     item.next_leg_mode = None
     item.next_leg_cost_cny = None
     item.next_leg_cost_note = None
+    item.next_leg_hotel_missing = False  # 酒店缺失上限腿每轮重推导（幂等）
     item.next_leg_detail = None

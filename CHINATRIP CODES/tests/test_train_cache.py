@@ -18,6 +18,7 @@ from app.services.train_cache import (
     refresh_train_cache,
 )
 from app.services.trains import (
+    _DEFAULT_PLAN_CITIES,
     CtripTrainSource,
     MeituanTrainSource,
     MockTrainService,
@@ -190,24 +191,48 @@ def test_resolve_query_date_blank_defaults_to_today_plus3():
     assert _resolve_query_date("") == expected
 
 
-def test_refresh_default_pairs_mock_inner_idempotent(tmp_path, monkeypatch):
+def test_refresh_default_pairs_mock_inner_appends_new_batch(tmp_path, monkeypatch):
+    """日批刷新每跑一次都落一个新批次（force_refresh=True，留史只追加），
+    读侧取最新批次不重复。2026-12-07 2AM 加固后 TTL 内也强制重拉。"""
     engine = create_engine(f"sqlite:///{tmp_path}/refresh.db")
     Base.metadata.create_all(engine, tables=[TrainScheduleRecord.__table__])
     monkeypatch.setattr(train_cache_module, "_train_cache_engine", engine)
     try:
         settings = Settings()  # conftest: TRAIN_REMOTE_ENABLED=false -> mock inner
-        first = refresh_train_cache(settings)
+        first = refresh_train_cache(settings, pairs=[("北京", "上海")])
         assert first["errors"] == {}
-        assert first["refreshed"] == 8  # mock 核心 8 对（空库默认范围）
-        assert first["rows_written"] == 24  # 8 对 x 3 班
-        assert len(first["pairs"]) == 8
+        assert first["refreshed"] == 1
+        assert first["rows_written"] == 3
+        assert first["pairs"] == [["北京", "上海"]]
         factory = sessionmaker(bind=engine)
-        assert _row_count(factory) == 24
+        assert _row_count(factory) == 3
 
-        second = refresh_train_cache(settings)  # TTL 内 -> 幂等
+        second = refresh_train_cache(
+            settings, pairs=[("北京", "上海")]
+        )  # 强制重拉 -> 追加第二批
         assert second["errors"] == {}
-        assert second["rows_written"] == 24  # 读回同批，行数不变
-        assert _row_count(factory) == 24  # 无重复行
+        assert second["rows_written"] == 3
+        assert _row_count(factory) == 6  # 只追加，不覆盖历史批次
+    finally:
+        engine.dispose()
+
+
+def test_default_refresh_pairs_covers_all_ordered_default_city_pairs(
+    tmp_path, monkeypatch
+):
+    """默认刷新口径（2026-12-07 全量）：项目默认城市（trains._DEFAULT_PLAN_CITIES，
+    下拉 PLAN_CITIES 的 40 座）之间全部有向城对（40*39=1560，去同城）。"""
+    engine = create_engine(f"sqlite:///{tmp_path}/pairs.db")
+    Base.metadata.create_all(engine, tables=[TrainScheduleRecord.__table__])
+    monkeypatch.setattr(train_cache_module, "_train_cache_engine", engine)
+    try:
+        factory = sessionmaker(bind=engine)
+        pairs = train_cache_module._default_refresh_pairs(factory)
+        assert len(pairs) == 1560  # 40 座城市的有序城对 = 40*39
+        assert ("北京", "上海") in pairs
+        assert ("上海", "北京") in pairs
+        assert ("北京", "北京") not in pairs  # 同城对不刷
+        assert len(_DEFAULT_PLAN_CITIES) == 40
     finally:
         engine.dispose()
 
@@ -219,14 +244,15 @@ class _OkSource:
         return [_option("G7")]
 
 
-def test_remote_chain_last_source_marks_fallback_as_mock():
+def test_remote_chain_last_source_marks_none_when_all_sources_fail():
+    """2026-12-07 契约：全源失败不降级 Mock，返回 [] 且标 "none"。"""
     service = RemoteTrainService(
         MockTrainService(), sources=[CtripTrainSource(), MeituanTrainSource()]
     )
     assert service.last_source is None  # 未搜索前不设
     options = asyncio.run(service.search("北京", "上海", DATE))
-    assert options  # 占位源全抛 -> mock 兜底非空
-    assert service.last_source == "mock"
+    assert options == []  # 不编假班次
+    assert service.last_source == "none"
 
 
 def test_remote_chain_last_source_marks_hitting_source():

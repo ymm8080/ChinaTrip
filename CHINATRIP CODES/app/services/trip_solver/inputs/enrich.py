@@ -83,6 +83,25 @@ def enrich(
 ) -> EnrichedSnapshot:
     from .access import total_one_way_minutes as _tw  # noqa: F401 (re-exported)
 
+    # 2026-12-05（用户令「fix cp-sat, first place」）：同址家族在模型入口
+    # 统一打锚——几何推导（inputs.same_venue），不依赖上游是否赋值。
+    # 必须在这里做：`c03_travel` 见到 same_venue 才会跳过「两站不重叠」
+    # 析取，与 C-09 嵌套窗共存；只在 `_add_same_venue_nesting` 里推导会
+    # 出现「嵌套要求重叠 + 走行要求不重叠」的自相矛盾（宴秀被弃）。
+    from .same_venue import same_venue_host_map as _sv_map_fn
+
+    _sv_map = _sv_map_fn(snapshot.candidates)
+    if _sv_map:
+        snapshot = replace(
+            snapshot,
+            candidates=tuple(
+                replace(cand, same_venue=_sv_map[cand.cid])
+                if cand.cid in _sv_map
+                else cand
+                for cand in snapshot.candidates
+            ),
+        )
+
     if flag_times is None:
         # R18（2026-11-22 用户令「不可能没有升旗时间」）：未显式给值即取
         # flag_schedule 真值。此前只有 entry 缝传（模型侧 C-01 升旗等式

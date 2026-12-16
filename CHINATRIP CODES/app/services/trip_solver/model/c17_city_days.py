@@ -116,6 +116,39 @@ def city_day_windows(
     return windows
 
 
+def _in_city_window(win, day: int) -> bool:
+    return win is not None and win[0] <= day <= win[1]
+
+
+def city_window_absent_days(days, enriched) -> dict[str, list[int]]:
+    """R96：C-17 日窗外「必不在场」的 {候选 cid: [日…]}。
+
+    与 add_c17_city_days 同一判定源：自由分配（city_days 与 origin_days
+    双缺省）恒空；锁窗时每个候选落在本城日窗外的天（无城市骨架=全灭活）。
+    build_model 在逐日析取族之前把它登记进 ``bundle.absent_days``，
+    C-03/C-07/C-27 据此不为这些槽位建析取——原式代入 presence=0 后恒真。"""
+    request = enriched.snapshot.request
+    origin_days = getattr(request, "origin_days", 0) or 0
+    if not request.city_days and origin_days < 1:
+        return {}
+    windows = city_day_windows(
+        request.cities,
+        request.days,
+        dict(request.city_days or {}),
+        origin_days=origin_days,
+    )
+    if not windows:
+        return {}
+    return {
+        cand.cid: [
+            day
+            for day in days
+            if not _in_city_window(windows.get(_norm(getattr(cand, "city", None))), day)
+        ]
+        for cand in enriched.snapshot.candidates
+    }
+
+
 def add_c17_city_days(bundle, enriched) -> None:
     """把每城候选锁进它的日窗；窗外（含出发城/闭合尾城/无城市骨架）灭活。
 
@@ -134,19 +167,11 @@ def add_c17_city_days(bundle, enriched) -> None:
         # 盘 day1=杭州/day2=上海」），不钉 day1=出发城（g10 现状已非降）。
         add_c17_day_order(bundle, enriched)
         return
-    windows = city_day_windows(
-        request.cities,
-        request.days,
-        dict(request.city_days or {}),
-        origin_days=origin_days,
-    )
-    if not windows:
-        return
-    for cand in enriched.snapshot.candidates:
-        win = windows.get(_norm(getattr(cand, "city", None)))
-        for day in bundle.days:
-            if win is None or not (win[0] <= day <= win[1]):
-                bundle.model.Add(bundle.presence[(cand.cid, day)] == 0)
+    # R96：灭活槽位与 city_window_absent_days 同源（build_model 已提前
+    # 登记进 bundle.absent_days）；候选序 × 日升序不变。
+    for cid, dead_days in city_window_absent_days(bundle.days, enriched).items():
+        for day in dead_days:
+            bundle.model.Add(bundle.presence[(cid, day)] == 0)
 
 
 def add_c17_day_order(bundle, enriched) -> None:

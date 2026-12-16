@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import types
 from datetime import time
 
+import pytest
 from fastapi.testclient import TestClient
 from test_plan_api import (
     DEVICE_HEADERS,
@@ -25,7 +27,12 @@ from test_plan_api import (
     start,
 )
 
-from app.api.plan import get_plan_sessions
+from app.api.plan import (
+    _site_card_names,
+    _site_groups_payload,
+    _site_status_gate,
+    get_plan_sessions,
+)
 from app.services.agent.plan import PlanningAgent, PlanSession
 from app.services.itinerary import DayPlan, ItineraryPlan, VisitItem
 from app.services.trip_items import TripItemService
@@ -33,6 +40,19 @@ from app.services.trip_orchestrator.rounds import _plan_site_names_by_city
 from tests.test_wish_bind import CountingLLM, PandaStore
 
 _SITES = ["外滩", "豫园", "故宫博物院", "天坛"]
+
+
+@pytest.fixture(autouse=True)
+def _post_generation_round_only(monkeypatch):
+    """本模块专测「生成后确认轮」：关掉 API 层的生成前候选卡 fast path。
+
+    2026-12-05 /plan/start 加了预确认秒级出卡（test_plan_api.py 覆盖）；
+    这里继续验证首版行程已排好之后再开清单的旧轮次语义，避免两种轮次
+    在同一批用例里互相顶卡。
+    """
+    monkeypatch.setattr(
+        PlanningAgent, "open_site_list_preconfirm", lambda self, session: False
+    )
 
 
 class _PoolStore:
@@ -996,8 +1016,8 @@ def test_card_reads_wishlist_rows_of_trip_cities(monkeypatch):
 
 
 def test_wish_row_already_on_plan_is_not_double_listed(monkeypatch):
-    """心愿行已排进行程：只出现在「已排」面（若它被吸收成必去则进 wants 面），
-    心愿面为空——不重复计数。"""
+    """心愿行已排进行程并被吸收成必去：按 2026-12-04 二令只出现在「❤️ 心愿单」
+    面（不再冒充对话框点名的 wants）——不重复计数，也不占用顶排。"""
     svc = TripItemService()
     svc.create("外滩", source="chat", city="上海", owner_device_id="device-1")
     client, _made, _agent = _seam_client(monkeypatch, trip_items=svc)
@@ -1005,9 +1025,14 @@ def test_wish_row_already_on_plan_is_not_double_listed(monkeypatch):
         client, {"cities": ["上海", "北京"], "days": 2, "confirm_sites": True}
     ).json()
     groups = {g["city"]: g for g in body["site_groups"]}
-    assert groups["上海"]["wishes"] == []
-    on_card = [*groups["上海"]["wants"], *groups["上海"]["sites"]]
-    assert "外滩" in on_card
+    assert groups["上海"]["wishes"] == ["外滩"]
+    assert "外滩" not in groups["上海"]["wants"]
+    assert "外滩" not in groups["上海"]["sites"]
+    on_card = [
+        *groups["上海"]["wants"],
+        *groups["上海"]["wishes"],
+        *groups["上海"]["sites"],
+    ]
     assert on_card.count("外滩") == 1
 
 
@@ -1090,7 +1115,7 @@ def test_manual_extras_outrank_scheduled_and_displace_them(monkeypatch):
     assert calls == [extras]
     assert "安排容量不够" in out["reply"]
     assert "上海 本次可排 4 个" in out["reply"]
-    assert "按优先级保留（手填/对话输入 > 心愿单 > 已排 > 备选）" in out["reply"]
+    assert "按优先级保留（手填·对话框点名 > 心愿单 > 已排 > 备选）" in out["reply"]
     assert "已排景点让位——豫园" in out["reply"]
     assert "这次多勾的" not in out["reply"]
     names = _visit_names(out["plan"])
@@ -1134,6 +1159,79 @@ def test_dialog_named_must_outranks_wishlist_and_scheduled(monkeypatch):
     assert "已排景点让位——豫园" in out["reply"]
     names = _visit_names(out["plan"])
     assert "外滩" in names and "豫园" not in names
+
+
+def test_absorbed_wish_moves_from_named_row_to_wish_row(monkeypatch):
+    """2026-12-04 二令「对话框和点名卡手填 > 心愿单」：心愿行开局被
+    _absorb_wishlist 并进 must_visits，卡面不能把它当对话框点名排顶排，
+    要挪到 ❤️ 心愿单行。"""
+    from app.api.plan import _site_groups_payload
+
+    client, body, _agent = _open_round(monkeypatch)
+    s = _session_of(client, body["session_id"])
+    s.absorbed_wish_names = ["外滩"]
+    s.must_visits = list(dict.fromkeys([*s.must_visits, "外滩"]))
+    groups = {g["city"]: g for g in _site_groups_payload(s)}
+    assert "外滩" not in groups["上海"]["wants"]
+    assert "外滩" in groups["上海"]["wishes"]
+    assert "外滩" not in groups["上海"]["sites"]
+
+
+def test_absorbed_wish_is_below_dialog_and_handfill_above_scheduled(monkeypatch):
+    """扣减档位：对话框点名 + 卡手填 > 心愿单（含吸收） > 已排 > 备选。
+    上海 cap 4：手填 2 + 对话点名 1 + 吸收心愿 1 + 普通已排 1 → 普通已排
+    让位，心愿保住；再把手填加到 3 个，心愿也没位子，回执要单列「心愿单
+    没排上」，不混进「已排景点让位」。"""
+    client, body, agent = _open_round(monkeypatch)
+    store = client.app.dependency_overrides[get_plan_sessions]()
+    s = store.get(body["session_id"], device_id=DEVICE_HEADERS["X-Device-ID"])
+    s.absorbed_wish_names = ["豫园"]
+    s.must_visits = ["外滩", "豫园"]  # 外滩=对话框点名，豫园=心愿吸收
+    s.pending_sites = list(dict.fromkeys([*s.pending_sites, "南京路步行街"]))
+    s.site_cities["南京路步行街"] = "上海"
+    s.site_kinds.setdefault("南京路步行街", "sight")
+    store.save(s)
+
+    calls: list = []
+
+    async def _fake_add(session, names, **kw):
+        calls.append(list(names))
+        session.state = "ready"
+        return session, None, ""
+
+    monkeypatch.setattr(agent, "_add_must_visits", _fake_add)
+    extras = ["M50创意园", "武康路"]
+    r = client.post(
+        f"/api/v1/plan/{body['session_id']}/sites/confirm",
+        json={"mandatory": [*s.pending_sites, *extras], "extra": {"上海": extras}},
+        headers=DEVICE_HEADERS,
+    )
+    assert r.status_code == 200, r.text
+    out = r.json()
+    names = _visit_names(out["plan"])
+    assert "豫园" in names and "南京路步行街" not in names
+    assert "已排景点让位——南京路步行街" in out["reply"]
+    assert "心愿单没排上" not in out["reply"]
+
+    # 第二局：手填 3 个 + 对话点名 1 = 4 满额，吸收心愿与普通已排都得让位
+    client2, body2, agent2 = _open_round(monkeypatch)
+    store2 = client2.app.dependency_overrides[get_plan_sessions]()
+    s2 = store2.get(body2["session_id"], device_id=DEVICE_HEADERS["X-Device-ID"])
+    s2.absorbed_wish_names = ["豫园"]
+    s2.must_visits = ["外滩", "豫园"]
+    store2.save(s2)
+    monkeypatch.setattr(agent2, "_add_must_visits", _fake_add)
+    extras2 = ["M50创意园", "武康路", "思南公馆"]
+    r2 = client2.post(
+        f"/api/v1/plan/{body2['session_id']}/sites/confirm",
+        json={"mandatory": [*s2.pending_sites, *extras2], "extra": {"上海": extras2}},
+        headers=DEVICE_HEADERS,
+    )
+    assert r2.status_code == 200, r2.text
+    out2 = r2.json()
+    assert "豫园" not in _visit_names(out2["plan"])
+    assert "心愿单没排上——豫园" in out2["reply"]
+    assert "已排景点让位" not in out2["reply"]
 
 
 def test_over_capacity_backups_are_deducted_before_scheduled(monkeypatch):
@@ -1188,3 +1286,173 @@ def test_capacity_counts_only_city_days():
     assert agent._site_capacity_by_city(s) == {"上海": 8}
     s.plan = _plan(["上海", "北京"])
     assert agent._site_capacity_by_city(s) == {"上海": 4, "北京": 4}
+
+
+# --- 站点卡 status 闸（2026-12-05 用户令「we should hv status gate」）--------
+
+
+class _StatusStore:
+    def __init__(self, nonactive=None, active=()):
+        self.nonactive = nonactive or {}
+        self.active = set(active)
+
+    def nonactive_names(self, city):
+        return set(self.nonactive.get(city, ()))
+
+    def candidate_by_name(self, city, name):
+        return {"name": name} if (city, name) in self.active else None
+
+
+def _gate_session(pending, *, cities=("北京",), site_cities=None):
+    return types.SimpleNamespace(
+        pending_sites=list(pending),
+        site_cities=dict(site_cities or {}),
+        cities=list(cities),
+        pending_site_wishes={},
+        pending_site_alts={},
+        must_visits=[],
+        created_sites=[],
+        absorbed_wish_names=[],
+        plan=None,
+    )
+
+
+def test_site_status_gate_drops_inactive_keeps_active_and_custom(monkeypatch):
+    store = _StatusStore(
+        nonactive={"北京": ["北京世园公园", "《12·12》西安事变实景影画"]},
+        active=(),
+    )
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", lambda: store)
+    s = _gate_session(
+        ["北京世园公园", "天坛公园", "我的自建点"],
+        site_cities={
+            "北京世园公园": "北京",
+            "天坛公园": "北京",
+            "我的自建点": "北京",
+        },
+    )
+    assert _site_status_gate(s, s.pending_sites) == ["天坛公园", "我的自建点"]
+
+
+def test_site_status_gate_alias_and_active_sibling(monkeypatch):
+    """别名按精确归一判下线； inactive 的长名不能靠包含关系吞掉 active 短名。"""
+    store = _StatusStore(
+        nonactive={
+            "西安": ["12·12西安事变"],  # 库内别名的归一形
+            "上海": ["北外滩国客中心沙滩嘉年华"],
+        },
+        active={("北京", "王府井"), ("上海", "北外滩国客中心")},
+    )
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", lambda: store)
+    s = _gate_session(
+        ["12.12西安事变", "北外滩国客中心", "王府井"],
+        cities=("西安", "上海", "北京"),
+        site_cities={
+            "12.12西安事变": "西安",
+            "北外滩国客中心": "上海",
+            "王府井": "北京",
+        },
+    )
+    assert _site_status_gate(s, s.pending_sites) == ["北外滩国客中心", "王府井"]
+
+
+def test_site_status_gate_active_row_wins_over_retired_twin(monkeypatch):
+    """同城同名一退一活时保留（多源行复活不误杀）。"""
+    store = _StatusStore(
+        nonactive={"北京": ["北京世园公园"]},
+        active={("北京", "北京世园公园")},
+    )
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", lambda: store)
+    s = _gate_session(["北京世园公园"], site_cities={"北京世园公园": "北京"})
+    assert _site_status_gate(s, s.pending_sites) == ["北京世园公园"]
+
+
+def test_site_status_gate_drops_province_city_tombstone(monkeypatch):
+    """下线行的 city 是省级（陕西），请求城是西安——``nonactive_names(西安)``
+    新口径（全库下线 − 本城 active 孪生）已覆盖它，卡闸据此剔除
+    大明宫遗址博物馆（2026-12-07 用户实报）。"""
+    store = _StatusStore(nonactive={"西安": ["大明宫遗址博物馆"]})
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", lambda: store)
+    s = _gate_session(
+        ["大明宫遗址博物馆", "秦始皇兵马俑博物馆"],
+        site_cities={
+            "大明宫遗址博物馆": "西安",
+            "秦始皇兵马俑博物馆": "西安",
+        },
+    )
+    assert _site_status_gate(s, s.pending_sites) == ["秦始皇兵马俑博物馆"]
+
+
+def test_site_status_gate_multi_city_unmapped_name_kept(monkeypatch):
+    store = _StatusStore({"北京": ["世园公园"]})
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", lambda: store)
+    s = _gate_session(["世园公园"], cities=("北京", "上海"))
+    assert _site_status_gate(s, s.pending_sites) == ["世园公园"]
+
+
+def test_site_card_surfaces_share_status_gate(monkeypatch):
+    """sites / site_cities / 心愿 / 备选 / 分组载荷四面同一道闸。"""
+    store = _StatusStore(nonactive={"北京": ["北京世园公园"], "上海": ["上海某下线馆"]})
+    monkeypatch.setattr("app.api.plan.get_poi_detail_store", lambda: store)
+    s = _gate_session(
+        ["北京世园公园", "天坛公园"],
+        cities=("北京", "上海"),
+        site_cities={
+            "北京世园公园": "北京",
+            "天坛公园": "北京",
+            "上海某下线馆": "上海",
+        },
+    )
+    s.pending_site_wishes = {"北京": ["北京世园公园", "景山公园"]}
+    s.pending_site_alts = {"上海": ["上海某下线馆", "外滩"]}
+    assert _site_card_names(s) == ["天坛公园", "景山公园", "外滩"]
+    groups = _site_groups_payload(s)
+    assert [g["city"] for g in groups] == ["北京"]
+    assert groups[0]["sites"] == ["天坛公园"]
+    assert groups[0]["wishes"] == ["景山公园"]
+    assert groups[0]["alts"] == []
+
+
+def test_name_is_offline_multi_city_unmapped_uses_global_nonactive(monkeypatch):
+    """多城会话里没标城的点：不再直接保留——用全库下线名集复查。
+    朱家角大清邮局置 inactive 后，无 site_cities 归属也不得进提案卡。"""
+    from app.api.plan import _name_is_offline
+
+    class _GlobalStore:
+        def __init__(self, nonactive):
+            self._nonactive = nonactive
+
+        def nonactive_names(self, city):
+            # city 空串=全库；有城市时返回该城子集（这里返回空）
+            return self._nonactive if not city else set()
+
+        def candidate_by_name(self, city, name):
+            return None
+
+    store = _GlobalStore({"朱家角大清邮局"})
+    assert _name_is_offline(store, "", "朱家角大清邮局") is True
+    assert _name_is_offline(store, "", "豫园") is False
+
+    # store 出错时不误杀
+    class _Boom:
+        def nonactive_names(self, city):
+            raise RuntimeError("db down")
+
+        def candidate_by_name(self, city, name):
+            return None
+
+    assert _name_is_offline(_Boom(), "上海", "朱家角大清邮局") is False
+
+
+def test_name_is_offline_active_twin_wins():
+    """同名 active 孪生（多源行复活）不判下线。"""
+    from app.api.plan import _name_is_offline
+
+    class _Twin:
+        def nonactive_names(self, city):
+            return {"朱家角大清邮局"}
+
+        def candidate_by_name(self, city, name):
+            return {"name": name}
+
+    assert _name_is_offline(_Twin(), "上海", "朱家角大清邮局") is False

@@ -20,7 +20,7 @@ from app.api.plan import _measured_leg_snapshot, _restore_measured_legs
 from app.services.agent.plan import PlanningAgent
 from app.services.amap_client import AmapClient
 from app.services.baidu_client import BaiduClient
-from app.services.itinerary.fares import TAXI_DETOUR_FACTOR, estimate_taxi_fare
+from app.services.itinerary.fares import estimate_taxi_fare
 from app.services.itinerary.legs import annotate_legs
 from app.services.itinerary.models import DayPlan, GeoPoint, ItineraryPlan, VisitItem
 from app.services.itinerary.rules import TAXI_HAIL_MINUTES, taxi_leg_min
@@ -127,19 +127,17 @@ def _agent(stub):
 
 
 def test_bug_reproduction_estimate_shape():
-    """病根复现：annotate 给城心→迪士尼 20.18km 直线估算（37 分 / ¥57）。"""
+    """病根复现（2026-12-04 用户令改判）：酒店未验证时晨卡腿不再按城心锚
+    报 20.18km/37 分假精度——改挂「最多约 1 小时」上限腿；回城明细口径不变。
+    """
     plan = _plan()
     annotate_legs(plan)
     a = plan.days[0].items[0]
     assert a.next_leg_mode == "taxi"
-    assert a.distance_to_next_km == pytest.approx(20.18, abs=0.02)
-    assert a.next_leg_minutes == taxi_leg_min(a.distance_to_next_km)
-    # R84：estimate 腿按计价里程（直线×1.2=24.2km）；远途档生效 → 79
-    assert (
-        a.next_leg_cost_cny
-        == estimate_taxi_fare("上海", 20.18 * TAXI_DETOUR_FACTOR)
-        == 79
-    )
+    assert a.next_leg_hotel_missing is True
+    assert a.distance_to_next_km is None  # 公里数宁缺毋假
+    assert a.next_leg_minutes == 60
+    assert a.next_leg_cost_cny is None
     assert a.leg_source == "estimate"
     b = plan.days[0].items[1]
     assert b.next_leg_detail["direction"] == "return"
@@ -148,19 +146,23 @@ def test_bug_reproduction_estimate_shape():
 
 
 def test_taxi_pair_measured_by_driving_route():
-    """打车腿改走驾车端点：距离/分钟/费用一体实测，不再烧步行调用。"""
+    """打车腿改走驾车端点：距离/分钟/费用一体实测，不再烧步行调用。
+
+    2026-12-04 用户令：酒店缺失上限腿（晨卡）不实测——起点是未知酒店，
+    测出来的只是城心假起点；回城明细照旧实测。
+    """
     plan = _plan()
     annotate_legs(plan)
     stub = DriveStub()
     asyncio.run(_agent(stub)._enrich_legs(plan))
-    # 前向对 + 回城明细各一次驾车实测；步行端点零调用
-    assert len(stub.drive_calls) == 2
+    # 只有回城明细一次驾车实测；晨卡上限腿跳过；步行端点零调用
+    assert len(stub.drive_calls) == 1
     assert not stub.walk_calls
     a = plan.days[0].items[0]
-    assert a.distance_to_next_km == pytest.approx(29.56, abs=0.01)
-    assert a.next_leg_minutes == round(2400 / 60) + TAXI_HAIL_MINUTES
-    assert a.next_leg_cost_cny == estimate_taxi_fare("上海", 29.56)
-    assert a.leg_source == "stubvendor"
+    assert a.next_leg_hotel_missing is True
+    assert a.distance_to_next_km is None
+    assert a.next_leg_minutes == 60
+    assert a.leg_source == "estimate"
 
 
 def test_taxi_return_detail_measured():
@@ -191,37 +193,61 @@ def test_taxi_return_detail_measured():
 
 
 def test_replay_restores_measured_taxi_fields():
-    """annotate 重排把字段重置回直线估算后，缓存零网络回放打车实测。"""
+    """annotate 重排把字段重置回直线估算后，缓存零网络回放打车实测。
+
+    2026-12-04 用户令：晨卡上限腿不参与实测/回灌（假起点）；回城明细照旧。
+    """
     plan = _plan()
     annotate_legs(plan)
     stub = DriveStub()
     agent = _agent(stub)
     asyncio.run(agent._enrich_legs(plan))
-    annotate_legs(plan)  # 重排：字段回到直线估算
+    annotate_legs(plan)  # 重排：字段回到估算口径
     a = plan.days[0].items[0]
-    assert a.next_leg_minutes == taxi_leg_min(a.distance_to_next_km)
+    assert a.next_leg_hotel_missing is True
+    assert a.next_leg_minutes == 60  # 上限腿保持口径，不回灌实测
     agent._replay_measured_legs(plan)
-    assert a.next_leg_minutes == round(2400 / 60) + TAXI_HAIL_MINUTES
-    assert a.next_leg_cost_cny == estimate_taxi_fare("上海", 29.56)
+    assert a.next_leg_minutes == 60
+    assert a.next_leg_hotel_missing is True
     b = plan.days[0].items[1]
     assert b.next_leg_detail["taxi_minutes"] == round(2400 / 60) + TAXI_HAIL_MINUTES
     assert b.next_leg_minutes == b.next_leg_detail["taxi_minutes"]
-    # 驾车实测里程进了步行缓存（打车矩阵取距离口径）
+    # 驾车实测里程进了步行缓存（回城明细同批写入，打车矩阵取距离口径）
     assert agent._leg_cache[("121.660300,31.144000", "121.473700,31.230400")][
         0
     ] == pytest.approx(29.56, abs=0.01)
 
 
 def test_taxi_pair_falls_back_to_walking_stub():
-    """无 driving_route 的老桩：打车腿回落步行端点（既有行为兼容）。"""
-    plan = _plan()
+    """无 driving_route 的老桩：打车腿回落步行端点（既有行为兼容）。
+
+    2026-12-04 用户令：晨卡上限腿不实测（假起点）——无 driving_route 的
+    老桩也不再拿步行端点去测它；本用例改用「非酒店缺失」的打车对验证回落。
+    """
+    va = VisitItem(
+        item_id="vA",
+        name="人民广场",
+        category="sight",
+        city="上海",
+        day=1,
+        duration_minutes=120,
+        location=GeoPoint(lon=121.4737, lat=31.2304),
+        start_time=time(9, 0),
+        end_time=time(11, 0),
+    )
+    plan = ItineraryPlan(
+        itinerary_id="x",
+        cities=["上海"],
+        days=[DayPlan(day=1, base_city="上海", items=[va, _disney(), _night()])],
+        assumptions=[],
+    )
     annotate_legs(plan)
     stub = WalkOnlyStub()
     asyncio.run(_agent(stub)._enrich_legs(plan))
     assert stub.walk_calls
     a = plan.days[0].items[0]
-    assert a.distance_to_next_km == pytest.approx(29.56, abs=0.01)
     assert a.leg_source == "walkstub"
+    assert a.distance_to_next_km == pytest.approx(29.56, abs=0.01)
     # 步行端点只测距离——分钟仍是直线估算口径（存量矛盾行的成因，正是
     # driving_route 存在的意义；老桩兼容 = 不回退既有行为）
     assert a.next_leg_minutes == taxi_leg_min(20.18)
@@ -325,8 +351,28 @@ def test_baidu_driving_route_swaps_and_parses():
 
 
 def test_measured_leg_snapshot_restore_roundtrip():
-    """audit 门全量重算不得打回实测：坐标对没变=原值回灌。"""
-    plan = _plan()
+    """audit 门全量重算不得打回实测：坐标对没变=原值回灌。
+
+    2026-12-04 用户令：酒店缺失上限腿不参与快照/回灌——改用非酒店打车对
+    （人民广场 → 迪士尼）验证同一条 roundtrip 语义。
+    """
+    va = VisitItem(
+        item_id="vA",
+        name="人民广场",
+        category="sight",
+        city="上海",
+        day=1,
+        duration_minutes=120,
+        location=GeoPoint(lon=121.4737, lat=31.2304),
+        start_time=time(9, 0),
+        end_time=time(11, 0),
+    )
+    plan = ItineraryPlan(
+        itinerary_id="x",
+        cities=["上海"],
+        days=[DayPlan(day=1, base_city="上海", items=[va, _disney(), _night()])],
+        assumptions=[],
+    )
     annotate_legs(plan)
     a = plan.days[0].items[0]
     # 手工置为「实测」形状（模拟 enrich 的驾车回写）
@@ -345,6 +391,20 @@ def test_measured_leg_snapshot_restore_roundtrip():
     assert a.distance_to_next_km == pytest.approx(34.48, abs=0.01)
     assert a.next_leg_minutes == 65
     assert a.next_leg_cost_cny == 93
+
+
+def test_measured_restore_skips_hotel_missing_cap_leg():
+    """酒店缺失上限腿不得被实测快照回灌顶掉（2026-12-04 用户令）。"""
+    plan = _plan()
+    annotate_legs(plan)
+    a = plan.days[0].items[0]
+    assert a.next_leg_hotel_missing is True
+    snap = _measured_leg_snapshot(plan) or {}
+    annotate_legs(plan)
+    _restore_measured_legs(plan, snap)
+    assert a.next_leg_hotel_missing is True
+    assert a.next_leg_minutes == 60
+    assert a.distance_to_next_km is None
 
 
 def test_measured_restore_skips_changed_topology():

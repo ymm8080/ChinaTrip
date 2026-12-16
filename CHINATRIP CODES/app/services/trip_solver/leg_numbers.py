@@ -18,10 +18,30 @@ train_no/flight_no 恒空）；用户可经 `/plan/{sid}/transfers/{id}/number`
 
 from __future__ import annotations
 
+import asyncio
 import datetime as _dt
 import logging
+import os
 import re
+from time import monotonic
 from typing import Any, Optional
+
+#: 生成期城际班次回填的墙钟预算（2026-12-05 用户令「生成超 2 分钟」）。
+#: 逐腿查时刻表（12306 冷缓存 5s+/源、多源链）串行会把生成尾段拖长；
+#: 预算内能填几条填几条，其余保留占位卡并披露，稍后刷新自动补齐。
+LEG_NUMBERS_BUDGET_SECONDS = 8.0
+
+
+def leg_numbers_budget_seconds() -> float:
+    """回填预算（秒）：环境变量优先，非法值回落默认值。"""
+    raw = os.environ.get("PLAN_LEG_NUMBERS_BUDGET_SECONDS")
+    if raw is None or str(raw).strip() == "":
+        return LEG_NUMBERS_BUDGET_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return LEG_NUMBERS_BUDGET_SECONDS
+
 
 logger = logging.getLogger(__name__)
 
@@ -85,11 +105,16 @@ async def fill_structural_leg_numbers(
     trains=None,
     flights=None,
     assumptions=None,
+    deadline: Optional[float] = None,
 ) -> list[str]:
     """回填引擎结构腿的真实班次；返回用户可见披露列表（空=无变更）。
 
     纯 IO + 确定性回填，LLM 零参与；任一腿查询失败只跳过该腿（保留
     占位卡，不编造号码），其余腿照常回填。
+
+    2026-12-05（用户令「生成超 2 分钟」）：串行逐腿查时刻表在 12306
+    超时/冷缓存下会把生成尾段拖到几十秒。显式 ``deadline`` 时逐腿受
+    墙钟约束——到点即停，剩余结构卡保留占位并披露，绝不静默。
     """
     from app.services.agent.plan import (
         _fallback_sequence_times,
@@ -118,9 +143,20 @@ async def fill_structural_leg_numbers(
     if not structural:
         return []
 
+    async def _bounded(awaitable):
+        """预算内等待一次查询；到点取消并抛 TimeoutError。"""
+        if deadline is None:
+            return await awaitable
+        rem = max(0.0, deadline - monotonic())
+        return await asyncio.wait_for(awaitable, timeout=rem)
+
     changed: list[str] = []
     decided: set[tuple] = set()
-    for dp, item in structural:
+    skipped = 0
+    for leg_index, (dp, item) in enumerate(structural):
+        if deadline is not None and monotonic() >= deadline:
+            skipped = len(structural) - leg_index
+            break
         iso = _leg_date_iso(start_date, dp.day)
         if not iso:
             continue
@@ -144,12 +180,14 @@ async def fill_structural_leg_numbers(
                         if leg_start < _dt.time(12, 0)
                         else (_dt.time(12, 0), _dt.time(21, 0))
                     )
-                opt = await pick_best_train(
-                    trains,
-                    item.from_city,
-                    item.to_city,
-                    iso,
-                    preferred_window=window,
+                opt = await _bounded(
+                    pick_best_train(
+                        trains,
+                        item.from_city,
+                        item.to_city,
+                        iso,
+                        preferred_window=window,
+                    )
                 )
                 if opt is None:
                     decided.add(key)  # 窗内确实无班：占位卡即结论
@@ -162,25 +200,29 @@ async def fill_structural_leg_numbers(
                     item.duration_minutes = opt.duration_minutes
             elif item.mode == "flight" and flights is not None:
                 if leg_start is None:
-                    opt = await pick_best_flight(
-                        flights, item.from_city, item.to_city, iso
+                    opt = await _bounded(
+                        pick_best_flight(flights, item.from_city, item.to_city, iso)
                     )
                 elif leg_start < _dt.time(12, 0):
-                    opt = await pick_best_flight(
-                        flights,
-                        item.from_city,
-                        item.to_city,
-                        iso,
-                        preferred_window=(_dt.time(8, 0), _dt.time(12, 0)),
+                    opt = await _bounded(
+                        pick_best_flight(
+                            flights,
+                            item.from_city,
+                            item.to_city,
+                            iso,
+                            preferred_window=(_dt.time(8, 0), _dt.time(12, 0)),
+                        )
                     )
                 else:
                     # 傍晚窗（与读闸 _heal_intercity_evening_stubs 同口径）
-                    opt = await pick_best_flight(
-                        flights,
-                        item.from_city,
-                        item.to_city,
-                        iso,
-                        preferred_window=(_dt.time(12, 0), _dt.time(21, 0)),
+                    opt = await _bounded(
+                        pick_best_flight(
+                            flights,
+                            item.from_city,
+                            item.to_city,
+                            iso,
+                            preferred_window=(_dt.time(12, 0), _dt.time(21, 0)),
+                        )
                     )
                 if opt is None:
                     decided.add(key)  # 窗内确实无班：占位卡即结论
@@ -205,6 +247,10 @@ async def fill_structural_leg_numbers(
                 f"第{dp.day}天 {item.from_city}→{item.to_city} "
                 f"自动选定{item.mode} {no}（按当日时刻表）"
             )
+        except asyncio.TimeoutError:
+            # 预算到点：本腿与其后所有腿保留占位卡，披露后稍后刷新补齐。
+            skipped = len(structural) - leg_index
+            break
         except Exception:
             logger.warning(
                 "leg_numbers: %s→%s day %d lookup failed; keeping structural card",
@@ -223,8 +269,19 @@ async def fill_structural_leg_numbers(
     if _dropped:
         logger.info("leg_numbers: dropped %d superseded auto note(s)", _dropped)
 
+    skipped_notes: list[str] = []
+    if skipped:
+        logger.warning(
+            "leg_numbers: budget hit, %d structural leg(s) left as placeholder",
+            skipped,
+        )
+        skipped_notes.append(
+            f"本次为控制等待时长，{skipped} 条城际班次未回填"
+            "（保留占位卡，稍后刷新自动补齐）"
+        )
+
     if not changed:
-        return []
+        return skipped_notes
 
     # legacy `_apply_transfer_schedule` 同款尾（不查库、不 LLM）——
     # 时刻变化后清时重排受影响天、保 pinned、重标腿。必去卡按铁律
@@ -247,7 +304,7 @@ async def fill_structural_leg_numbers(
     if gap_notes:
         plan.assumptions = list(getattr(plan, "assumptions", []) or []) + gap_notes
     annotate_legs(plan)
-    return changed + list(notes or [])
+    return changed + list(notes or []) + skipped_notes
 
 
 async def enrich_measured_legs_if_enabled(agent, plan) -> None:

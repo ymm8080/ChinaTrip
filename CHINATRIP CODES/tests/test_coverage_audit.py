@@ -236,3 +236,40 @@ def test_demote_pinned_non_must_card_stays_placed():
     assert notes == []
     assert [i.name for i in plan.days[0].items] == ["朱家角古镇"]
     assert plan.unplaced == []
+
+
+def test_demote_must_sweeps_its_access_render_cards():
+    """降级必去灰卡时级联删掉 access-out-<id> 等派生渲染卡，并清掉既有孤儿卡。
+
+    it-ecb072686a07 Day3 空壳：慕田峪灰卡降级后 access-out-v7 仍留在盘面。
+    """
+    visit = VisitItem(
+        item_id="v7",
+        name="慕田峪长城",
+        city="北京",
+        day=1,
+        must=True,
+        start_time=None,
+    )
+    out_card = VisitItem(
+        item_id="access-out-v7",
+        name="去慕田峪长城班车",
+        category="transfer",
+        city="北京",
+        day=1,
+        synthetic=True,
+    )
+    orphan = VisitItem(
+        item_id="access-out-v9",
+        name="去已删站点班车",
+        category="transfer",
+        city="北京",
+        day=1,
+        synthetic=True,
+    )
+    plan = _plan(visit, out_card, orphan)
+    notes = demote_untimed_musts(plan, lang="zh")
+    assert notes and "慕田峪长城" in notes[0]
+    # 灰卡降级为 unplaced，且它的去程卡 + 既有孤儿卡都清掉
+    assert [i.item_id for i in plan.days[0].items] == []
+    assert [u.name for u in plan.unplaced] == ["慕田峪长城"]

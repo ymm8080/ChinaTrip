@@ -239,16 +239,59 @@ def test_register_claims_current_device_itineraries(tmp_path):
     create_itinerary(client, DEV_B)  # other device: not claimed
     body = register(client, headers=DEV_A)
     assert body["claimed"] == 2
-    # Logged-in listing is account-wide: 2, from any device.
-    listed = client.get("/api/v1/itineraries", headers=auth_headers(body["token"]))
+    # Logged-in listing includes the 2 account-wide trips from any device.
+    listed = client.get(
+        "/api/v1/itineraries", headers=auth_headers(body["token"], DEV_A)
+    )
     assert len(listed.json()) == 2
-    # Same token on device B sees the same two.
+    # Same token on device B also sees the anonymous trip made on device B
+    # (device + account = mine; deduped by itinerary id).
     listed_b = client.get(
         "/api/v1/itineraries", headers={**DEV_B, **bearer(body["token"])}
     )
-    assert len(listed_b.json()) == 2
+    assert len(listed_b.json()) == 3
     # Device B without a token still sees only its own (anonymous) one.
     assert len(client.get("/api/v1/itineraries", headers=DEV_B).json()) == 1
+
+
+def test_logged_in_list_includes_unclaimed_device_itineraries(tmp_path):
+    """登录态下行程页须同时列出账号名下 + 本设备名下的行程（去重）。
+
+    用户报「不是所有行程都列在行程页」：设备 A 上登录前建的行程若未被
+    claim（例如先在别的账号登录），旧逻辑 list_by_account 会把它藏掉，
+    但按 id GET/PUT 又因设备分支放行——列表与单条读取口径不一致。
+    """
+    client = make_client(tmp_path)
+    device_trip = create_itinerary(client, DEV_A)
+    # 账号在设备 B 注册，A 的行程未认领
+    token = register(client, headers=DEV_B)["token"]
+    # 换设备登录：账号名下没有行程，但设备 A 上那趟仍属「我的」
+    listed = client.get("/api/v1/itineraries", headers=auth_headers(token, DEV_A))
+    ids = [s["itinerary_id"] for s in listed.json()]
+    assert ids == [device_trip["itinerary_id"]]
+    # 无归属的第三方设备看不到
+    assert client.get("/api/v1/itineraries", headers=DEV_B).json() == []
+
+
+def test_logged_in_list_dedupes_account_and_device_rows(tmp_path):
+    client = make_client(tmp_path)
+    trip = create_itinerary(client, DEV_A)
+    token = register(client, headers=DEV_A)["token"]  # 认领设备 A 的行程
+    listed = client.get("/api/v1/itineraries", headers=auth_headers(token, DEV_A))
+    ids = [s["itinerary_id"] for s in listed.json()]
+    assert ids.count(trip["itinerary_id"]) == 1
+
+
+def test_logged_in_list_hides_other_account_trips_on_shared_device(tmp_path):
+    client = make_client(tmp_path)
+    create_itinerary(client, DEV_A)
+    register(client, headers=DEV_A)  # alice claims device A's trip
+    register(client, username="bob", password="secret6", headers=DEV_B)
+    bob = login(client, username="bob", headers=DEV_B)["token"]
+    # Bob logs in on the shared device A: alice's claimed trip is not his.
+    assert (
+        client.get("/api/v1/itineraries", headers=auth_headers(bob, DEV_A)).json() == []
+    )
 
 
 def test_login_claims_new_device_itineraries(tmp_path):

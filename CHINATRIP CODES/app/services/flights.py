@@ -15,6 +15,72 @@ from datetime import time
 
 from app.services.itinerary.models import TransferItem
 
+#: KNOWN_CITIES 里通民航的城市 → IATA 三字城市码（多机场城市用城市码：
+#: BJS/SHA/CTU…）。无民航机场的城市（苏州/绍兴/嘉兴）不入表——查航班直接
+#: []，调用方回退占位。种子库（flight_seed）与实时源（flights_variflight）
+#: 共用这一张表：两处各写一份迟早漂移。
+CITY_AIRPORTS: dict[str, str] = {
+    "北京": "BJS",
+    "上海": "SHA",
+    "广州": "CAN",
+    "深圳": "SZX",
+    "成都": "CTU",
+    "杭州": "HGH",
+    "重庆": "CKG",
+    "西安": "SIA",
+    "南京": "NKG",
+    "武汉": "WUH",
+    "厦门": "XMN",
+    "青岛": "TAO",
+    "大连": "DLC",
+    "三亚": "SYX",
+    "丽江": "LJG",
+    "桂林": "KWL",
+    "兰州": "LHW",
+    "拉萨": "LXA",
+    "昆明": "KMG",
+    "大理": "DLU",
+    "张家界": "DYG",
+    "黄山": "TXN",
+    "天津": "TSN",
+    "长沙": "CSX",
+    "郑州": "CGO",
+    "济南": "TNA",
+    "福州": "FOC",
+    "泉州": "JJN",
+    "威海": "WEH",
+    "珠海": "ZUH",
+    "哈尔滨": "HRB",
+    "沈阳": "SHE",
+    "长春": "CGQ",
+    "无锡": "WUX",
+    "洛阳": "LYA",
+    "敦煌": "DNH",
+    "舟山": "HSN",
+}
+
+
+def bare_city(city: str) -> str:
+    """「杭州市」→「杭州」：城市名归一到 CITY_AIRPORTS 的键。"""
+    return (city or "").strip().removesuffix("市")
+
+
+def parse_hhmm(value: object) -> time | None:
+    """「09:35」/「0935」→ time；解析不了返回 None（该行丢弃，不硬猜）。"""
+    s = str(value or "").strip()
+    if len(s) == 4 and s.isdigit():
+        s = f"{s[:2]}:{s[2:]}"
+    parts = s.split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        h, m = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        return None
+    return time(h, m)
+
 
 @dataclass(frozen=True)
 class FlightOption:

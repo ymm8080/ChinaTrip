@@ -89,7 +89,9 @@ def _board_day_plan():
 def test_fill_failure_returns_session_plan_without_raise(monkeypatch):
     """填充失败：原样返回会话盘引用（is 同一对象）、绝不挡出站、绝不抛错。"""
 
-    def _boom(_sn):
+    def _boom(_sn, **kwargs):
+        # 真实调用带 retime=...（R39c keep/both 判位），桩必须收，**kwargs
+        # 让未来新增可选参数也不会再把「填充失败」测试变成 TypeError。
         raise RuntimeError("heal down")
 
     monkeypatch.setattr(plan_mod, "heal_free_meal_cards", _boom)

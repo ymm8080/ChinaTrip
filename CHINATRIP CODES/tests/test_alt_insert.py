@@ -53,6 +53,12 @@ class StubAltStore:
     def get_by_name(self, city, name):
         return None
 
+    def match_text_names(self, city, text, *, limit=8):
+        return []
+
+    def recommendation_food_in_city(self, city, limit=10):
+        return []
+
 
 LINGYIN = {
     "source_poi_id": "ct_杭州_9",

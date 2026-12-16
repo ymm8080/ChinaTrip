@@ -82,7 +82,12 @@ for _old in $(ls -1dt "$BASE"/gate "$BASE"/gate.* "$BASE"/solo.* 2>/dev/null | t
 done
 GATE_BASE="$BASE/gate.$$"
 SOLO_BASE="$BASE/solo.$$"
-"$PY" -m pytest "$TESTS" -q -p no:cacheprovider --basetemp="$GATE_BASE" > "$LOG" 2>&1
+# NOTE: $TESTS MUST stay unquoted below - it holds a space-separated nodeid/path
+# list (or glob). Quoting it turns "tests/a.py tests/b.py" into ONE pseudo-path,
+# pytest exits 4, and the gate classifies exit 4 as "GATE UNAVAILABLE" -> allow
+# push. That false allow is exactly how a bad scope slipped through once.
+# shellcheck disable=SC2086
+"$PY" -m pytest $TESTS -q -p no:cacheprovider --basetemp="$GATE_BASE" > "$LOG" 2>&1
 rc=$?
 cat "$LOG"
 

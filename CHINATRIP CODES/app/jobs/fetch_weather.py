@@ -102,6 +102,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    # 2026-12-05 事故闸：旧 WSL PG 抢占 5432 时 _ping 照样通（表都在），
+    # 抓取会写进旧快照、H5 读生产库 → 天气永远停在 10-29 且任务 exit 0。
+    # 指纹不合格直接拒跑，宁可今天没新数据也不写错库。
+    from app.services.db_guard import StaleDatabaseError, assert_production_db
+
+    try:
+        assert_production_db(factory)
+    except StaleDatabaseError as exc:
+        print(json.dumps({"error": "stale database — " + str(exc)}, ensure_ascii=True))
+        return 2
+
     targets = resolve_targets(cities=args.city or [])
 
     stats: dict = {}

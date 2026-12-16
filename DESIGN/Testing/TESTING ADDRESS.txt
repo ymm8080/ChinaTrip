@@ -1,2 +1,7 @@
-H5 main: http://localhost:8000/h5/
-  - PWA/HTTPS: https://localhost:8443/h5/ (required for service-worker/PWA offline testing)
+
+
+当前正确的使用方式
+打开：https://localhost:8443/h5/（必须 https + 证书已信任）
+API：同源即 https://localhost:8443（留空字段 = 同源）
+证书：已在当前用户受信任根导入（thumbprint E2D8AEBC8EFBC86B7A94CD1ED9B87CEDDCDC2935）；注意该证书只绑 DNS 名（CN=chinatrip-h5），用 localhost 主机名访问，不要用 IP（实测 IP 会报 "not valid for '127.0.0.1'"）
+建议

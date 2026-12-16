@@ -4,8 +4,9 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Response
+from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
+from starlette.responses import Response
 
 from app import __version__
 from app.api.amap import router as amap_router
@@ -68,6 +69,19 @@ def _pg_keepalive(stop: threading.Event) -> None:
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    # 2026-12-05 事故：Docker 挂掉后 WSL 旧 PG 抢占 5432，H5 静默连到
+    # 10-29 快照——天气不显示、POI 只有 4.7k。指纹闸从「只写日志」升级为
+    # 「启动即拒绝」：连到的不是生产库就 fail-fast，宁可不服务旧快照。
+    # 测试/CI 用 DB_GUARD_DISABLE=1 逃生（conftest.py 已设）。
+    from app.db import get_session_factory
+    from app.services.db_guard import StaleDatabaseError, assert_production_db
+
+    try:
+        await asyncio.to_thread(assert_production_db, get_session_factory())
+    except StaleDatabaseError as exc:
+        logger.critical("main: 生产库指纹闸未通过，拒绝启动——%s", exc)
+        raise
+
     # 2026-10-30 事故：.env 被改成 LLM_BACKEND=mock 后重启，会话编辑轮
     # （mock chat 永远回 mock-chat:原文，无 JSON）100% 解析失败，用户端
     # 表现为「刚才模型回复没能解析」。boot 时大声示警，别再静默降级。
@@ -101,15 +115,14 @@ async def _lifespan(_app: FastAPI):
 
 
 class _RevalidatedStaticFiles(StaticFiles):
-    """H5 静态文件一律 ``Cache-Control: no-cache``（R57c，2026-11-29）。
+    """H5 静态文件一律 ``Cache-Control: no-cache``（2026-11-29）。
 
     此前响应只有 ETag/Last-Modified、没有 Cache-Control，浏览器按启发式
     新鲜度复用旧副本：发布后首开会出现「新 index.html + 旧 i18n.js」的
     中英混版，并行开发期间还命中过写盘中途的残缺快照（整段脚本不执行）。
     no-cache=每次带 If-None-Match / If-Modified-Since 协商：没变走 304
     （照样快），变了立刻拿到新文件；Service Worker 的预缓存同样受益。
-    只作用于 /h5/ 静态目录，不动 API 响应。（与并行会话主树暂存实现同形）
-    """
+    只作用于 /h5/ 静态目录，不动 API 响应。"""
 
     def file_response(
         self, full_path, stat_result, scope, status_code: int = 200
@@ -172,15 +185,16 @@ def create_app() -> FastAPI:
     app.include_router(payments_router)
     app.include_router(call_router)
     app.include_router(travelers_router)
+    # R62 出行 App 注册流水线（app-catalog + 逐 App 就绪/状态回写）：
+    # 模块与测试 011-24 已提交，但 create_app 一直没挂载，线上 404、
+    # tests/test_app_ready.py 全红 —— 2026-12-05 补齐挂载。
     app.include_router(app_ready_router)
     app.include_router(tasks_router)
     app.include_router(metrics_router)
 
     static_dir = Path(__file__).resolve().parent / "static"
     app.mount(
-        "/h5",
-        _RevalidatedStaticFiles(directory=static_dir, html=True),
-        name="h5",
+        "/h5", _RevalidatedStaticFiles(directory=static_dir, html=True), name="h5"
     )
     return app
 

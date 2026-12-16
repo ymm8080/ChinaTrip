@@ -287,6 +287,31 @@ def test_chat_style_option_phrase_creates_no_wishlist_row():
     assert not any((i.get("name") or "") == "慢慢逛" for i in rows)
 
 
+def test_chat_category_option_phrase_creates_no_wishlist_row():
+    """品类选项词（博物馆人文）从聊天道列进 wishes 也不能建行——2026-10-25
+    线上残留行就是这么来的：偏好问答题面的品类选项不是一次性具体愿望。
+    必须走「我想去…」触发编辑回合，否则单说选项词只会被当偏好更新，
+    测不到建行闸。"""
+    llm = ScriptedLLM([edit_reply("好的", [], wishes=["博物馆人文"])])
+    svc = TripItemService()
+    agent = PlanningAgent(
+        llm,
+        amap_client=DistanceAmap([dict(p) for p in _CD_POIS]),
+        poi_details=PoiDetailStore(),
+        trip_items=svc,
+        auto_restaurants=False,
+    )
+    session = run(
+        agent.start(device_id="d1", cities=["成都"], days=2, preferences="亲子")
+    )
+    session, _reply, _ = run(agent.message(session, "我想去博物馆人文"))
+    assert llm.calls == 1  # 真的走了编辑回合（建行闸必经之路）
+    assert "博物馆人文" not in (session.must_visits or [])
+    assert "博物馆人文" not in (session.wish_sources or {})
+    rows = _all_rows(svc)
+    assert not any((i.get("name") or "") == "博物馆人文" for i in rows)
+
+
 # --- 吸收层：历史误建的偏好行不再变必去 -----------------------------------
 
 
@@ -295,6 +320,7 @@ def test_absorb_skips_preference_meta_and_style_rows():
     svc.create("看熊猫", source="chat", city="成都")
     svc.create("偏好：无特别要求", source="chat", city=None)
     svc.create("慢慢逛", source="chat", city=None)
+    svc.create("博物馆人文", source="chat", city=None)  # 2026-10-25 残留案
     llm = CountingBoomLLM()
     agent = PlanningAgent(
         llm,
@@ -309,6 +335,7 @@ def test_absorb_skips_preference_meta_and_style_rows():
     assert session.state == "ready"
     assert "看熊猫" in session.must_visits
     assert "慢慢逛" not in session.must_visits
+    assert "博物馆人文" not in session.must_visits
     assert not any("无特别要求" in m for m in session.must_visits)
 
 
@@ -387,6 +414,7 @@ def test_preference_meta_and_style_detection():
     assert not _is_preference_meta("想去都江堰看水利工程")
     assert _is_preference_style_option("自然风光")
     assert _is_preference_style_option("慢慢逛")
+    assert _is_preference_style_option("博物馆人文")
     assert not _is_preference_style_option("看熊猫")
 
 

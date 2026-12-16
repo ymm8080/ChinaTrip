@@ -15,13 +15,14 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Optional
 
 from ortools.sat.python import cp_model
 
 from ..types import Solution, SolutionItem
 from .certificate import explain_infeasibility, unplaced_reasons
-from .objectives import build_objectives
+from .objectives import build_objectives, must_coverage_weights
 from .slack import SlackFlags, ladder_levels, slack_disclosures
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -31,6 +32,12 @@ if TYPE_CHECKING:  # pragma: no cover
 
 SOLVER_SEED = 7
 DEFAULT_BUDGET_SECONDS = 3.0
+#: 2026-12-13 用户令：生产不设总求解预算（原池>20 时 5.5+tier2 的 ~6.8s
+#: 墙钟帽把覆盖层饿死在 presolve 里，见 R97），先保质量——各层搜索量由
+#: dtime 定档，墙钟仅作灾难兜底。120s 与「生成 ≤2 分钟」用户令同量级；
+#: 耗时优化另开 SESSION 再做。仅作用于未显式传 tier_det/tier2_det 的
+#: 生产默认路径；显式预算（chunked 分块/编辑/升级）照旧尊重。
+SOLVE_WALL_SAFETY_S = 120.0
 # Deterministic work cap per lexicographic tier. Wall-clock slices below are
 # only a safety envelope; deterministic time decides how much search every
 # run performs, so machine load cannot change the emitted plan.
@@ -44,6 +51,51 @@ LADDER_TIER_DETERMINISTIC_BUDGET = 0.1
 #: R41 餐绑定打磨的确定性预算：非餐分日钉死后搜索面只剩「餐槽绑谁 + 时刻
 #: 微调」，incumbent 完整热启动下第一组可行解几乎立刻可得。
 MEAL_POLISH_DETERMINISTIC_BUDGET = 0.35
+
+#: R98（2026-12-13 it-ecb072686a07）：层级截断时优先序打磨的确定性预算。
+#: 分日钉死后搜索面只剩日内时刻与时长微调，incumbent 本身即可行点；
+#: 墙钟下限保证大模型 presolve 有始有终（det 帽仍是真正的闸）。
+PRIORITY_POLISH_DETERMINISTIC_BUDGET = 0.35
+PRIORITY_POLISH_WALL_FLOOR_S = 2.0
+#: 打磨目标 ``K × 逆序数 − preference`` 的词典序系数：K 须压过冻结子
+#: 空间内 preference 的全部可变幅（在场集钉死后只剩时段带/时长偏离/
+#: 餐槽带，实测量级 <2e5），取 1e6 留足余量（系数上界 ~1e11，cp-sat
+#: int64 安全）。逆序为主目标、preference 只作同逆序面内的价格化
+#: 平手破除（时长偏离罚在其中——缩时腾位要付偏离价）。
+PRIORITY_POLISH_VIOL_WEIGHT = 1_000_000
+
+#: R97（2026-12-13 it-ecb072686a07「手点必去上海中心大厦未排入」）：大池
+#: 覆盖层搜索口径。候选×天槽位 > BIG_POOL_SLOTS 即大池（与 R12-H19b 小模型
+#: 梯同阈值）。这类盘的覆盖层（必去覆盖）在默认搜索下每次 Solve 先付 3-6s
+#: presolve，再靠 LNS 从「全弃」incumbent 一步步捡回必去；Q3 预算（≈6.8s）
+#: 只够捡回一半，solve() 又把该弱解等式锁死 → 38 个必去 18 个被当「当日
+#: 容量不足」弃排，同一快照重跑 39/19/18 随负载翻覆。实测同模型：默认
+#: 搜索证优需 dtime 4.55；linearization_level=0 + optimize_with_core=True
+#: 单线程 dtime 0.76 即证最优（真排不下只有 6 个，手点的上海中心大厦/田子坊
+#: 在场）。覆盖目标=布尔 unplaced 位的加权和，正是 core 搜索的形状；LP
+#: 松弛在这类纯布尔大模型上只付成本不剪枝。只作用于大池的覆盖层——中小池
+#: 沿用既有调参口径（g01-g11 语料零漂移）。
+BIG_POOL_SLOTS = 150
+BIG_POOL_COVERAGE_DET_PER_SLOT = 0.02
+BIG_POOL_COVERAGE_DET_CAP = 5.0
+#: 覆盖层墙钟下限：让 dtime 帽成为真正的闸（墙钟只做安全网）——否则慢机器
+#: 上墙钟先到，结果又变回负载敏感。与 TOTAL_PLAN_BUDGET_S 同量级。
+BIG_POOL_COVERAGE_WALL_FLOOR_S = 30.0
+
+
+def big_pool_slots(enriched: "EnrichedSnapshot", bundle: "VarBundle") -> int:
+    """候选×天槽位数——大池判定的规模键（R97）。"""
+    return len(enriched.snapshot.candidates) * max(1, len(bundle.days))
+
+
+def big_pool_coverage_det(slots: int) -> float:
+    """大池覆盖层 dtime 帽下限：0.02/槽位，封顶 5.0。
+
+    150 槽位处恰好 3.0——与旧 R91b 多簇封顶值连续衔接，向上放宽到 5.0
+    （it-ecb072686a07 类 657 槽位盘的证优余量）。"""
+    return min(
+        BIG_POOL_COVERAGE_DET_CAP, BIG_POOL_COVERAGE_DET_PER_SLOT * max(0, slots)
+    )
 
 
 def _polish_meal_bindings(bundle, enriched, pref_tier, base_solver, floor, *, wall_s):
@@ -116,6 +168,126 @@ def _polish_meal_bindings(bundle, enriched, pref_tier, base_solver, floor, *, wa
         if (maximize and value < floor) or (not maximize and value > floor):
             return None  # 不如 incumbent：不采纳（调用方保留原解）
     return solver, solver.StatusName(status)
+
+
+def _polish_priority_order(bundle, enriched, pref_tier, incumbent_solver, *, wall_s):
+    """R98：层级截断（priority_order 层从未跑到）时的**冻结分日打磨**。
+
+    动机（2026-12-13 it-ecb072686a07 实盘）：55k 变量大行程的覆盖层
+    吃满预算后 weather_days 在 0.05s 地板 UNKNOWN、词典序循环断裂，
+    preference 之后的日内顺序层全部没跑——交付顺序是覆盖搜索随手
+    捡到的 incumbent 形状（潘家园先于天坛、永兴坊先于兵马俑）。
+
+    手法与 _polish_meal_bindings 同源、同样只用 assumptions（收工
+    ClearAssumptions + ClearHints 还原，不往模型里加约束）：
+
+    - **全分日钉死**（含餐/填充）：必去覆盖集与 incumbent 逐字不变，
+      覆盖绝不退化；unplaced 位由 presence 硬链决定，自然不变；
+    - **演出钉时刻**：在场 show 卡的 start 钉到 incumbent 场次
+      （pin 字面量 + assumption），班次不被打磨挪走；
+    - 时长在 tier 内浮动但**不缩短**（dur ≥ incumbent 时长，pin 字面
+      量 + assumption）：为腾挪顺序砍掉游览时长是用户可见的质量
+      损失；增长回典型值仍允许（preference 的偏离罚会为其定价）；
+    - 目标 = ``K × 逆序数 − preference``（K 见常量注）：截断时
+      preference 层从未跑过、incumbent 的 preference 值远非冻结子
+      空间最优——若按主梯词典序（preference 在前）打磨，自由都会
+      花在补 preference 上、逆序不动（it-ecb072686a07 实测两形态
+      皆然）。本层修复对象是顺序，故逆序为主、preference 为同值
+      面内的价格化平手破除；K > preference 可变幅 ⇒ 逆序只要改善
+      ≥1，preference 必不劣于 incumbent（incumbent 本身可行）。
+
+    采纳前复验：逆序数严格小于 incumbent、preference 不劣、逐槽在场
+    与 incumbent 一致；incumbent 逆序数已为 0 时直接跳过（零成本）。
+    任一失败/超时返回 None，调用方保留原 incumbent（行为与旧版一致）。
+    返回 (solver, status_name, 逆序数) 或 None。
+    """
+    from .priority_order import build_violation_terms, evaluate_linear
+
+    if incumbent_solver is None or wall_s <= 0.02:
+        return None
+    snapshot = enriched.snapshot
+    terms, _bound = build_violation_terms(bundle, snapshot)
+    if not terms:
+        return None
+    viol_expr = sum(terms)
+    inc_viol = evaluate_linear(incumbent_solver, viol_expr)
+    if inc_viol <= 0:
+        return None  # 已合法：零成本跳过
+    model = bundle.model
+    # 钉全分日：与 incumbent 逐槽一致 → 覆盖集不变。
+    for cid, day in bundle.cid_day_list:
+        lit = bundle.presence[(cid, day)]
+        model.AddAssumptions([lit if incumbent_solver.Value(lit) else lit.Not()])
+    # 在场演出钉场次时刻（pin 字面量 + assumption，可还原）。
+    by_cid = {c.cid: c for c in snapshot.candidates}
+    for cid, day in bundle.cid_day_list:
+        if (by_cid[cid].best_visit_time or "").lower() != "show":
+            continue
+        if not incumbent_solver.Value(bundle.presence[(cid, day)]):
+            continue
+        pin = model.NewBoolVar("prio_showpin_%s_%d" % (cid, day))
+        start_val = incumbent_solver.Value(bundle.start[(cid, day)])
+        model.Add(bundle.start[(cid, day)] == start_val).OnlyEnforceIf(pin)
+        model.AddAssumptions([pin])
+    # 时长下限 = incumbent 时长（不缩短；增长至 tier 上界允许）：
+    # pin 字面量 + assumption，同上可还原。在场候选的 dur 才有意义，
+    # 缺席者不受限（其 dur 变量不进任何交付）。
+    for cid, var in bundle.dur.items():
+        if not any(
+            incumbent_solver.Value(bundle.presence[(cid, d)]) for d in bundle.days
+        ):
+            continue
+        pin = model.NewBoolVar("prio_durpin_%s" % cid)
+        model.Add(var >= incumbent_solver.Value(var)).OnlyEnforceIf(pin)
+        model.AddAssumptions([pin])
+    # 完整热启动 = incumbent（钉死子空间内它仍然可行）。
+    model.ClearHints()
+    for cid, day in bundle.cid_day_list:
+        model.AddHint(
+            bundle.presence[(cid, day)],
+            incumbent_solver.Value(bundle.presence[(cid, day)]),
+        )
+        model.AddHint(
+            bundle.start[(cid, day)], incumbent_solver.Value(bundle.start[(cid, day)])
+        )
+    for cid, var in bundle.dur.items():
+        model.AddHint(var, incumbent_solver.Value(var))
+    for lit in bundle.meal_bound.values():
+        model.AddHint(lit, incumbent_solver.Value(lit))
+    if pref_tier is not None:
+        model.Minimize(PRIORITY_POLISH_VIOL_WEIGHT * viol_expr - pref_tier.expression)
+    else:
+        model.Minimize(viol_expr)
+    solver = cp_model.CpSolver()
+    solver.parameters.num_workers = 1
+    solver.parameters.random_seed = SOLVER_SEED
+    solver.parameters.max_time_in_seconds = wall_s
+    solver.parameters.max_deterministic_time = PRIORITY_POLISH_DETERMINISTIC_BUDGET
+    status = solver.Solve(model)
+    model.ClearAssumptions()
+    model.ClearHints()
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return None
+    pol_viol = evaluate_linear(solver, viol_expr)
+    if pol_viol >= inc_viol:
+        return None  # 没改善：不采纳
+    if pref_tier is not None and evaluate_linear(
+        solver, pref_tier.expression
+    ) < evaluate_linear(incumbent_solver, pref_tier.expression):
+        return None  # preference 退化：不采纳
+    for cid, day in bundle.cid_day_list:
+        if solver.Value(bundle.presence[(cid, day)]) != incumbent_solver.Value(
+            bundle.presence[(cid, day)]
+        ):
+            return None  # 在场集漂移（理论不可达，assumption 已钉死）
+    for cid, var in bundle.dur.items():
+        if not any(
+            incumbent_solver.Value(bundle.presence[(cid, d)]) for d in bundle.days
+        ):
+            continue  # 缺席者 dur 无交付语义
+        if solver.Value(var) < incumbent_solver.Value(var):
+            return None  # 时长缩短（理论不可达，dur-floor 已钉死）
+    return solver, solver.StatusName(status), pol_viol
 
 
 def _seed_greedy_fill_hints(bundle, enriched, prev_solver) -> None:
@@ -195,6 +367,28 @@ def _apply_hint(bundle: "VarBundle", hint: "Solution") -> None:
             model.AddHint(lit, 1)
 
 
+def _freeze_cluster_dates(
+    bundle: "VarBundle", enriched: "EnrichedSnapshot", solver
+) -> None:
+    """R91：cluster 选日结束后冻结日期。
+
+    选日层=coverage/weather_days/day_hint。这些层接受当前解后，把带
+    geo_cluster 的观光候选逐日 presence 锁死；后续 preference/travel/
+    makespan/direction 只能做日内安排与餐厅绑定，不得换日。天气已经
+    在前层生效，不会经此函数进入日内方向。"""
+    from .c09_c16 import NON_SIGHT_CATEGORIES
+
+    for cand in enriched.snapshot.candidates:
+        if not getattr(cand, "geo_cluster", None):
+            continue
+        if (cand.category or "") in NON_SIGHT_CATEGORIES:
+            continue
+        for day in bundle.days:
+            lit = bundle.presence[(cand.cid, day)]
+            bundle.model.Add(lit == solver.Value(lit))
+    bundle.cluster_dates_frozen = True
+
+
 def solve(
     bundle: "VarBundle",
     enriched: "EnrichedSnapshot",
@@ -222,6 +416,8 @@ def solve(
     objective_values: dict[str, int] = {}
     greedy_seeded = False
     fully_optimized = True  # R3b: stays True only if every tier proves OPTIMAL
+    _slots = big_pool_slots(enriched, bundle)  # R97 大池判定
+    coverage_proven = False  # R97：覆盖层证最优 → 缺席必去=约束下真排不下
 
     # R12-H19（2026-11-20 用户拍板「当第二天删去天安门、颐和园后 时间
     # 有富裕可以回插一个 MUST VISIT 小景点。所以天安门能安排的下」）：
@@ -243,27 +439,12 @@ def solve(
             s.parameters.max_deterministic_time = 0.1
             return s
 
-        _weights = {r.rid: max(1, r.importance) for r in _req}
-        for c in enriched.snapshot.candidates:
-            if c.rid and c.kind == "requested" and getattr(c, "quality", None):
-                try:
-                    _weights[c.rid] = _weights.get(c.rid, 1) * max(
-                        1, int(float(c.quality))
-                    )
-                except Exception:
-                    pass
-        _remote_rids = {
-            c.rid
-            for c in enriched.snapshot.candidates
-            if c.rid and (c.poi_id or c.cid) in enriched.access_by_poi
-        }
-        if _remote_rids:
-            _city_ws = [w for rid, w in _weights.items() if rid not in _remote_rids]
-            if _city_ws:
-                _top = max(_city_ws)
-                for rid in _remote_rids:
-                    if rid in _weights:
-                        _weights[rid] = max(_weights[rid], _top + 1)
+        # 2026-12-05：单弃候选序与覆盖层同一套清单位序权重（城内超递增）——
+        # 单弃梯先试弃最低优先级的尾部点，高优先级点永不作为单弃受害者。
+        _weights = must_coverage_weights(
+            enriched.snapshot.request,
+            enriched.snapshot.candidates,
+        )
         _locked = None
         bundle.model.AddAssumptions([v.Not() for v in _unp.values()])
         _st = _probe().Solve(bundle.model)
@@ -339,8 +520,27 @@ def solve(
             if (tier.name == "preference" and tier2_det is not None)
             else tier_det
         )
+        # R91b：多成员地理簇的 C-27 全序约束显著放大覆盖层搜索空间；
+        # 大池下 0.5 dtime 连首个可行点都找不到（UNKNOWN→回落 legacy）。
+        # 按簇数抬覆盖层 dtime（封顶 3.0），小模型/无簇盘零影响。
+        if (
+            index == 0
+            and bundle.multi_geo_clusters > 0
+            and len(enriched.snapshot.candidates) > 20
+        ):
+            _det = max(_det, min(3.0, 0.35 * bundle.multi_geo_clusters))
         if tier.name in ("day_hint", "weather_days"):
             _det = max(_det, 1.2)
+        # R97：大池覆盖层——core 搜索 + 免 LP（覆盖目标=布尔 unplaced 位加权
+        # 和），dtime/墙钟下限见常量说明；墙钟截断判据按本层实际墙帽算。
+        _cap_ref = remaining
+        if tier.name == "coverage" and _slots > BIG_POOL_SLOTS:
+            _det = max(_det, big_pool_coverage_det(_slots))
+            _wall = max(_wall, BIG_POOL_COVERAGE_WALL_FLOOR_S)
+            candidate_solver.parameters.max_time_in_seconds = _wall
+            candidate_solver.parameters.linearization_level = 0
+            candidate_solver.parameters.optimize_with_core = True
+            _cap_ref = _wall
         candidate_solver.parameters.max_deterministic_time = _det
         if tier.sense == "min":
             bundle.model.Minimize(tier.expression)
@@ -350,7 +550,7 @@ def solve(
         status = candidate_solver.StatusName(status_code)
         # 判据宽松偏向标真（多标只多付对照对，绝不漏标=绝不把负载
         # 抖动当引擎确定性回归）：WallTime 贴到帽（±0.1s）即视为墙截断
-        if candidate_solver.WallTime() >= remaining - 0.1:
+        if candidate_solver.WallTime() >= _cap_ref - 0.1:
             wall_capped = True
         if coverage_assumptions:
             bundle.model.ClearAssumptions()
@@ -402,6 +602,8 @@ def solve(
         best = int(round(candidate_solver.ObjectiveValue()))
         objective_values[tier.name] = best
         fully_optimized = fully_optimized and status == "OPTIMAL"
+        if tier.name == "coverage" and status == "OPTIMAL":
+            coverage_proven = True
         if index == 0 and status == "OPTIMAL" and not greedy_seeded:
             # R4/R8-S4 贪心 fill incumbent 种子：tier① 证毕即种——
             # 原挂在 index==1 的 Solve 之后=死代码，tier② 大池在
@@ -414,6 +616,41 @@ def solve(
             # FEASIBLE 也等式锁（与 OPTIMAL 同式）：锁死已找到的值，
             # 后续层在同值空间优化——与既有词典序行为一致，形状不漂移
             bundle.model.Add(tier.expression == best)
+        if (
+            index < len(tiers) - 1
+            and tiers[index + 1].name == "preference"
+            and not getattr(bundle, "cluster_dates_frozen", False)
+        ):
+            # R91：日期层（coverage/weather/day_hint）已收口；cluster 日期冻结。
+            _freeze_cluster_dates(bundle, enriched, solver)
+
+    # R98：priority_order 层没跑到（截断断裂）时，冻结分日打磨日内顺序
+    # ——只在该层缺席时触发；层跑到过则其词典序结果原样保留。打磨以
+    # incumbent 为可行点热启动，在场集/覆盖不变，只消除硬约束允许
+    # 消除的逆序（晨间单点槽归最高优先级、开放街区殿后）。
+    if solver is not None and "priority_order" not in objective_values:
+        _pref_tier = next((t for t in tiers if t.name == "preference"), None)
+        _left = (
+            max(0.0, budget_s - (time.perf_counter() - started))
+            if budget_s > 0
+            else 0.0
+        )
+        _polished = _polish_priority_order(
+            bundle,
+            enriched,
+            _pref_tier,
+            solver,
+            wall_s=max(_left, PRIORITY_POLISH_WALL_FLOOR_S),
+        )
+        if _polished is not None:
+            _p_solver, _ps, _p_viol = _polished
+            if _p_solver.WallTime() >= max(_left, PRIORITY_POLISH_WALL_FLOOR_S) - 0.1:
+                wall_capped = True
+            solver = _p_solver
+            objective_values["priority_order"] = int(_p_viol)
+            # 打磨只在冻结分日子空间里证优/达优，不能冒称整层最优
+            # （与 R41 餐打磨同口径）。
+            fully_optimized = False
 
     wall_ms = int((time.perf_counter() - started) * 1000)
     if solver is None:
@@ -481,6 +718,7 @@ def solve(
         n_cons=len(proto.constraints),
         wall_capped=wall_capped,
         c06_yielded_to_day_plan=c06_yielded,
+        coverage_proven=coverage_proven,
     )
     # F-62 收敛口径=引擎实际预算（Q3 披露放宽后携带真实预算）
     sol.budget_used_ms = int(budget_s * 1000)
@@ -525,11 +763,24 @@ def solve_snapshot(
             0.5 * max(1.0, min(4.0, len(enriched.snapshot.candidates) / 20.0)),
         )
     if solve_kwargs.get("tier2_det") is not None:
-        budget_s = max(budget_s, 5.5 + (solve_kwargs["tier2_det"] - 0.5))
-        extra = [
-            "行程规模较大，求解时间预算按 Q3 披露放宽至 %.1fs（绝不回退顺序排列）"
-            % budget_s
-        ]
+        if tier_det is None and tier2_det is None:
+            # 生产默认路径（2026-12-13 用户令）：不设总预算，先保质量——
+            # 墙钟只作灾难兜底（SOLVE_WALL_SAFETY_S），搜索量仍由各层
+            # dtime 定档；budget_s=0 的耗尽语义（UNKNOWN）保持不变。
+            if budget_s > 0:
+                budget_s = max(budget_s, SOLVE_WALL_SAFETY_S)
+            extra = [
+                "行程规模较大：不设总求解预算（质量优先），墙钟安全上限 %.0fs"
+                "（绝不回退顺序排列）" % budget_s
+            ]
+        else:
+            # 调用方显式定标（如 chunked 分块）：尊重其预算口径，只按旧
+            # 公式微提（分块墙帽是其确定性契约的一部分，见 chunked.py）。
+            budget_s = max(budget_s, 5.5 + (solve_kwargs["tier2_det"] - 0.5))
+            extra = [
+                "行程规模较大，求解时间预算按 Q3 披露放宽至 %.1fs（绝不回退顺序排列）"
+                % budget_s
+            ]
     # 预算核算覆盖 build_model（g11 建模 ~1s 不含在 solve 内会翻预算）
     remaining_after_build = (
         max(0.15, budget_s - (_time.perf_counter() - started)) if budget_s > 0 else 0.0
@@ -537,6 +788,35 @@ def solve_snapshot(
     solution = solve(bundle, enriched, remaining_after_build, **solve_kwargs)
     if extra and solution.disclosures is not None:
         solution.disclosures = list(solution.disclosures) + extra
+
+    # 大池 UNKNOWN 时，优先交付由同一 CP-SAT 求出的用户输入点行程，绝不
+    # 回退 legacy。自动补点和普通餐候选（rid 为空）只会争夺可选容量，不能
+    # 让它们的搜索空间拖垮 MUST GO 覆盖层；用户指定餐厅有 rid，会保留。
+    # 这是有披露的可选项裁剪，不是删除 POI 数据，也不是顺序规划 fallback。
+    if solution.status == "UNKNOWN" and any(
+        not c.rid for c in enriched.snapshot.candidates
+    ):
+        from ..inputs.enrich import enrich
+
+        requested_snapshot = replace(
+            enriched.snapshot,
+            candidates=tuple(c for c in enriched.snapshot.candidates if c.rid),
+        )
+        requested = solve_snapshot(
+            enrich(requested_snapshot, flag_times=enriched.flag_times),
+            budget_s=budget_s,
+            use_ladder=use_ladder,
+            tier_det=tier_det,
+            tier2_det=tier2_det,
+        )
+        if requested.status != "UNKNOWN":
+            requested.disclosures = list(requested.disclosures) + [
+                "完整候选池搜索超时；本次由 CP-SAT 优先排入用户输入点，"
+                "自动补点和普通餐厅候选未参与，指定餐厅保留。"
+            ]
+            requested.wall_ms = int((_time.perf_counter() - started) * 1000)
+            return requested
+
     if solution.status != "INFEASIBLE":
         # R13d：budget_used_ms 记提升后总预算（F-62 收敛口径=引擎段
         # build+solve 对总预算；solve() 内部记的是扣建模后的余量，

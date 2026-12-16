@@ -11,10 +11,14 @@ planning keeps working; the next job run against the DB repopulates it.
 from __future__ import annotations
 
 import bisect
+import contextvars
+import copy
 import logging
 import re
 import time
+from contextvars import Token
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from uuid import uuid4
 
 from geoalchemy2 import Geometry
@@ -163,6 +167,36 @@ def order_source_tags(tags: list[str]) -> list[str]:
     return sorted(tags, key=source_tag_key)
 
 
+@lru_cache(maxsize=64)
+def _heritage_ref_index(
+    heritage: tuple[tuple[str, int], ...],
+) -> tuple[
+    dict[str, tuple[tuple[int, str, int], ...]],
+    dict[str, tuple[tuple[int, str, int], ...]],
+]:
+    """名录参考名按首字/末字分桶（R97b，纯加速，判定语义逐位不变）。
+
+    `hit_tier` 原先逐行扫整张名录：一次规划 6 个城市池 × 每池 ~234 行 ×
+    302 条名录 ≈ 42 万次 `_name_overlap`（实测 0.78 s/请求，全在 CPU）。
+    `_name_overlap` 只认「全等 / 首接 / 尾接」，三者都要求首字相同或末字
+    相同，故按首字、末字建桶即可把候选压到个位数；桶内按原始下标升序，
+    取第一个命中 → 与逐条扫描返回的档号完全一致（名录序 = 下标序）。
+    """
+    by_first: dict[str, list[tuple[int, str, int]]] = {}
+    by_last: dict[str, list[tuple[int, str, int]]] = {}
+    for pos, (ref, tier) in enumerate(heritage):
+        s = (ref or "").strip()
+        if not s:
+            continue
+        entry = (pos, s, tier)
+        by_first.setdefault(s[0], []).append(entry)
+        by_last.setdefault(s[-1], []).append(entry)
+    return (
+        {k: tuple(v) for k, v in by_first.items()},
+        {k: tuple(v) for k, v in by_last.items()},
+    )
+
+
 def hit_tier(h: dict, heritage: list[tuple[str, int]]) -> int:
     """单行层级判定（读侧通用，2026-10-28 从 top_pois_in_city 提出共用）：
     名录序 catalog_rank（2026-11-13 拍板：国际站 > unesco > 5A，取代
@@ -177,8 +211,15 @@ def hit_tier(h: dict, heritage: list[tuple[str, int]]) -> int:
     source = str(h.get("source") or "").strip().lower()
     if "3a" in tags or source == "3a":
         return 9
-    name = h.get("name") or ""
-    for ref, tier in heritage:
+    name = str(h.get("name") or "").strip()
+    if len(name) < 3 or not heritage:
+        return 10  # `_name_overlap` 本身要求双侧 ≥3 字
+    by_first, by_last = _heritage_ref_index(tuple(heritage))
+    # 首字桶 ∪ 末字桶（同一 ref 两侧都在时集合去重）；再按下标升序复原
+    # 「名录序第一个命中」的语义。
+    for _pos, ref, tier in sorted(
+        {*by_first.get(name[0], ()), *by_last.get(name[-1], ())}
+    ):
         if _name_overlap(name, ref):
             return tier
     return 10
@@ -241,10 +282,15 @@ _GENERIC_TAILS = (
 )
 
 
+@lru_cache(maxsize=65536)
 def _name_overlap(a: str | None, b: str | None) -> bool:
     """名单互含匹配,仅认头/尾相接:尾接多余段须为通用类尾词(灵隐飞来峰↔
     灵隐飞来峰景区),头接多余段须 ≤3 字地市前缀(北京颐和园);中段嵌含
-    不再认——挡「颐和园-船坞」类子设施借本体世遗牌升档。"""
+    不再认——挡「颐和园-船坞」类子设施借本体世遗牌升档。
+
+    2026-12-05：备选装配对 1.9M 次同名对里重复调用（同主点 × 同池行在
+    档/类/时长多条判定路径上反复比），纯字符串函数加缓存——同名对只算
+    一次。"""
     a, b = (a or "").strip(), (b or "").strip()
     if len(a) < 3 or len(b) < 3:
         return False
@@ -288,6 +334,59 @@ _MEM_ROW_SLOTS = (
     "reservation_advance_days",
     "booking_url",
 )
+
+
+#: 请求内只读备忘（R96，2026-12-13 规划延迟实测）：一次 sites/confirm 里
+#: `_resolve_must_poi_ids` 被出站审计调 3–4 次，每次 236 个库会话（~2.4s）；
+#: `top_pois_in_city` 一次请求查 6 遍（每次整城行 + 分档）。备忘让同一
+#: HTTP 请求内同一键的 POI 读只落一次库：
+#: - 由 TraceIdMiddleware 在请求入口播种；asyncio.to_thread 的上下文副本
+#:   共享同一个 dict（引擎缝在 worker 线程里读）；
+#: - 请求外（后台任务、脚本、测试）没有备忘，行为与之前逐次查库一致；
+#: - store 的任何写入先清空备忘（同请求先写后读仍读到新值）；
+#: - 显式 force_refresh 的状态闸不走备忘（下线复查必须读最新库）。
+_REQUEST_MEMO: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "poi_request_read_memo", default=None
+)
+_MEMO_MISS = object()
+
+
+def begin_request_read_memo() -> Token:
+    """请求入口播种只读备忘；返回 token 供请求出口复位。"""
+    return _REQUEST_MEMO.set({})
+
+
+def end_request_read_memo(token: Token) -> None:
+    _REQUEST_MEMO.reset(token)
+
+
+def request_read_memo_active() -> bool:
+    return _REQUEST_MEMO.get() is not None
+
+
+def _memo_get(key: tuple) -> object:
+    memo = _REQUEST_MEMO.get()
+    if memo is None:
+        return _MEMO_MISS
+    return memo.get(key, _MEMO_MISS)
+
+
+def _memo_put(key: tuple, value: object) -> None:
+    memo = _REQUEST_MEMO.get()
+    if memo is not None:
+        memo[key] = copy.deepcopy(value)
+
+
+def _memo_clear() -> None:
+    memo = _REQUEST_MEMO.get()
+    if memo is not None:
+        memo.clear()
+
+
+#: 名录行（unesco/5A）名单的进程内 TTL 缓存。`candidate_by_name` 每次调用
+#: 都重查整张名单（只读时并档用），实测 123 次/请求；名单只在回填作业里
+#: 变，60s 内的陈旧只影响同名多行的择优档号。store 写入时一并失效。
+_HERITAGE_CACHE_SECONDS = 60.0
 
 
 class _MemRow:
@@ -380,6 +479,8 @@ class PoiDetailStore:
         self._db_down_until = 0.0  # time.monotonic() deadline
         self._nonactive_pids_cache: set[str] | None = None
         self._nonactive_pids_at = 0.0
+        self._heritage_cache: list[tuple[str, int]] | None = None
+        self._heritage_at = 0.0
 
     def _db_available(self) -> bool:
         return self._factory is not None and (time.monotonic() >= self._db_down_until)
@@ -810,6 +911,19 @@ class PoiDetailStore:
         return hits[:limit]
 
     def candidate_by_name(self, city: str | None, name: str) -> dict | None:
+        """精确同名完整候选（见 _candidate_by_name_uncached）。
+
+        R96：请求内只读备忘——同一请求里同 (city, name) 只查一次库；备忘
+        里存深拷贝，命中也回深拷贝，调用方改返回值不会串到下一次。"""
+        key = ("candidate_by_name", city, name)
+        hit = _memo_get(key)
+        if hit is not _MEMO_MISS:
+            return copy.deepcopy(hit)
+        row = self._candidate_by_name_uncached(city, name)
+        _memo_put(key, row)
+        return row
+
+    def _candidate_by_name_uncached(self, city: str | None, name: str) -> dict | None:
         """精确同名完整候选（2026-11-01 行程卡「换景点」）：name_zh 精确
         相等取行（city 三态收窄），同名多源行按 有坐标>tier>口碑 择一；
         返回 top_pois_in_city 同形状（含时段/时长/露天/预约字段），无
@@ -839,20 +953,28 @@ class PoiDetailStore:
                 )
                 rows_out = []
         if not rows_out:
-            nonactive = self._nonactive_pids()
-            for pid, v in self._memory.items():
-                if pid in nonactive:
-                    continue
-                if (v.get("name") or "").strip() != n:
-                    continue
-                if city_names and (v.get("city") or "").removesuffix("市") != c:
-                    continue
-                loc = v.get("location")
-                rows_out.append(
-                    _memory_candidate_row(
-                        pid, v, f"POINT({loc[0]} {loc[1]})" if loc else None
+            # force_refresh：不用 300s 缓存——status 闸已确认本名下线，
+            # 内存 _memory 不能借旧 active 快照复活已下线行。
+            # R96：下线集只用来过滤命中的内存行——先按名/城挑出命中行，有
+            # 命中才查。生产 _memory 为空，此前每次库未命中都白查一遍全库
+            # 下线集（31ms × 240 次/请求）。过滤语义与行序不变。
+            mem_hits = [
+                (pid, v)
+                for pid, v in self._memory.items()
+                if (v.get("name") or "").strip() == n
+                and not (city_names and (v.get("city") or "").removesuffix("市") != c)
+            ]
+            if mem_hits:
+                nonactive = self._nonactive_pids(force_refresh=True)
+                for pid, v in mem_hits:
+                    if pid in nonactive:
+                        continue
+                    loc = v.get("location")
+                    rows_out.append(
+                        _memory_candidate_row(
+                            pid, v, f"POINT({loc[0]} {loc[1]})" if loc else None
+                        )
                     )
-                )
         # R57 别名等值绑定（2026-11-29 用户「成都场大熊猫基地没排进」案）：
         # 简报读点/落地给的是口语短名（大熊猫基地），正名是全称（成都大熊
         # 猫繁育研究基地），图商检索一挂整条丢弃。别名与正名同权参与精确
@@ -877,20 +999,24 @@ class PoiDetailStore:
                 )
                 rows_out = []
         if not rows_out:
-            nonactive = self._nonactive_pids()
-            for pid, v in self._memory.items():
-                if pid in nonactive:
-                    continue
-                if n not in (v.get("name_aliases") or []):
-                    continue
-                if city_names and (v.get("city") or "").removesuffix("市") != c:
-                    continue
-                loc = v.get("location")
-                rows_out.append(
-                    _memory_candidate_row(
-                        pid, v, f"POINT({loc[0]} {loc[1]})" if loc else None
+            # R96：同上——别名命中的内存行先挑出来，有命中才查下线集。
+            mem_hits = [
+                (pid, v)
+                for pid, v in self._memory.items()
+                if n in (v.get("name_aliases") or [])
+                and not (city_names and (v.get("city") or "").removesuffix("市") != c)
+            ]
+            if mem_hits:
+                nonactive = self._nonactive_pids(force_refresh=True)
+                for pid, v in mem_hits:
+                    if pid in nonactive:
+                        continue
+                    loc = v.get("location")
+                    rows_out.append(
+                        _memory_candidate_row(
+                            pid, v, f"POINT({loc[0]} {loc[1]})" if loc else None
+                        )
                     )
-                )
         if not rows_out:
             return None
         heritage = self._heritage_names()
@@ -905,6 +1031,115 @@ class PoiDetailStore:
 
         best = max(rows_out, key=pick)
         return best
+
+    def candidates_by_names(
+        self, cities: list[str] | None, names: list[str] | None
+    ) -> dict[str, dict]:
+        """批量精确同名候选（2026-12-05 生成墙钟预算）。
+
+        生成快照此前对每条必去逐城调 ``candidate_by_name``——40 条必去 ×
+        每查一次 0.3-2s（无 name_zh 索引的整表扫 + 每条重算 heritage）
+        实测 13-60s，是 /sites/confirm 首版生成 2 分钟的最大单段。这里
+        一次 ``name_zh IN (...)`` 取回全部行，按与 ``candidate_by_name``
+        相同的 pick 规则择优；别名（JSONB 元素）用一条 OR 查询兜底；
+        DB 不可用回落到内存一遍扫描。返回 ``{请求名: 最佳候选行}``，
+        未命中的名字不出现在表里（调用方照旧走文本匹配/骨架兜底）。
+        """
+        wanted: list[str] = []
+        for raw in names or []:
+            n = str(raw or "").strip()
+            if n and n not in wanted:
+                wanted.append(n)
+        if not wanted:
+            return {}
+        city_names: list[str] = []
+        for raw in cities or []:
+            c = str(raw or "").strip()
+            if not c:
+                continue
+            for v in (c, c.removesuffix("市"), f"{c.removesuffix('市')}市"):
+                if v and v not in city_names:
+                    city_names.append(v)
+
+        by_name: dict[str, list[dict]] = {}
+
+        def _collect(rows) -> None:
+            for row, loc_txt in rows:
+                cand = _candidate_from_row(row, loc_txt)
+                key = str(cand.get("name") or row.name_zh or "").strip()
+                if key:
+                    by_name.setdefault(key, []).append(cand)
+
+        if self._db_available():
+            try:
+                with self._factory() as session:
+                    q = session.query(
+                        Poi, func.ST_AsText(Poi.location).label("loc_txt")
+                    ).filter(Poi.name_zh.in_(wanted))
+                    if city_names:
+                        q = q.filter(Poi.city.in_(city_names))
+                    q = q.filter((Poi.status.is_(None)) | (Poi.status == "active"))
+                    _collect(q.limit(max(50, len(wanted) * 8)).all())
+                    missing = [n for n in wanted if n not in by_name]
+                    if missing:
+                        _alias = or_(*[Poi.name_aliases.contains([n]) for n in missing])
+                        aq = session.query(
+                            Poi, func.ST_AsText(Poi.location).label("loc_txt")
+                        ).filter(_alias)
+                        if city_names:
+                            aq = aq.filter(Poi.city.in_(city_names))
+                        aq = aq.filter(
+                            (Poi.status.is_(None)) | (Poi.status == "active")
+                        )
+                        for row, loc_txt in aq.limit(max(50, len(missing) * 8)).all():
+                            cand = _candidate_from_row(row, loc_txt)
+                            aliases = row.name_aliases or []
+                            for n in missing:
+                                if n in aliases:
+                                    by_name.setdefault(n, []).append(cand)
+            except Exception:
+                self._note_db_failure()
+                logger.warning(
+                    "poi_details: candidates_by_names db failed, memory fallback",
+                    exc_info=True,
+                )
+
+        missing = [n for n in wanted if n not in by_name]
+        if missing:
+            nonactive = self._nonactive_pids(force_refresh=True)
+            wanted_set = set(missing)
+            for pid, v in self._memory.items():
+                if pid in nonactive:
+                    continue
+                key = str(v.get("name") or "").strip()
+                if key not in wanted_set:
+                    continue
+                vcity = str(v.get("city") or "").removesuffix("市")
+                if (
+                    cities
+                    and vcity
+                    and vcity not in {c.removesuffix("市") for c in cities}
+                ):
+                    continue
+                loc = v.get("location")
+                by_name.setdefault(key, []).append(
+                    _memory_candidate_row(
+                        pid, v, f"POINT({loc[0]} {loc[1]})" if loc else None
+                    )
+                )
+
+        if not by_name:
+            return {}
+        heritage = self._heritage_names()
+
+        def pick(h: dict) -> tuple:
+            return (
+                1 if h.get("location") else 0,
+                -apply_tier_tag(h, heritage),
+                h.get("rating") or 0.0,
+            )
+
+        return {name: max(rows, key=pick) for name, rows in by_name.items() if rows}
 
     # 自由输入点名（2026-11-14「规划引擎根本不读输入」）：英文名/别名按词
     # 边界整段短语匹配，单词型名字只认长度 ≥6 的专名（Mutianyu），防
@@ -1405,7 +1640,14 @@ class PoiDetailStore:
         return cls._row_is_food(c) and not cls._row_has_rec_tag(tags)
 
     def _heritage_names(self) -> list[tuple[str, int]]:
-        """全库 unesco/5A 名单行 (name_zh, tier)——读时并档用，不限城。"""
+        """全库 unesco/5A 名单行 (name_zh, tier)——读时并档用，不限城。
+
+        R96：60s TTL 进程内缓存（见 _HERITAGE_CACHE_SECONDS）——此前每次
+        调用都重查整张名单。查询失败不缓存，照旧回落 _memory。"""
+        now = time.monotonic()
+        cached = self._heritage_cache
+        if cached is not None and now - self._heritage_at < _HERITAGE_CACHE_SECONDS:
+            return list(cached)
         out: list[tuple[str, int]] = []
         if self._db_available():
             try:
@@ -1417,7 +1659,11 @@ class PoiDetailStore:
                     )
                     # 档号随 2026-11-13 名录序：国际站=0、unesco=1、
                     # 5a=2（小值优先）——heritage 名单只收 unesco/5a。
-                    return [(name, 1 if src == "unesco" else 2) for name, src in rows]
+                    self._heritage_cache = [
+                        (name, 1 if src == "unesco" else 2) for name, src in rows
+                    ]
+                    self._heritage_at = now
+                    return list(self._heritage_cache)
             except Exception:
                 self._note_db_failure()
                 logger.warning("poi_details: heritage list query failed", exc_info=True)
@@ -1427,14 +1673,20 @@ class PoiDetailStore:
                 out.append((v.get("name") or "", 1 if src == "unesco" else 2))
         return out
 
-    def _nonactive_pids(self) -> set[str]:
+    def _nonactive_pids(self, *, force_refresh: bool = False) -> set[str]:
         """全库下线行 source_poi_id 集（300s TTL 缓存）——内存回退路的
         退役闸：_memory 行由 upsert 写入、不带 status，靠身份集对齐
         DB 路的 (status IS NULL OR 'active') 口径（2026-11-04 公园/遗址
-        下线后，DB 抖动 300s 回退窗会把已下线行重新捞进候选/检索）。"""
+        下线后，DB 抖动 300s 回退窗会把已下线行重新捞进候选/检索）。
+
+        force_refresh=True 跳过 TTL 缓存直接重查——status 闸在已确认
+        某名已下线后再做「是否有 active 同名」复查时必须用最新集合，
+        否则缓存里旧 active 快照 + 内存 _memory 会把刚下线的点复活
+        （朱家角大清邮局类：置 inactive 后仍进提案卡）。"""
         now = time.monotonic()
         if (
-            self._nonactive_pids_cache is not None
+            not force_refresh
+            and self._nonactive_pids_cache is not None
             and now - self._nonactive_pids_at < _DB_DOWN_COOLDOWN_SECONDS
         ):
             return self._nonactive_pids_cache
@@ -1456,21 +1708,44 @@ class PoiDetailStore:
         return self._nonactive_pids_cache or set()
 
     def nonactive_names(self, city: str | None) -> set[str]:
-        """同城下线行名字集（含别名）——图商补量旁路的退役闸：库命中
-        <10 时 live 捞回的同名行若在库已下线，不得重新进候选池
-        （2026-11-04）。DB 不可达时返回空集（有日志，不拦）。"""
+        """下线行名字集（含别名）——图商补量旁路的退役闸：库命中 <10 时
+        live 捞回的同名行若在库已下线，不得重新进候选池（2026-11-04）。
+
+        2026-12-07 跨市口径修正：下线行的 ``city`` 可能是省级/归属地
+        （如 ``大明宫遗址博物馆`` 记的是 ``陕西`` 而非 ``西安``），按
+        「city == 请求城」收窄会漏掉它，确认卡与规划都照常放行。现在
+        以**全库下线名集**为底，city 给定时再减掉「该城有 active 同名/
+        别名行」的名字（active 孪生胜过下线孪生，不误杀）；city 为空
+        （多城会话定不出城）时直接返回全库下线名集。DB 不可达时返回
+        空集（有日志，不拦）。"""
         names: set[str] = set()
         if not self._db_available():
             return names
+        c = (city or "").strip().removesuffix("市")
         try:
             with self._factory() as session:
-                q = session.query(Poi.name_zh, Poi.name_aliases).filter(
-                    Poi.status.isnot(None), Poi.status != "active"
+                rows = (
+                    session.query(Poi.name_zh, Poi.name_aliases)
+                    .filter(Poi.status.isnot(None), Poi.status != "active")
+                    .all()
                 )
-                c = (city or "").strip().removesuffix("市")
+                alive: set[str] = set()
                 if c:
-                    q = q.filter(Poi.city.in_({c, f"{c}市"} - {""}))
-                for name, aliases in q.all():
+                    live_rows = (
+                        session.query(Poi.name_zh, Poi.name_aliases)
+                        .filter(
+                            (Poi.status.is_(None)) | (Poi.status == "active"),
+                            Poi.city.in_({c, f"{c}市"}),
+                        )
+                        .all()
+                    )
+                    for name, aliases in live_rows:
+                        if name:
+                            alive.add(str(name))
+                        for a in aliases or []:
+                            if a:
+                                alive.add(str(a))
+                for name, aliases in rows:
                     if name:
                         names.add(name)
                     for a in aliases or []:
@@ -1479,9 +1754,27 @@ class PoiDetailStore:
         except Exception:
             self._note_db_failure()
             logger.warning("poi_details: nonactive names query failed", exc_info=True)
+            return set()
+        if c:
+            names -= alive
         return names
 
     def top_pois_in_city(
+        self, city: str, limit: int = 30, *, exclude_food: bool = True
+    ) -> list[dict]:
+        """引擎候选主池（见 _top_pois_in_city_uncached）。
+
+        R96：请求内只读备忘——同一请求同 (city, limit, exclude_food) 只
+        查一次库、只分一次档（此前一次规划查 6 遍）；深拷贝进出。"""
+        key = ("top_pois_in_city", city, limit, exclude_food)
+        hit = _memo_get(key)
+        if hit is not _MEMO_MISS:
+            return copy.deepcopy(hit)
+        rows = self._top_pois_in_city_uncached(city, limit, exclude_food=exclude_food)
+        _memo_put(key, rows)
+        return rows
+
+    def _top_pois_in_city_uncached(
         self, city: str, limit: int = 30, *, exclude_food: bool = True
     ) -> list[dict]:
         """引擎候选主池（DESIGN 8.1.1，2026-10-24）：同城确定性排序取 top N。
@@ -1719,19 +2012,26 @@ class PoiDetailStore:
             with self._factory() as session:
                 # ta_location_id 是 varchar、TA 表 location_id 是 bigint ——
                 # 显式 cast（审计 SQL 同口径 t.location_id::text = r.ta_location_id）
-                ta_count = (
-                    session.query(func.max(TripadvisorLocation.rating_count))
-                    .filter(
-                        cast(TripadvisorLocation.location_id, String)
-                        == Restaurant.ta_location_id
+                # 2026-12-05 生成墙钟：此前是**相关标量子查询**——restaurants
+                # 每行都重扫一次 TA 表（北京/上海各 4.7s，快照构建 9.4s）。
+                # 改为一次 group-by 子查询 + left join，同结果、单次扫描。
+                ta_sub = (
+                    session.query(
+                        cast(TripadvisorLocation.location_id, String).label("loc_id"),
+                        func.max(TripadvisorLocation.rating_count).label("ta_count"),
                     )
-                    .scalar_subquery()
+                    .group_by(cast(TripadvisorLocation.location_id, String))
+                    .subquery()
                 )
                 rows = (
                     session.query(
                         Restaurant,
                         func.ST_AsText(Restaurant.location).label("loc_txt"),
-                        ta_count.label("ta_count"),
+                        ta_sub.c.ta_count,
+                    )
+                    .outerjoin(
+                        ta_sub,
+                        ta_sub.c.loc_id == Restaurant.ta_location_id,
                     )
                     .filter(
                         Restaurant.city.in_(city_names),
@@ -1884,6 +2184,9 @@ class PoiDetailStore:
         review_tags/ticket_price 只填空（已有值不覆盖——wikimedia 照片、
         ctrip 时长优先于 amap 兜底值）。
         """
+        # R96：写入前清请求内只读备忘与名录缓存——同一请求先写后读读到新值。
+        _memo_clear()
+        self._heritage_cache = None
         # 列宽 varchar(500)（高德多季节营业时间串可超长，2026-10-23 实测
         # 114/200 行因 StringDataRightTruncation 丢写），入库前截断
         address = address[:500] if address else address
@@ -2034,6 +2337,7 @@ class PoiDetailStore:
         多查一次而已）。
         """
         now = datetime.now(timezone.utc)
+        _memo_clear()  # R96：营业时间变了，请求内备忘的候选行作废
         mem = self._memory.get(source_poi_id)
         if mem is not None:
             mem["hours_updated_at"] = now

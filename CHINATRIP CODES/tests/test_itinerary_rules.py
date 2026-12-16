@@ -297,6 +297,27 @@ def test_rule6_healthy_ratio_clean():
     assert rep.ok
 
 
+def test_rule6_intercity_day_ratio_exempt():
+    """跨城日（有 TransferItem）不用整天跨度算游览占比。
+
+    it-665d00e2bea1 Day4/Day7 都是 12:00 落地，上午在飞机/高铁上——旧口径
+    把整个 06:30-21:30 当分母，落地后只玩一个下午也恒报 26%/23%。跨城日
+    的节奏交给 rule 4/5 的衔接缓冲，不能再用市内日占比误报。
+    """
+    d = DayPlan(
+        day=1,
+        base_city="苏州",
+        items=[
+            transfer("t1", 1, 1, time(9), time(12)),  # 12:00 落地
+            visit("a", 1, time(15), time(16), dur=60),
+            visit("b", 1, time(20), time(21), dur=60),
+        ],
+    )
+    rep = validate_plan(plan([d]), poi_hours=[])
+    assert rule_hits(rep, 6) == []
+    assert rep.ok
+
+
 # --- iron rule 3 (simplified): geography sanity -----------------------------
 
 
